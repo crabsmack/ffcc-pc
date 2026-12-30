@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../p6/net.h"
 #include "mog.h"
 #include "mog_game.h"
 
@@ -96,6 +97,9 @@ int fur_painter_seat()
     return -1;
 }
 }  // namespace
+
+// game/src/chara_fur.cpp: an online game keeps Mog's texels as 1.0-1.2 have them, for the state they compare
+extern "C" int port_fur_as_before(void) { return ffcc::net::active() ? 1 : 0; }
 
 extern "C" int port_mog_fur_port(void)
 {

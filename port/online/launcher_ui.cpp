@@ -41,6 +41,7 @@
 #endif
 
 #include "../achievements/achievements.h"
+#include "../achievements/http.h"
 #include "../gba/pane_layout.h"   // the GBA's size
 #include "../achievements/options.h"
 #include "../debug/played_log.h"   // os_name
@@ -324,7 +325,7 @@ std::vector<LocalAddr> local_addresses() {
 }
 
 // ---- state --------------------------------------------------------------------------------------------
-enum Tab { TAB_PLAY, TAB_OPTIONS, TAB_GBA, TAB_CONTROLS, TAB_ONLINE, TAB_ACHIEVEMENTS, TAB_COUNT };
+enum Tab { TAB_PLAY, TAB_ONLINE, TAB_OPTIONS, TAB_GBA, TAB_CONTROLS, TAB_ACHIEVEMENTS, TAB_COUNT };
 enum Press { PRESS_NONE, PRESS_PLAY, PRESS_HOST, PRESS_JOIN, PRESS_START, PRESS_CANCEL, PRESS_QUIT, PRESS_DISC,
              PRESS_RA_SIGNIN, PRESS_RA_SIGNOUT, PRESS_REPORT, PRESS_LIST, PRESS_LIST_JOIN };
 
@@ -394,7 +395,7 @@ struct Characters {
 
 struct State {
     int tab = TAB_ONLINE, want_tab = -1;
-    int mode = 0;   // online: 0 host, 1 join
+    int mode = 1;   // online: 0 host, 1 join; every start opens on Join
     int players = 2;
     // rollback is the only mode players see: no lockstep choice; a
     // host's sessions are rollback (delay mode stays a test tool: the game's --lockstep, never offered here)
@@ -410,6 +411,17 @@ struct State {
     std::string result;               // "start" | "quit" | "disc" (Change...: the front door asks again) | ""
     std::vector<std::string> plan;    // the game's flags
     int local_players = 1;            // on this PC (the Play page), as chosen: local_players() has the limit
+    bool local_picked = false;        // ... by the player; until then as many as controllers are connected
+    int pads = 0;                     // the controllers connected
+    // a newer release on GitHub (news_*): asked for on a thread of its own, at most every 6 hours
+    struct News {
+        std::mutex m;
+        bool done = false;
+        std::string version;          // "" no answer
+    };
+    std::shared_ptr<News> news;
+    bool news_on = true;              // the player's choice, kept (online.ini)
+    std::string latest;               // the newest release known, "1.4"
     // the online saves (host: 0 its own save, 1 shared village) and the file of the host's save visitors join
     int saves = 0, visit_into = 0;
     // a guest's: plays in the host's save, or brings a character of its own (whether a guest does is its own choice: the
@@ -443,6 +455,7 @@ struct State {
     std::string list_pick, list_host;       // the game to join: its id, its name
     bool list_joined = false;               // the room being joined came from the list: the reply code goes there too
     double list_at = -1e9;
+    double list_seen = -1e9;                // when a page last showed it
     std::vector<std::string> shown;   // the Options page's options as it last drew them (the JSON report: the check)
     std::vector<std::string> tagged;  // ... and those it drew an "Experimental" tag under (the check)
     std::string host_options;         // a guest's: the host's gameplay options from GO
@@ -702,7 +715,7 @@ void add_common(State& S, std::vector<std::string>& p, int seats, uint32_t sessi
 // how many play on this PC (online.ini "local_players"): 5-8 only with the option max_players=8
 int local_players(const State& S) {
     const ffcc::options::Info* o = opt_find("max_players");
-    return std::max(1, std::min(o && opt_value(*o) == "8" ? 8 : 4, S.local_players));
+    return std::max(1, std::min(o && opt_value(*o) == "8" ? 8 : 4, S.local_picked ? S.local_players : S.pads));
 }
 
 bool make_plan(State& S) {
@@ -1024,7 +1037,7 @@ void list_pump(State& S) {
         if (st.state == RoomJoinStatus::SEARCHING && st.searching_s > 1.5 && !st.reply_code.empty()) S.list->reply(st.reply_code);
     }
     // nobody looks at it any more: no connection stays open for it
-    if (!S.join && !list_asking(S) && (S.mode == 0 || SDL_GetTicks() / 1000.0 - S.list_at > 600)) S.list->close(), S.list.reset(), S.games.clear();
+    if (!S.join && !list_asking(S) && (SDL_GetTicks() / 1000.0 - S.list_seen > 60 || SDL_GetTicks() / 1000.0 - S.list_at > 600)) S.list->close(), S.list.reset(), S.games.clear();
 }
 
 // every frame: true when a room has started (the plan is made from it)
@@ -1300,7 +1313,9 @@ void save_section(State& S) {
     // one
     // save for both; the Online page's host plays from it and its saves come back into it
     characters_refresh(S);
-    if (I.cur == 1 && S.chars.newest >= 0) {   // the village saved last: who lives there
+    const bool asking = I.state == "ask", busy = pick_open_now(S), drawn = I.cur == 1 && S.chars.newest >= 0;
+    const float row = ImGui::GetCursorPosY(), beside = ImGui::GetContentRegionAvail().x - px(120);
+    if (drawn) {   // the village saved last: who lives there
         const Characters::File& f = S.chars.file[S.chars.newest];
         field_label("Your save");
         const float side = px(36), y = ImGui::GetCursorPosY();
@@ -1315,7 +1330,17 @@ void save_section(State& S) {
         else if (I.cur == -1) wrapped(C_WARN, "%s can't be used: %s", saveimport::kFileName, I.cur_line.c_str());
         else ImGui::TextUnformatted("None yet");
     }
-    const bool asking = I.state == "ask", busy = pick_open_now(S);
+    const float below = ImGui::GetCursorPosY();
+    ImGui::SetCursorPos(ImVec2(beside, row + (drawn && S.faces ? (px(36) - ImGui::GetFrameHeight()) / 2 : 0)));
+    ImGui::BeginDisabled(asking || busy || S.room || S.join);
+    if (ffcc::skin::button("Import...", ImVec2(px(120), 0))) pick_open(S);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A .gci or .raw file. You can also drop it on this window.");
+    ImGui::EndDisabled();
+    ImGui::SetCursorPosY(std::max(below, ImGui::GetCursorPosY()));
+    if (busy) {
+        ImGui::SetCursorPosX(px(170));
+        ImGui::TextColored(C_DIM, "Choose the file in the window that opened.");
+    }
     if (I.legacy == 1) {   // the separate online card of earlier versions, offered (it is never changed)
         mark_line(2, "Your online card from earlier versions (MemoryCardA.USA.raw) holds another save: %s. Online play now "
                      "uses your save above; the card is kept as it is.", I.legacy_line.c_str());
@@ -1324,8 +1349,6 @@ void save_section(State& S) {
         if (ffcc::skin::button("Use the online card's save...")) save_import(I, online_card_file());
         ImGui::EndDisabled();
     }
-    ImGui::SetCursorPosX(px(170));
-    save_picker(S, "or drop a .gci or .raw file here");
     save_answer(S);
 }
 
@@ -1490,6 +1513,32 @@ ffcc::controls_page::Host controls_host() {
             }};
 }
 
+std::string start_text(const State& S) {
+    const int n = local_players(S);
+    return n > 1 ? "Start, " + std::to_string(n) + " players###start" : "Start game###start";
+}
+
+void list_page(State& S);
+bool news_shown(const State& S);
+void news_get(State& S, ImVec2 size);
+bool release_number(const std::string& name);
+
+// what "Report a problem" did
+void report_result(State& S) {
+    if (S.bundle.ok) {
+        wrapped(C_OK, "Now drag the zip into the new issue on GitHub, and say what happened.");
+        wrapped(C_DIM, "GitHub issues are public: anyone can read the issue and open the zip. Folder names, your user and computer "
+                       "names, network addresses, join codes and your RetroAchievements sign-in were taken out of it.");
+        wrapped(C_DIM, "The zip, also for sending it another way: %s (%.1f MB)", native_path(S.bundle.path).c_str(),
+                S.bundle.bytes / 1048576.0);
+    } else {
+        wrapped(C_WARN, "The zip could not be saved: %s.", S.bundle.error.c_str());
+        wrapped(C_DIM, "You can still say what happened in the new issue. GitHub issues are public.");
+    }
+    if (!S.issue_opened) wrapped(C_WARN, "Your browser did not open. The issue page: %s", ISSUE_PAGE);
+    if (S.report_scroll > 0) --S.report_scroll, ImGui::SetScrollHereY(1.0f);
+}
+
 void play_page(State& S) {
     // the disc was chosen and checked in the front door's window before this one (the game's files are completed from it
     // first); Change... closes this window with the plan "disc", and the front door asks again
@@ -1504,9 +1553,12 @@ void play_page(State& S) {
     }
     ImGui::SetCursorPos(ImVec2(left, top + px(8)));
     ImGui::BeginDisabled(S.room || S.join);
-    if (ffcc::skin::button("Start game", ImVec2(bw, px(42)), true)) S.press = PRESS_PLAY;
+    if (ffcc::skin::button(start_text(S).c_str(), ImVec2(bw, px(42)), true)) S.press = PRESS_PLAY;
     ImGui::EndDisabled();
-    {
+    if (news_shown(S)) {
+        ImGui::SetCursorPos(ImVec2(left, top + px(56)));
+        news_get(S, ImVec2(bw, px(66)));
+    } else {
         // the keys while playing, as the options have them
         std::vector<std::string> keys;
         if (option_named("screenshot_key") != "F11") keys.push_back("F11 full screen");
@@ -1522,20 +1574,24 @@ void play_page(State& S) {
     field_label("Players");
     for (int n = 1, most = option_named("max_players") == "8" ? 8 : 4; n <= most; ++n) {
         if (n > 1) ImGui::SameLine(0, px(16));
-        if (ffcc::skin::radio((std::to_string(n) + "##players").c_str(), n == local_players(S))) S.local_players = n;
+        if (ffcc::skin::radio((std::to_string(n) + "##players").c_str(), n == local_players(S))) S.local_players = n, S.local_picked = true;
     }
-    ImGui::SetCursorPosX(px(170));
-    ImGui::TextColored(C_DIM, "%s", local_players(S) > 1 ? "On this PC, a controller each. The keyboard can be player 1, its number pad player 2."
-                                                         : "On this PC. To play with others over the internet, use the Online page.");
+    ImGui::SameLine(0, px(26));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(C_DIM, "%s", S.pads == 1 ? "1 controller connected" : (std::to_string(S.pads) + " controllers connected").c_str());
+    if (const int n = local_players(S); n > 1 && n > S.pads) {
+        ImGui::SetCursorPosX(px(170));
+        ImGui::TextColored(C_DIM, "The keyboard can be player 1, its number pad player 2.");
+    }
     ImGui::Dummy(ImVec2(0, px(4)));
     const char* disc = getenv("FFCC_DISC");
     field_label("Your game");
     ImGui::TextUnformatted(disc && *disc ? base_name(disc).c_str() : "(the disc given on the command line)");
     if (disc && *disc && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", native_path(disc).c_str());
+    ImGui::SameLine(0, px(12));
+    if (ImGui::GetCursorPosX() + ImGui::CalcTextSize("Verified").x < wide - px(130)) ImGui::TextColored(C_OK, "Verified");
     ImGui::SameLine(wide - px(120));
     if (ffcc::skin::button("Change...", ImVec2(px(120), 0))) S.press = PRESS_DISC;
-    ImGui::SetCursorPosX(px(170));
-    ImGui::TextColored(C_OK, "Verified: USA disc");
     ImGui::Dummy(ImVec2(0, px(4)));
     save_section(S);
     ImGui::Dummy(ImVec2(0, px(4)));
@@ -1551,30 +1607,12 @@ void play_page(State& S) {
         if (ffcc::skin::button(name)) open_folder(user_dir() + sub);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", native_path(user_dir() + sub).c_str());
     }
-    ImGui::Dummy(ImVec2(0, px(4)));
-    field_label("Problems");
-    if (ffcc::skin::button("Report a problem")) S.press = PRESS_REPORT;
     ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(C_DIM, "Saves the logs as a zip and opens a GitHub issue.");
-    if (!S.bundle_made && ImGui::GetCursorPosY() < ImGui::GetWindowHeight() - ImGui::GetTextLineHeight()) {
-        const std::string v = "Version " + room_release();
-        ImGui::SetCursorPos(ImVec2(px(2), ImGui::GetWindowHeight() - ImGui::GetTextLineHeight() - px(2)));
-        ImGui::TextColored(C_DIM, "%s", v.c_str());
-    }
-    if (!S.bundle_made) return;
-    if (S.bundle.ok) {
-        wrapped(C_OK, "Now drag the zip into the new issue on GitHub, and say what happened.");
-        wrapped(C_DIM, "GitHub issues are public: anyone can read the issue and open the zip. Folder names, your user and computer "
-                       "names, network addresses, join codes and your RetroAchievements sign-in were taken out of it.");
-        wrapped(C_DIM, "The zip, also for sending it another way: %s (%.1f MB)", native_path(S.bundle.path).c_str(),
-                S.bundle.bytes / 1048576.0);
-    } else {
-        wrapped(C_WARN, "The zip could not be saved: %s.", S.bundle.error.c_str());
-        wrapped(C_DIM, "You can still say what happened in the new issue. GitHub issues are public.");
-    }
-    if (!S.issue_opened) wrapped(C_WARN, "Your browser did not open. The issue page: %s", ISSUE_PAGE);
-    if (S.report_scroll > 0) --S.report_scroll, ImGui::SetScrollHereY(1.0f);
+    if (ffcc::skin::button("Report a problem")) S.press = PRESS_REPORT;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Saves the logs as a zip and opens a GitHub issue.");
+    if (S.bundle_made) report_result(S);
+    ImGui::Dummy(ImVec2(0, px(4)));
+    if (!S.relays.empty() && !S.room && !S.join) list_page(S);
 }
 
 // the Options page's headings: gameplay (the controls class: the host's online) first by its own, then the
@@ -1665,6 +1703,11 @@ void options_page(State& S) {
     if (ffcc::skin::button("Reset all to defaults")) g_choice.clear();
     ImGui::SameLine();
     ImGui::TextColored(C_DIM, "%zu changed", g_choice.size());
+    if (release_number(room_release())) {
+        const char* t = "Check for new versions";
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(t).x - ImGui::GetFrameHeight() - px(14));
+        ImGui::Checkbox(t, &S.news_on);
+    }
     std::vector<std::string> heads;
     for (const auto& o : g_reg)
         if (std::find(heads.begin(), heads.end(), opt_heading(o)) == heads.end()) heads.push_back(opt_heading(o));
@@ -2249,10 +2292,81 @@ void join_as(State& S) {
 }
 
 // where a version is downloaded: a release's own page by its name ("1.0"), else the list of them
-std::string release_page(const std::string& name) {
-    bool number = !name.empty() && name.find('.') != std::string::npos && name.front() != '.' && name.back() != '.';
+bool release_number(const std::string& name) {   // "1.2"; a build of ours has a commit's name instead
+    bool number = !name.empty() && name.size() < 16 && name.find('.') != std::string::npos && name.front() != '.' && name.back() != '.';
     for (char c : name) number &= (c >= '0' && c <= '9') || c == '.';
-    return "https://github.com/" FFCC_PUBLIC_REPO "/releases" + (number ? "/tag/v" + name : std::string());
+    return number;
+}
+
+std::string release_page(const std::string& name) {
+    return "https://github.com/" FFCC_PUBLIC_REPO "/releases" + (release_number(name) ? "/tag/v" + name : std::string());
+}
+
+// ---- a newer release: the launcher asks GitHub which is the newest, and says so when it isn't this one ----------
+bool release_newer(const std::string& a, const std::string& b) {   // 1.10 is newer than 1.9
+    const char *p = a.c_str(), *q = b.c_str();
+    while (*p || *q) {
+        char *pe, *qe;
+        const long x = strtol(p, &pe, 10), y = strtol(q, &qe, 10);
+        if (x != y) return x > y;
+        p = *pe == '.' ? pe + 1 : "", q = *qe == '.' ? qe + 1 : "";
+    }
+    return false;
+}
+
+bool news_shown(const State& S) { return S.news_on && release_number(room_release()) && !S.latest.empty() && release_newer(S.latest, room_release()); }
+
+void news_pump(State& S) {
+    if (S.news) {
+        std::lock_guard lock(S.news->m);
+        if (S.news->done && !S.news->version.empty()) {
+            S.latest = S.news->version;
+            g_set["latest"] = S.latest, g_set["latest_at"] = std::to_string((long long)time(nullptr));
+            S.news->version.clear();
+        }
+        return;
+    }
+    if (!S.news_on || !release_number(room_release())) return;
+    const char* url = getenv("FFCC_UPDATE_URL");   // the tests' own server; a scripted launcher never asks the real one
+    if (!url && getenv("FFCC_LAUNCHER_TEST")) return;
+    const long long ago = (long long)time(nullptr) - atoll(ini_get("latest_at", "0").c_str());
+    if (!url && ago >= 0 && ago < 6 * 3600) return;
+    S.news = std::make_shared<State::News>();
+    http_request_async(url ? url : "https://api.github.com/repos/" FFCC_PUBLIC_REPO "/releases/latest", "", "", "ffcc-pc/" + room_release(), [n = S.news](HttpResult r) {
+        // "tag_name":"v1.4": inside another string of the answer its quotes would carry backslashes
+        std::string v;
+        size_t at = r.status == 200 ? r.body.find("\"tag_name\":") : std::string::npos;
+        if (at != std::string::npos && (at = r.body.find('"', at + 11)) != std::string::npos) v = r.body.substr(at + 1, std::min<size_t>(r.body.find('"', at + 1) - at - 1, 24));
+        if (!v.empty() && v[0] == 'v') v.erase(0, 1);
+        std::lock_guard lock(n->m);
+        n->done = true;
+        if (release_number(v)) n->version = v;
+    });
+}
+
+void news_get(State& S, ImVec2 size) {   // one button; on one line without a size
+    const char* r = getenv("RECOMPLAUNCHER");
+    const bool theirs = r && *r;   // it keeps its own installs up to date
+    const std::string out = "Version " + S.latest + " is out!", then = theirs ? "In RecompLauncher" : "Download";
+    const bool two = size.x > 0;
+    if (ffcc::skin::news(two ? out.c_str() : (out + "  " + (theirs ? "Update in RecompLauncher" : "Download")).c_str(), two ? then.c_str() : nullptr, size, !theirs))
+        SDL_OpenURL(release_page(S.latest).c_str());
+}
+
+// the sheet's lowest line: this version on the Play page (which has the newer one under Start game), a newer one on the others
+bool has_strip(const State& S) { return S.tab == TAB_PLAY || news_shown(S); }
+void strip(State& S, bool buttons) {
+    if (!has_strip(S)) return;
+    ImGui::SetCursorPos(ImVec2(px(S.tab == TAB_PLAY ? 2 : 8), ImGui::GetWindowHeight() - px(buttons ? 38 : 32)));
+    ImGui::AlignTextToFramePadding();
+    if (S.tab != TAB_PLAY) {
+        news_get(S, ImVec2(0, 0));
+        return;
+    }
+    ImGui::TextColored(C_DIM, "Version %s", room_release().c_str());
+    if (buttons || S.relays.empty()) return;   // under the lobbies: the way to one's own
+    ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - px(170), ImGui::GetWindowHeight() - px(38)));
+    if (ffcc::skin::button("Create a lobby", ImVec2(px(150), px(32)), true)) S.want_tab = TAB_ONLINE, S.mode = 0;
 }
 
 std::string open_for(long long since) {
@@ -2274,6 +2388,7 @@ std::string list_options(const std::string& image) {
 
 void list_page(State& S) {
     heading("Lobbies");
+    S.list_seen = SDL_GetTicks() / 1000.0;
     const bool busy = S.join || list_asking(S);
     // the page asks for it as it opens; from then on the relays send every change and a lost link is opened again
     if (!S.list && S.press == PRESS_NONE) S.press = PRESS_LIST;
@@ -2296,9 +2411,9 @@ void list_page(State& S) {
     if (S.games.empty()) return;
     const float side = S.faces ? px(32) : 0, row = std::max(ImGui::GetFrameHeight(), side) + 2 * ImGui::GetStyle().CellPadding.y;
     if (!ImGui::BeginTable("games", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp,
-                           ImVec2(0, std::max(ImGui::GetContentRegionAvail().y - (S.list_locked.empty() ? 0 : px(40)), row * 4))))   // all the page has left
+                           ImVec2(0, std::max(ImGui::GetContentRegionAvail().y - (S.list_locked.empty() ? 0 : px(40)), row * (S.tab == TAB_PLAY ? 2 : 4)))))   // all the page has left
         return;
-    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupScrollFreeze(0, S.tab == TAB_PLAY ? 0 : 1);
     float wide = ImGui::CalcTextSize("Lobby").x;   // the first column: as wide as the longest name (26 letters at most)
     for (const auto& g : S.games) wide = std::max(wide, ImGui::CalcTextSize(g.name.c_str()).x + (g.locked ? px(16) : 0));
     constexpr bool kPlayersFirst = true;
@@ -2309,8 +2424,8 @@ void list_page(State& S) {
     if (kPlayersFirst) lobby();
     static const struct { const char* name; float weight; } kColumns[] = {{"Status", 1.2f}, {"Version", 1.2f}, {"##join", 0.8f}};
     for (const auto& c : kColumns) ImGui::TableSetupColumn(c.name, ImGuiTableColumnFlags_WidthStretch, c.weight);
-    ImGui::TableNextRow(ImGuiTableRowFlags_Headers, ImGui::GetFrameHeight());
-    for (int c = 0; c < ImGui::TableGetColumnCount(); ++c) {
+    if (S.tab != TAB_PLAY) ImGui::TableNextRow(ImGuiTableRowFlags_Headers, ImGui::GetFrameHeight());   // (little room there)
+    for (int c = 0; c < ImGui::TableGetColumnCount() && S.tab != TAB_PLAY; ++c) {
         if (!ImGui::TableSetColumnIndex(c) || ImGui::TableGetColumnName(c)[0] == '#') continue;
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + px(2));
         ffcc::gbapreview::text(C_TITLE, ImGui::TableGetColumnName(c));
@@ -2550,17 +2665,17 @@ void footer(State& S) {
     const float h = ImGui::GetWindowHeight(), bw = px(150), high = px(32);
     const bool buttons = has_footer(S);
     if (!S.error.empty()) {
-        ImGui::SetCursorPosY(h - px(buttons ? 92 : 42));
+        ImGui::SetCursorPosY(h - px(buttons ? 92 : has_strip(S) ? 76 : 42));
         wrapped(C_BAD, "%s", S.error.c_str());
     }
+    strip(S, buttons);
     if (!buttons) return;
     ImGui::SetCursorPosY(h - px(52));
     ImGui::Separator();
     const bool online = S.tab == TAB_ONLINE || S.room || S.join, cancel = can_cancel(S), act = !online || !cancel || S.room;
     ImGui::SetCursorPosX(ImGui::GetWindowWidth() - (act && cancel ? 2 : 1) * bw - px(act && cancel ? 30 : 20));
     if (!online) {
-        const int n = local_players(S);
-        if (ffcc::skin::button(n > 1 ? ("Start, " + std::to_string(n) + " players###start").c_str() : "Start game###start", ImVec2(bw, high), true)) S.press = PRESS_PLAY;
+        if (ffcc::skin::button(start_text(S).c_str(), ImVec2(bw, high), true)) S.press = PRESS_PLAY;
     } else if (S.room) {
         RoomHostStatus hs{};
         room_host_status(S.room, &hs);
@@ -2586,12 +2701,12 @@ void draw(State& S) {
     ffcc::skin::backdrop(ImGui::GetWindowDrawList(), vp->Pos, vp->Size, &a, &b);
     if (S.want_tab >= 0) S.tab = S.want_tab;
     S.want_tab = -1;
-    static const char* const kNames[TAB_COUNT] = {"Play", "Options", "GBA screens", "Controls", "Online", "Achievements"};
+    static const char* const kNames[TAB_COUNT] = {"Play", "Online", "Options", "GBA screens", "Controls", "Achievements"};
     S.tab = ffcc::skin::tabs(kNames, TAB_COUNT, S.tab, ImVec2(vp->Pos.x + px(12), vp->Pos.y + px(14)), vp->Size.x - px(24));
     ImGui::SetCursorScreenPos(a);
     ImGui::BeginChild("sheet", ImVec2(b.x - a.x, b.y - a.y));
     ImGui::PushID(S.tab);   // each page keeps its own place
-    ImGui::BeginChild("page", ImVec2(0, ImGui::GetWindowHeight() - px(has_footer(S) ? S.error.empty() ? 58.f : 100.f : S.error.empty() ? 0.f : 46.f)));
+    ImGui::BeginChild("page", ImVec2(0, ImGui::GetWindowHeight() - px(has_footer(S) ? S.error.empty() ? 58.f : 100.f : (S.error.empty() ? 0.f : 46.f) + (has_strip(S) ? 42.f : 0.f))));
     if (S.scroll_to >= 0) ImGui::SetScrollY(px(S.scroll_to)), S.scroll_to = -1;
     if (S.tab == TAB_PLAY) play_page(S);
     else if (S.tab == TAB_OPTIONS) options_page(S);
@@ -2736,7 +2851,8 @@ void script_step(Script& sc, State& S, SDL_Renderer* r) {
     else if (w[0] == "gba-tab") S.gba_tab = a1 == "online";
     else if (w[0] == "field") {
         if (a1 == "players") S.players = std::max(2, std::min(8, atoi(a2.c_str())));   // 5-8 experimental
-        else if (a1 == "local_players") S.local_players = atoi(a2.c_str());   // the Play page's
+        else if (a1 == "local_players") S.local_players = atoi(a2.c_str()), S.local_picked = true;   // the Play page's
+        else if (a1 == "news") S.news_on = a2 != "0";
         else if (a1 == "netmode" && a2 != "rollback") S.error = "test: netmode " + a2 + " is not offered (rollback only)";
         else if (a1 == "delay") S.delay = a2 == "auto" ? -1 : atoi(a2.c_str());
         else if (a1 == "port") snprintf(S.port, sizeof S.port, "%s", a2.c_str());
@@ -2895,6 +3011,8 @@ std::string report(State& S, long long frames, const RoomHostStatus* hs, const R
     o += ", \"achievements\": {\"user\": " + jstr(achievements_signed_in_user()) + ", \"enabled\": " +
          (achievements_enabled_ini() ? "true" : "false") + ", \"signin\": " + std::to_string(S.ra_ok) +
          ", \"message\": " + jstr(S.ra_msg) + "}";
+    o += ", \"here\": {\"players\": " + std::to_string(local_players(S)) + ", \"picked\": " + (S.local_picked ? "true" : "false") + ", \"pads\": " + std::to_string(S.pads) + "}";
+    o += ", \"news\": {\"on\": " + std::string(S.news_on ? "true" : "false") + ", \"latest\": " + jstr(S.latest) + ", \"shown\": " + (news_shown(S) ? "true" : "false") + "}";
     o += ", \"controls\": " + ffcc::controls_page::report();
     o += std::string(", \"gba_preview\": {\"real\": ") + (S.gba_real ? "true" : "false") + ", \"why\": " + jstr(ffcc::gbapreview::why()) + ", \"rect\": [";
     for (int i = 0; i < 4; ++i) o += (i ? ", " : "") + std::to_string((int)S.gba_rect[i]);
@@ -2929,9 +3047,11 @@ int run_launcher(int argc, char** argv) {
     remove(plan_path.c_str());
     ini_load();
     State S;
-    S.mode = ini_get("mode", "host") == "join";
     S.players = atoi(ini_get("players", "4").c_str()) > 4 ? 8 : 4;
     S.local_players = atoi(ini_get("local_players", "1").c_str());
+    S.local_picked = S.local_players > 1 || ini_get("local_picked", "0") == "1";   // (1.2 wrote a 1 nobody had picked)
+    S.news_on = ini_get("news", "1") != "0";
+    if (const std::string v = ini_get("latest", ""); release_number(v)) S.latest = v;
     // an online.ini from before keeps "netmode=lockstep": never read (the host's sessions are rollback)
     S.delay = atoi(ini_get("delay", "-1").c_str());
     S.router = ini_get("router", "1") != "0";
@@ -2989,7 +3109,7 @@ int run_launcher(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;   // a controller is only counted here, and set up on the Controls page
     ffcc::skin::open(ren, getenv("FFCC_DISC"), g_s);
     ffcc::skin::theme();
     {
@@ -3051,6 +3171,8 @@ int run_launcher(int argc, char** argv) {
             else rooms_close(S);   // a guest that can't take the host's options (S.error says why)
         }
         if (S.result.empty()) list_pump(S);
+        S.pads = ffcc::controls_page::connected();
+        news_pump(S);
         ra_signin_take(S);
         if (S.room) room_host_status(S.room, &last_hs), had_host = true;
         if (S.join) room_join_status(S.join, &last_js), had_join = true;
@@ -3068,6 +3190,7 @@ int run_launcher(int argc, char** argv) {
             if (!S.room) list_refresh(S);
             break;
         case PRESS_LIST_JOIN:
+            S.want_tab = TAB_ONLINE, S.mode = 1;   // (pressed on the Play page: its password, the character and the room are there)
             list_join(S);
             break;
         case PRESS_START:
@@ -3113,9 +3236,11 @@ int run_launcher(int argc, char** argv) {
         ++frames;
     }
     // remember the settings, write the plan
-    g_set["mode"] = S.mode ? "join" : "host";
+    g_set.erase("mode");
+    g_set["news"] = S.news_on ? "1" : "0";
     g_set["players"] = S.players > 4 ? "8" : "4";
-    g_set["local_players"] = std::to_string(local_players(S));
+    if (S.local_picked) g_set["local_players"] = std::to_string(local_players(S)), g_set["local_picked"] = "1";
+    else g_set.erase("local_players");
     g_set.erase("netmode");   // no longer a choice
     g_set["delay"] = std::to_string(S.delay);
     g_set["router"] = S.router ? "1" : "0";

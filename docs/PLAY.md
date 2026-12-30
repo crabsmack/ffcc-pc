@@ -18,7 +18,7 @@ Back it up to keep your saves.
 | `mods/` | mods ([MODDING.md](MODDING.md)) |
 | `logs/` | each run's log, and crash reports |
 
-**A save from Dolphin or a GameCube:** on the Play page choose "Import a save...", then the save's `.gci` file or a whole memory
+**A save from Dolphin or a GameCube:** on the Play page, beside **Your save**, press **Import...**, then the save's `.gci` file or a whole memory
 card image (`.raw`). Only a save from the USA release works.
 
 Close the window to quit: killing the process can lose the last save.
@@ -85,8 +85,8 @@ of its own, which uses it at once.
 
 ## Multiplayer and the GBA screens
 
-For several players on one PC, connect a controller for each, choose the number under **Players** on the launcher's Play page (or start
-with `ffcc-pc.exe --players 2`), and start the game: each player gets a GBA. As on the console, the GBAs are then the controllers, and each is
+For several players on one PC, connect a controller for each and start the game from the launcher's Play page: each player gets a GBA. **Players**
+there follows the controllers connected until you choose a number yourself (or start with `ffcc-pc.exe --players 2`). As on the console, the GBAs are then the controllers, and each is
 driven by its player's own controller. By default one shared map shows what every player's GBA would, a player's menus open
 in their corner, and their bonus condition is written beside their hearts. Online you see only your own map, and your menus
 use the whole window without pausing anyone. The `gba_` options above change all of this.
@@ -104,7 +104,8 @@ environment variable `FFCC_GBA_BIOS` to its path.
 
 ## Online
 
-Two to four players, each with their own disc image. Different versions can play together unless a release says otherwise; the launcher tells you when they can't.
+Two to four players, each with their own disc image. The launcher says when a new version is out: it asks GitHub at most every six hours, unless you
+turn off "Check for new versions" on the Options page. Different versions can play together unless a release says otherwise; the launcher tells you when they can't.
 
 1. The host opens the launcher's Online page, chooses the save file, presses Host and gets a code to send to the others. Up to four can play; the host starts
    with whoever is in.
@@ -118,9 +119,9 @@ chosen in the launcher. Before joining, a guest chooses whom to play as:
   equipment and gil it had when the host last saved in the game. Ask the host to save before you stop.
 
 **Lobbies** let players find each other without a code. "Show this game as a lobby" is ticked by default: give the lobby a
-name, and a password if only friends should get in. Others find it under Join a game. Games being played and games on another
+name, and a password if only friends should get in. Others find it on the Play page and under Join a game. Games being played and games on another
 version are grey; click a version to open its download page. The list has no server of its own: it goes through public message relays
-(Nostr), which the launcher contacts only when you host with the lobby ticked or open the Join page. A listing holds the game's name,
+(Nostr), which the launcher contacts when you host with the lobby ticked and to show the list. A listing holds the game's name,
 version, players, their characters' portrait numbers and gameplay settings, no address. Whoever joins learns the host's internet
 address, and the host theirs, as with a code.
 

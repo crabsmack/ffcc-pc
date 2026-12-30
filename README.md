@@ -47,7 +47,7 @@ Different releases can play together unless a release says otherwise, and the la
    `ffcc-pc-linux.tar.gz`.
 2. Unpack it anywhere you can write to and start `ffcc-pc.exe` (on Linux, `./ffcc-pc`).
 3. Choose your disc image. The first start checks it and completes the game's files from it.
-4. In the launcher, press **Start game**. For more players on one PC, choose how many under **Players** on the Play page first,
+4. In the launcher, press **Start game**. For more players on one PC, check the number under **Players** on the Play page first,
    and connect a controller for each.
 
 The launcher also has pages for the options, the GBA screens, the controls and online play, and can import your save

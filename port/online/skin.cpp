@@ -25,7 +25,7 @@ struct Pic {
 SDL_Renderer* g_ren = nullptr;
 float g_s = 1;
 bool g_art = false;
-Pic g_map, g_frame, g_plate, g_plate_on, g_leaf[2], g_pill[2], g_logo, g_sheet;
+Pic g_map, g_frame, g_plate, g_plate_on, g_leaf[2], g_pill[2], g_news[2], g_logo, g_sheet;
 
 float px(float v) { return v * g_s; }
 ImU32 tint(float a = 1) { return ImGui::GetColorU32(ImVec4(1, 1, 1, a)); }   // with the style's alpha: greyed out with its text
@@ -98,27 +98,68 @@ bool load(const char* disc) {
            cut(g_pill[0], *cream, 12, 8, 191, 36) & cut(g_pill[1], *green, 13, 8, 192, 37) & cut(g_logo, *logo, 0, 0, 576, 224);
 }
 
-// a sheet's uneven colour: smooth noise at three sizes
-void make_sheet() {
-    constexpr int w = 320, h = 240;
+float noise(float fx, float fy, int o) {   // smooth, 0-1
     const auto lattice = [](int x, int y, int o) {
         uint32_t n = uint32_t(x) * 374761393u + uint32_t(y) * 668265263u + uint32_t(o) * 2246822519u;
         n = (n ^ n >> 13) * 1274126177u;
         return float((n ^ n >> 16) & 0xFFFF) / 65535.f;
     };
+    const int ix = int(fx), iy = int(fy);
+    float tx = fx - float(ix), ty = fy - float(iy);
+    tx = tx * tx * (3 - 2 * tx), ty = ty * ty * (3 - 2 * ty);
+    return std::lerp(std::lerp(lattice(ix, iy, o), lattice(ix + 1, iy, o), tx), std::lerp(lattice(ix, iy + 1, o), lattice(ix + 1, iy + 1, o), tx), ty);
+}
+
+// a cut crystal in the title's marbled blue and aqua, edged white and navy as its letters are; its shadow is inside w x h
+Pic make_crystal(int w, int h) {
+    const float navy = std::max(1.f, px(1.5f)), white = std::max(1.5f, px(2.5f)), below = px(4), soft = px(2.5f);
+    const float W = float(w) - px(2), H = float(h) - below, slant = H * 0.36f, len = std::hypot(slant, H / 2);
+    const auto inside = [&](float x, float y, float* lit) {   // how deep in the outline, and how its nearest edge faces the light (top left)
+        const float mid = std::abs(y - H / 2), ends[2] = {x, W - x};
+        float d = y, l = 1;
+        if (H - y < d) d = H - y, l = -1;
+        for (int i = 0; i < 2; ++i) {
+            const float e = (ends[i] * H / 2 - mid * slant) / len;
+            if (e < d) d = e, l = (y < H / 2 ? 0.75f : -0.75f) + (i ? -0.25f : 0.25f);
+        }
+        if (lit) *lit = l;
+        return d;
+    };
+    constexpr float kDeep[3][3] = {{16, 34, 176}, {0, 92, 200}, {0, 152, 122}}, kVein[3] = {96, 208, 248};
+    std::vector<uint32_t> p(size_t(w) * size_t(h));
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const float fx = float(x) + 0.5f, fy = float(y) + 0.5f;
+            float lit = 0;
+            const float d = inside(fx, fy, &lit), in = d - navy - white;
+            const float shade = 0.42f * std::clamp((inside(fx - px(1.5f), fy - px(3), nullptr) + px(1)) / px(3), 0.f, 1.f), body = std::clamp(d + 0.5f, 0.f, 1.f);
+            const float t = std::clamp(fx / W, 0.f, 1.f) * 2, s = (fx + fy * 0.7f) / g_s;
+            const int i = std::min(int(t), 1);
+            const float v = 0.5f * noise(s / 46, fy / g_s / 19, 11) + 0.3f * noise(s / 21, fy / g_s / 9, 12) + 0.2f * noise(s / 9, fy / g_s / 5, 13);
+            const float vein = std::clamp((v - 0.5f) * 5, 0.f, 1.f) * 0.5f, edge = std::exp(-std::max(in, 0.f) / soft) * 0.75f;
+            uint32_t c = 0;
+            for (int k = 0; k < 3; ++k) {
+                float q = std::lerp(std::lerp(kDeep[i][k], kDeep[i + 1][k], t - float(i)), kVein[k], vein);
+                q = std::lerp(q, lit > 0 ? (k == 0 ? 190.f : k == 1 ? 240.f : 255.f) : (k == 2 ? 60.f : 6.f), edge * std::abs(lit));
+                q = std::lerp(255.f, q, std::clamp(in + 0.5f, 0.f, 1.f));
+                q = std::lerp(k == 0 ? 8.f : k == 1 ? 14.f : 70.f, q, std::clamp(d - navy + 0.5f, 0.f, 1.f));
+                const float a = body + shade * (1 - body), under = k == 0 ? 40.f : k == 1 ? 24.f : 8.f;
+                c |= uint32_t(std::clamp(a > 0 ? (q * body + under * shade * (1 - body)) / a : 0.f, 0.f, 255.f)) << (8 * k);
+            }
+            p[size_t(y) * size_t(w) + size_t(x)] = c | uint32_t(255 * (body + shade * (1 - body))) << 24;
+        }
+    return upload(p, w, h);
+}
+
+// a sheet's uneven colour: smooth noise at three sizes
+void make_sheet() {
+    constexpr int w = 320, h = 240;
     std::vector<uint32_t> p(size_t(w) * h);
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
             float v = 0;
             const struct { float cell, much; } kSizes[] = {{70, 0.5f}, {22, 0.3f}, {3, 0.2f}};
-            for (int o = 0; o < 3; ++o) {
-                const float fx = float(x) / kSizes[o].cell, fy = float(y) / kSizes[o].cell;
-                const int ix = int(fx), iy = int(fy);
-                float tx = fx - float(ix), ty = fy - float(iy);
-                tx = tx * tx * (3 - 2 * tx), ty = ty * ty * (3 - 2 * ty);
-                const float a = std::lerp(lattice(ix, iy, o), lattice(ix + 1, iy, o), tx), b = std::lerp(lattice(ix, iy + 1, o), lattice(ix + 1, iy + 1, o), tx);
-                v += std::lerp(a, b, ty) * kSizes[o].much;
-            }
+            for (int o = 0; o < 3; ++o) v += noise(float(x) / kSizes[o].cell, float(y) / kSizes[o].cell, o) * kSizes[o].much;
             const float k = 0.88f + 0.2f * v;
             p[size_t(y) * w + size_t(x)] = 0xFF000000u | uint32_t(138 * k) << 16 | uint32_t(183 * k) << 8 | uint32_t(std::min(255.f, 212 * k));
         }
@@ -172,7 +213,7 @@ void open(SDL_Renderer* ren, const char* disc, float scale) {
 }
 
 void close() {
-    for (Pic* p : {&g_map, &g_frame, &g_plate, &g_plate_on, &g_leaf[0], &g_leaf[1], &g_pill[0], &g_pill[1], &g_logo, &g_sheet}) {
+    for (Pic* p : {&g_map, &g_frame, &g_plate, &g_plate_on, &g_leaf[0], &g_leaf[1], &g_pill[0], &g_pill[1], &g_news[0], &g_news[1], &g_logo, &g_sheet}) {
         if (p->tex) SDL_DestroyTexture(p->tex);
         *p = {};
     }
@@ -242,6 +283,33 @@ int tabs(const char* const* names, int count, int on, ImVec2 at, float wide) {
         x += tw + gap;
     }
     return chosen;
+}
+
+bool news(const char* what, const char* then, ImVec2 size, bool click) {
+    ImFont* f = ImGui::GetFont();
+    const float big = ImGui::GetFontSize() * (then ? 1.2f : 1.05f), small = ImGui::GetFontSize();
+    const ImVec2 w1 = f->CalcTextSizeA(big, FLT_MAX, 0, what), w2 = then ? f->CalcTextSizeA(small, FLT_MAX, 0, then) : ImVec2(0, 0);
+    if (size.x <= 0) size = ImVec2(w1.x + px(44), px(34));
+    return over("##news", size, rgb(0xFFFFFF), button_pad(), 0.4f, [&](ImDrawList* dl, ImVec2 a, ImVec2 b, bool hot, bool held) {
+        const int w = int(std::lround(b.x - a.x)), h = int(std::lround(b.y - a.y));
+        Pic& p = g_news[then != nullptr];
+        if (p.w != w || p.h != h) {
+            if (p.tex) SDL_DestroyTexture(p.tex);
+            p = make_crystal(w, h);
+        }
+        a = ImVec2(std::floor(a.x), std::floor(a.y)), b = ImVec2(a.x + float(w), a.y + float(h));
+        const float k = held ? 0.8f : click && hot ? 1.f : 0.93f;
+        if (p.tex) dl->AddImage(p.id(), a, b, ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(ImVec4(k, k, k, 1)));
+        const auto line = [&](const char* t, float s, float wide, float y) {
+            const ImVec2 at(std::floor((a.x + b.x - wide) / 2), std::floor(y));
+            for (const ImVec2 o : {ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1), ImVec2(1, 1)})
+                dl->AddText(f, s, ImVec2(at.x + px(o.x), at.y + px(o.y)), flat(0x080E46), t);
+            dl->AddText(f, s, at, flat(0xFFFFFF), t);
+        };
+        const float y = a.y + (float(h) - px(5) - w1.y - w2.y) / 2;
+        line(what, big, w1.x, y);
+        if (then) line(then, small, w2.x, y + w1.y);
+    }) && click;
 }
 
 bool button(const char* label, ImVec2 size, bool go) {

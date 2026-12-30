@@ -11,7 +11,7 @@
 // A controller's buttons belong to the controller, whichever player holds it; a keyboard layout to its player.
 //
 // Aurora itself isn't started here, so this page gives it the controllers SDL reports, from the first time the page
-// is shown (until then the launcher opens no controller).
+// is shown (until then the launcher only counts them: connected()).
 //
 // The test script (FFCC_LAUNCHER_TEST, launcher_ui.h): controls player N | assign auto|I | bind ROW pad|key | add ROW pad|key (beside what it has) | pick ROW (as in the picture) |
 // clear ROW pad|key | reset pad|key | layout classic|enhanced; pad-attach (a virtual controller), pad-button I NAME 0|1, pad-axis I NAME VALUE,
@@ -39,6 +39,7 @@ struct Host {
 // Picking one gives every controller that layout; what the player had changed comes back with the layout it was changed in.
 void layout_choice(const Host& h);
 
+int connected();                      // how many controllers SDL knows, for the Play page: looked at twice a second
 void script_hints();                  // a scripted run, before SDL_Init: no physical controller
 void draw(const Host& h, bool locked);   // locked: a room is open
 bool on_event(const SDL_Event& e);    // true: taken by a waiting button, not for the window

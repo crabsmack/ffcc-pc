@@ -716,7 +716,7 @@ int ui_noise(int x, int y, int cell, int o) {   // 0..255, smooth
     return (int)(((long long)a * (256 - v) + (long long)b * v) >> 16);
 }
 
-const char* const kTabs[6] = {"Play", "Options", "GBA screens", "Controls", "Online", "Achievements"};
+const char* const kTabs[6] = {"Play", "Online", "Options", "GBA screens", "Controls", "Achievements"};
 
 // the launcher's tabs: each as wide as its name wants, the rest shared out
 void ui_tab(HDC dc, int i, int w, int* x0, int* x1) {

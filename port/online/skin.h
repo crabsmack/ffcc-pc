@@ -24,6 +24,7 @@ void backdrop(ImDrawList* dl, ImVec2 at, ImVec2 size, ImVec2* inner_min, ImVec2*
 // the tabs in one row over the frame; the one clicked, else on
 int tabs(const char* const* names, int count, int on, ImVec2 at, float wide);
 bool button(const char* label, ImVec2 size = ImVec2(0, 0), bool go = false);   // go: what a page is for (green)
+bool news(const char* what, const char* then, ImVec2 size, bool click);   // a new version, in the title's blue: what stands out most; then: a second line, or null
 bool radio(const char* label, bool on);
 float button_pad();   // a button's space beside its text, on each side
 bool logo(ImDrawList* dl, ImVec2 at, float wide);   // false without art

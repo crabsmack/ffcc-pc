@@ -39,6 +39,22 @@ extern "C" void port_fur_probe_capture(const void* base);   // port/debug/fur_pr
 // object is in the paint mode), and 1 when that painter's pad has no stick (a GBA): the D-pad moves the
 // cursor, and pushed past the picture's edge turns him, as the GameCube pad's stick and D-pad do
 extern "C" int port_mog_fur_port(void);
+// Mog's texels stay in GameCube order, the texture's and the card's. Until 1.2 a new game's fur was written, and the
+// painted fur scored and grown, in this machine's order: his white drew pink, his colours counted as others. An online
+// game compares this memory with a 1.0-1.2 player's, so there it stays as it was until config/netplay.toml's version is raised
+extern "C" int port_fur_as_before(void);
+static inline unsigned short fur_texel(const unsigned short* p)
+{
+	return port_fur_as_before() ? *p : be16(p);
+}
+static inline void fur_texel_store(unsigned short* p, unsigned short v)
+{
+	if (port_fur_as_before()) {
+		*p = v;
+	} else {
+		be16_store(p, v);
+	}
+}
 extern "C" int port_mog_fur_dpad(void);
 // the observer (reads only): the frame's turn buttons, his pose state and the comment he makes (-1 none)
 extern "C" void port_mog_fur_seen(int rotateButtons, int state, int message);
@@ -1226,6 +1242,16 @@ void CChara::CModel::InitMogFurTex()
 void CChara::LoadFurTexBuffer(unsigned short* inTexels)
 {
 	memcpy(Chara.m_sharedState.m_mogFur.m_texels, inTexels, 0x2000);
+#if TARGET_PC
+	// a save from before the fix: the game never sets a texel's top bit, so one that has it is turned round
+	for (int i = 0; i < 0x1000 && !port_fur_as_before(); i++) {
+		unsigned short* const texel = Chara.m_sharedState.m_mogFur.m_texels + i;
+		const unsigned short packed = be16(texel);
+		if (packed & 0x8000) {
+			be16_store(texel, static_cast<unsigned short>((packed << 8) | (packed >> 8)));
+		}
+	}
+#endif /* TARGET_PC */
 	CalcMogScore();
 }
 
@@ -1256,7 +1282,11 @@ void CChara::InitFurTexBuffer()
 {
 	for (int y = 0; y < 0x40; y++) {
 		for (int x = 0; x < 0x40; x++) {
+#if TARGET_PC
+			fur_texel_store(&Chara.m_sharedState.m_mogFur.m_texels[y * 0x40 + x], 0x7FFF);
+#else
 			Chara.m_sharedState.m_mogFur.m_texels[y * 0x40 + x] = 0x7FFF;
+#endif /* TARGET_PC */
 		}
 	}
 
@@ -1690,7 +1720,11 @@ void CChara::CalcMogScore()
 
 			const int tileIndex = FurTexelIndex(x, y, 0x100);
 
+#if TARGET_PC
+			const unsigned short packed = fur_texel(texels + tileIndex);
+#else
 			const unsigned short packed = texels[tileIndex];
+#endif /* TARGET_PC */
 			const int a = (packed >> 12) & 7;
 			const int r = (packed >> 8) & 0xF;
 			const int g = (packed >> 4) & 0xF;
@@ -1835,7 +1869,11 @@ void CChara::TimeMogFur()
 	for (y = 0; y < 0x40; y++) {
 		for (x = 0; x < 0x40; x++) {
 			int tileIndex = FurTexelIndex(x, y, 0x100);
+#if TARGET_PC
+			unsigned short packed = fur_texel(texels + tileIndex);
+#else
 			unsigned short packed = texels[tileIndex];
+#endif /* TARGET_PC */
 			int r, b, g;
 			int a = (packed >> 12) & 7;
 			int baseLight = 7 - a;
@@ -1850,7 +1888,11 @@ void CChara::TimeMogFur()
 			b = b < 0xF ? b : 0xF;
 			a += 2;
 			a = a < 7 ? a : 7;
+#if TARGET_PC
+			fur_texel_store(texels + tileIndex, static_cast<unsigned short>((a << 12) | (r << 8) | (g << 4) | b));
+#else
 			texels[tileIndex] = static_cast<unsigned short>((a << 12) | (r << 8) | (g << 4) | b);
+#endif /* TARGET_PC */
 		}
 	}
 

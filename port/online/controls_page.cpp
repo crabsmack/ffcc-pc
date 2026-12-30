@@ -203,12 +203,22 @@ void open(const Host& h) {
     g.opened = true;
     g.dir = h.user_dir;
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SDL_Log("[launcher] controllers: %s", SDL_GetError());
-    // the page's own buttons are for the mouse and keyboard: a controller's press is an answer here, not a click
-    ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
     ffcc::pads::set_controller_defaults(enhanced());
     ffcc::pads::set_keyboard_defaults(0);
     ffcc::pads::set_keyboard_defaults(1);
     load();
+    // connected() may have started SDL's controllers long ago, their events gone by: each one is announced (once) again
+    SDL_FlushEvent(SDL_EVENT_GAMEPAD_ADDED);
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; ++i) {
+        SDL_Event e;
+        std::memset(&e, 0, sizeof e);
+        e.type = SDL_EVENT_GAMEPAD_ADDED;
+        e.gdevice.which = ids[i];
+        SDL_PushEvent(&e);
+    }
+    SDL_free(ids);
 }
 
 // ---- bindings ----------------------------------------------------------------------------------------
@@ -818,6 +828,21 @@ void cell(const Row& r, bool key, float px1) {
 }
 
 }  // namespace
+
+int connected() {
+    static bool started = false;
+    static int count = 0;
+    static Uint64 next = 0;
+    if (!started) {
+        started = true;
+        if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) SDL_Log("[launcher] controllers: %s", SDL_GetError());
+    }
+    if (SDL_GetTicks() < next) return count;
+    next = SDL_GetTicks() + 500;
+    count = 0;
+    SDL_free(SDL_GetGamepads(&count));
+    return count;
+}
 
 void script_hints() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
