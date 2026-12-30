@@ -13,9 +13,9 @@ their hard work, none of this would be possible.
 SHA-1 `3aced85176e0d3299fc86e06fece2fc25996e914`) and refuses any other image. Neither the downloads nor this repository
 hold the disc's files.
 
-![Two players fight the Giant Crab, with one shared map at the bottom]
+![Two players fight the Giant Crab, with one shared map at the bottom](docs/media/crab-fight.jpg)
 
-| ![The caravan on the world map] | ![Choosing the party in the village] |
+| ![The caravan on the world map](docs/media/world-map.jpg) | ![Choosing the party in the village](docs/media/choosing-the-party.jpg) |
 |---|---|
 
 ## What it does
@@ -33,7 +33,7 @@ hold the disc's files.
 
 ## Online
 
-![The launcher's Online page, with a list of lobbies to join]
+![The launcher's Online page, with a list of lobbies to join](docs/media/lobbies.png)
 
 One player hosts on the launcher's Online page; the others join from the list of lobbies or with the host's code. Everyone
 needs their own disc image, and brings a character of their own or plays one from the host's save. The launcher asks the
