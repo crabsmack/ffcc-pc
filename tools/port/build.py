@@ -167,6 +167,7 @@ GAME_FLAG_PORT = {"port/sdk/stubs.cpp", "port/audio/dsp.cpp", "port/dm/layout_ga
                   "port/p5/drawonly_game.cpp",   # P-W1: the draw-only fields, by the game's layout
                   "port/p5/photo_game.cpp",   # photo mode's read of the game's camera
                   "port/p5/ffwd_game.cpp",   # the fast-forward key's planted control (the game's RNG)
+                  "port/hud/buttons_game.cpp",   # the button pictures, by the game's own rectangle
                   "port/achievements/ra_view.cpp"}   # RetroAchievements' view of the game's globals
 # port files that read the game's globals: in ffcc.exe only, never in the skeleton (W12's trace rows;
 # the game_link.cpp, the JoyBus observer; the render-only pose pass; the game_hud.cpp, the
@@ -176,7 +177,7 @@ SKELETON_SKIP = {"port/dm/layout_gate.cpp", "port/runtime/game_rows.cpp", "port/
                  "port/p5/frame_rate_game.cpp", "port/p7/plugins_game.cpp", "port/p7/seats_link.cpp",
                  "port/p6/saves_game.cpp", "port/p7/npc_game.cpp", "port/p5/camera.cpp", "port/p7/mog_game.cpp",
                  "port/p5/audio_listener.cpp", "port/p5/drawonly_game.cpp", "port/p5/photo_game.cpp",
-                 "port/p5/ffwd_game.cpp", "port/achievements/ra_view.cpp"}
+                 "port/p5/ffwd_game.cpp", "port/hud/buttons_game.cpp", "port/hud/buttons.cpp", "port/achievements/ra_view.cpp"}
 # RetroAchievements in casual mode: rcheevos v12.5.0's
 # rc_client, vendored unmodified in external/rcheevos (MIT; its README names the tarball and its SHA-256), built
 # as C with its own flags (RC_FLAGS: its warnings off, nothing of the port's), in both links; the port files

@@ -253,6 +253,12 @@ void pppRenderMiasma(pppMiasma* pppMiasma, pppMiasmaRenderStep* step, _pppCtrlTa
     height = 224.0f;
     sceneTexSize = GXGetTexBufferSize(width, height, GX_TF_RGBA8, GX_FALSE, 0);
     maskTexSize = GXGetTexBufferSize(width, height, GX_CTF_R8, GX_FALSE, 0);
+#if TARGET_PC
+    // The console works through the screen in two halves only to fit its copies in memory. The clip's edge is a whole
+    // pixel there; at an odd picture height the middle is half a pixel, and the row it cuts through kept the effect's
+    // white. One pass over the whole screen has no such edge (the copies keep their places in the buffer).
+    height = 448.0f;
+#endif /* TARGET_PC */
 
     managerPos.x = ppvMng->m_matrix.value[0][3];
     managerPos.y = ppvMng->m_matrix.value[1][3];
@@ -282,7 +288,11 @@ void pppRenderMiasma(pppMiasma* pppMiasma, pppMiasmaRenderStep* step, _pppCtrlTa
         isCameraInside = 1;
     }
 
+#if TARGET_PC
+    for (slice = 0; slice < 1; slice++) {
+#else
     for (slice = 0; slice < 2; slice++) {
+#endif /* TARGET_PC */
         Graphic.GetBackBufferRect2(Graphic.GetTmpFrameBuffer(), &backSceneTex, 0, yOffset = (int)(yPos = (float)slice * height), (int)width, (int)height, 0, GX_LINEAR,
                                        GX_TF_RGBA8, 0);
 #if TARGET_PC

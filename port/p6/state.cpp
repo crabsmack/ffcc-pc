@@ -238,6 +238,10 @@ const char* kSkip = "obj:port__sdk__fiber.cpp,obj:port__sdk__irq.cpp,obj:port__s
                     // main.cpp's online wait (an observer of the session's pumps; its std::string title was
                     // restored raw: tools/p6/state_census.py)
                     "sym:?g_nw@,"
+                    // the diagnostics' switches, each read from the environment at its first use (runtime.cpp's rows and logs):
+                    // a quiet replay records no row, so a first use inside a rewound field left them unread
+                    "sym:vm_stack_gc_base,sym:vm_log_wanted,sym:vm_fop_wanted,sym:file_log_wanted,sym:port_ax_log_pb_wanted,"
+                    "sym:port_diag_row,sym:port_party_log_row,sym:port_rand_note,"
                     // the sound output's own state (audio/ai.cpp): the device's thread shares it
                     "sym:s_ao_,"
                     // RetroAchievements (owner port_main by path): on online,

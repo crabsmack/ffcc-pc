@@ -2,6 +2,7 @@
 #if TARGET_PC
 #include "../../port/p7/mog_game.h"   // Mog in multiplayer
 #include "../../port/p5/camera.h"     // the split camera's 2D from the local view
+#include "../../port/hud/buttons.h"   // the player's own buttons on the command display
 #include "../../port/p5/drawonly.h"   // ... and what only the local view draws, kept out of the game's memory
 #endif /* TARGET_PC */
 #include "ffcc/chara.h"
@@ -542,6 +543,9 @@ void CRingMenu::onDraw()
 			drawY = posY;
 			MenuPcs.DrawRect(0, drawX, drawY, labelWidth, 32.0f, 0.0f, 0.0f,
 			                                 1.0f, 1.0f, 0.0f);
+#if TARGET_PC
+			if (!port_button_draw(RING_TEX_BATTLE2, PORT_BUTTON_A, m_menuIndex, drawX + 18.0f, drawY + 15.5f, 34.0f))
+#endif
 			MenuPcs.DrawRect(0, drawX, drawY, 40.0f, 32.0f, 0.0f, 56.0f,
 			                                 1.0f, 1.0f, 0.0f);
 			break;
@@ -552,6 +556,9 @@ void CRingMenu::onDraw()
 			drawY = 24.0f + posY;
 			MenuPcs.DrawRect(0, drawX, drawY, labelWidth, 24.0f, 0.0f, 32.0f,
 			                                 1.0f, 1.0f, 0.0f);
+#if TARGET_PC
+			if (!port_button_draw(RING_TEX_BATTLE2, PORT_BUTTON_B, m_menuIndex, drawX + 12.0f, drawY + 11.5f, 26.0f))
+#endif
 			MenuPcs.DrawRect(0, drawX, drawY, 24.0f, 24.0f, 40.0f, 56.0f,
 			                                 1.0f, 1.0f, 0.0f);
 			break;

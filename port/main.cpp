@@ -73,6 +73,7 @@
 #include "debug/played_log.h"
 #include "gba/core.h"
 #include "gba/panes.h"
+#include "hud/buttons.h"
 #include "hud/maptoggle.h"
 #include "hud/menuview.h"
 #include "hud/mphud.h"
@@ -1733,6 +1734,7 @@ int main(int argc, char** argv) {
     ffcc::debug::register_dump("mem1", g_mem1, kMem1Size);
     ffcc::runtime::init(user);       // card, pad/load replay, RTC, capture (port/runtime/runtime.h)
     ffcc::gbapads::init(headless && !std::strcmp(headless, "1"));   // host controllers -> the GBAs' keys; the keyboard
+    ffcc::hud::buttons::init();      // the button pictures in the texts: which device each player uses
     ffcc::presents::init();          // FFCC_PRESENT_LOG (port/present_log.h)
     ffcc::shot::init(user);          // the screenshot key (screenshot_key; PNG to <user>/screenshots/)
     ffcc::fullscreen::init(headless && !std::strcmp(headless, "1"));   // F11, after the screenshot key's own choice

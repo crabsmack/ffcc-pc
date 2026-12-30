@@ -8,6 +8,9 @@
 #include "ffcc/strcase.h"
 #include "ffcc/system.h"
 #include "ffcc/util.h"
+#if TARGET_PC
+#include "../../port/hud/buttons.h"   // the player's own buttons in the texts
+#endif
 #include <string.h>
 #include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
 
@@ -902,6 +905,9 @@ void CMes::Draw()
 					MenuPcs.SetColor(CColor(0xFF, 0xFF, 0xFF, 0xFF));
 					MenuPcs.SetTexture(static_cast<CMenuPcs::TEX>(0x15));
 
+#if TARGET_PC
+					if (!port_button_draw(0x15, iconId, m_playerIndex, mBaseX + glyph->m_x + 11.0f, 8.0f + (mBaseY + (float)glyph->m_y) + 11.0f, 24.0f))
+#endif
 					MenuPcs.DrawRect(
 					    0, mBaseX + glyph->m_x,
 					    8.0f + (mBaseY + (float)glyph->m_y),

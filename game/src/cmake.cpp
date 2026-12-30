@@ -1,3 +1,6 @@
+#if TARGET_PC
+#include "../../port/hud/buttons.h"   // the player's own buttons beside the letters
+#endif
 #include "ffcc/math.h"
 #include "ffcc/cmake.h"
 #include "ffcc/chara.h"
@@ -798,10 +801,16 @@ inline void CMenuPcs::DrawCmakePageMark(float alpha)
         24.0f, 0.0f, 1.0f, 1.0f, 0.0f);
 #else
     MenuPcs.SetTexture(static_cast<CMenuPcs::TEX>((m_menuResultCode != 0) ? 0x68 : 0x41));
+#if TARGET_PC
+    if (!port_button_draw((m_menuResultCode != 0) ? 0x68 : 0x41, PORT_BUTTON_L, 0, 208.0f, 240.0f, 40.0f))
+#endif
     MenuPcs.DrawRect(
         0, 184.0f, 216.0f, 48.0f, 48.0f,
         0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
     double crestRightX = 568.0;
+#if TARGET_PC
+    if (!port_button_draw((m_menuResultCode != 0) ? 0x68 : 0x41, PORT_BUTTON_R, 0, 592.0f, 240.0f, 40.0f))
+#endif
     MenuPcs.DrawRect(
         0, static_cast<float>(static_cast<int>(crestRightX)), 216.0f, 48.0f, 48.0f,
         48.0f, 0.0f, 1.0f, 1.0f, 0.0f);

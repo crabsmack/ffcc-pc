@@ -46,6 +46,7 @@ The launcher's Options and GBA screens pages have them, each with a line on what
 | `pipeline_warmup` | `off`, `on` | compiles the shaders it knows before the game starts, so nothing pops in |
 | `texture_pack`, `texture_dump` | `off`, `on` | texture packs (below) |
 | `hud_placement` | `edges`, `16:9` | where the status blocks sit on ultrawide screens |
+| `button_prompts` | `auto`, `gamecube`, `xbox`, `playstation`, `switch`, `keyboard` | the buttons the game's texts show: yours, controller or keyboard, or always one kind. Use `gamecube` with a texture pack that has its own buttons |
 | `gba_screens` | `panels`, `full`, `corner` | multiplayer: how your GBA is drawn over the game: only its map and windows, the whole screen, or the whole screen in the window's corner |
 | `gba_maps` | `shared`, `each` | several players on one PC: one map with what everyone's GBA shows, or a screen each |
 | `gba_online` | `own`, `shared`, `all` | online: only your own GBA, one shared map, or everyone's |

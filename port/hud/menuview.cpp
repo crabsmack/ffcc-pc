@@ -25,6 +25,7 @@
 #include "../options.h"
 #include "../sdk/port_sdk.h"
 #include "../status.h"
+#include "buttons.h"
 #include "menuart.h"
 #include "view.h"
 
@@ -1093,6 +1094,7 @@ struct Canvas {
     ImDrawList* list = nullptr;
     ImVec2 o;      // the screen position of canvas (0, 0)
     float k = 1;   // screen pixels per canvas pixel
+    int player = 0;   // whose menu it is
     ImVec2 at(float x, float y) const { return ImVec2(o.x + x * k, o.y + y * k); }
 };
 
@@ -1189,7 +1191,12 @@ void draw_pages(const Canvas& cv, const Box& bx) {
         const float x = right ? bx.x + bx.w - 40 : bx.x, y = bx.y;
         cv.list->AddRectFilled(cv.at(x, y), cv.at(x + 40, y + 40), IM_COL32(60, 44, 20, 230), 8.0f * cv.k);
         cv.list->AddRect(cv.at(x, y), cv.at(x + 40, y + 40), IM_COL32(236, 206, 120, 255), 8.0f * cv.k, 0, 2.0f * cv.k);
-        const std::string& t = bx.rows[i].text;
+        const std::string t = bx.rows[i].text, mine = buttons::name(right ? PORT_BUTTON_GBA_R : PORT_BUTTON_GBA_L, cv.player);   // this player's own button for it
+        if (!mine.empty() && mine != t) {
+            const float w = text_w(1, mine, 0.85f), s = 0.85f * std::min(1.0f, 34.0f / w);
+            text(cv, 1, mine, x + 20 - text_w(1, mine, s) * 0.5f, y + 6 + (0.85f - s) * 14, s, kYellow, kYellowShadow);
+            continue;
+        }
         const float lx = right ? x + 14 : x + 26;   // the letter's centre; the arrow on the outer side
         text(cv, 1, t, lx - text_w(1, t, 0.85f) * 0.5f, y + 6, 0.85f, kYellow, kYellowShadow);
         const float ax = right ? x + 28 : x + 12, ay = y + 20, d = right ? 1.0f : -1.0f;
@@ -1436,6 +1443,7 @@ void compose(long long row) {
             cv.k = std::min(rw / 640.0f, rh / 448.0f);
             cv.o = ImVec2(std::round((rw - 640.0f * cv.k) * 0.5f), std::round((rh - 448.0f * cv.k) * 0.5f));
             list->PushClipRect(ImVec2(0, 0), ImVec2(rw, rh), true);
+            cv.player = c;
             draw_model(cv, v, m, 0.72f);
             list->PopClipRect();
             ++g_native;
