@@ -1,0 +1,95 @@
+ffcc-pc patch 0016: GX_AF_SPOT clamps only the angle term, so a negative distance term subtracts
+
+Why: the map objects' camera fade (CMapObj::SetDrawEnv -> CLightPcs::SetMapColorAlpha) is a
+spot light at the camera on the alpha channel with GXInitLightAttnK(0.125 / far, -0.125 / near,
+-0.015625 / near): past the distance where k0 + k1 d + k2 d^2 crosses zero the attenuation is
+negative and takes the object's alpha down to 0, so a bush or wall between the camera and the
+player fades out. Aurora computed max(0, cos_attn / dist_attn): the negative term became 0, the
+alpha stayed the ambient's 255, and the bush drew opaque over the screen (tools/port/
+picture_tests.py, boss row 12623: max 191.4, broad 27.3 against Dolphin, which shows no bush
+there; 27.3 / 7.3 with this patch, the rest being other known faults). Dolphin, the project's
+oracle, writes "attn = max(0.0, cosatt.x + cosatt.y*attn + cosatt.z*attn*attn) /
+dot(distatt, (1, dist, dist2))" (VideoCommon/LightingShaderGen.cpp at the oracle pin 2609b,
+AttenuationFunc::Spot), then adds attn * colour to the channel's accumulator and clamps the sum
+to [0, 255].
+
+What: in lighting_func()'s GX_AF_SPOT, attn = max(0.0, cos_attn) / dist_attn; the sum is clamped
+to [0, 1] after the loop as before. GX_AF_SPEC is left as it was (it clamps the distance term
+too; Dolphin does not there either, but no picture in the corpus is known to depend on it).
+New header include/aurora/gx_plant.h: aurora_set_gx_plant(flags), the planted controls of the
+GX fidelity patches (0 = all fixes on, the default); AURORA_GX_PLANT_SPOT_CLAMP brings back
+upstream's clamp (the port: FFCC_PLANT=spot_clamp; picture_tests' control).
+
+
+
+diff --git a/include/aurora/gx_plant.h b/include/aurora/gx_plant.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/gx_plant.h
+@@ -0,0 +1,25 @@
++#ifndef AURORA_GX_PLANT_H
++#define AURORA_GX_PLANT_H
++
++/*
++ * ffcc-pc patches 0016+: planted controls of the GX fidelity fixes. Each flag brings one fixed
++ * behaviour back to upstream's, so a picture check can show that it catches the fault the fix
++ * removed. 0 (the default) = every fix on. Set before the first draw: shaders and copies read the
++ * flags when they are built.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* patch 0016: GX_AF_SPOT attenuation clamped after the division (upstream), not before */
++#define AURORA_GX_PLANT_SPOT_CLAMP 0x1u
++
++void aurora_set_gx_plant(unsigned int flags);
++unsigned int aurora_get_gx_plant(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -8,8 +8,10 @@
+ #include "shader_info.hpp"
+ 
+ #include <dolphin/gx/GXEnum.h>
++#include <aurora/gx_plant.h>
+ 
+ #include <absl/container/flat_hash_set.h>
++#include <atomic>
+ #include <mutex>
+ #include <string_view>
+ #include <utility>
+@@ -809,11 +811,16 @@
+   if (cc.attnFn == GX_AF_NONE) {
+     lightAttnFn = "attn = 1.0;"s;
+   } else if (cc.attnFn == GX_AF_SPOT) {
++    // ffcc-pc patch 0016: only the angle term is clamped; a negative distance term gives a negative
++    // attenuation that subtracts from the channel (Dolphin's LightingShaderGen). The planted
++    // control (AURORA_GX_PLANT_SPOT_CLAMP) brings back upstream's max(0, cos / dist).
++    const bool spotClamp = (aurora_get_gx_plant() & AURORA_GX_PLANT_SPOT_CLAMP) != 0;
+     lightAttnFn = fmt::format(R"""(
+           var cosine = max(0.0, dot(ldir, light.dir));
+           var cos_attn = dot(light.cos_att, vec3f(1.0, cosine, cosine * cosine));
+           var dist_attn = dot(light.dist_att, vec3f(1.0, dist, dist2));
+-          attn = max(0.0, cos_attn / dist_attn);)""");
++          attn = {};)""",
++                              spotClamp ? "max(0.0, cos_attn / dist_attn)"sv : "max(0.0, cos_attn) / dist_attn"sv);
+   } else if (cc.attnFn == GX_AF_SPEC) {
+     std::string dist_attn = diffFn != GX_DF_NONE
+                                 ? "max(0.0, dot(normalize(light.dist_att), vec3f(1.0, attn, attn * attn)));"
+@@ -2045,3 +2052,8 @@
+   return webgpu::g_device.CreateShaderModule(&shaderDescriptor);
+ }
+ } // namespace aurora::gx
++
++// ffcc-pc patch 0016: the planted controls (include/aurora/gx_plant.h)
++static std::atomic<unsigned int> g_ffccGxPlant{0};
++void aurora_set_gx_plant(unsigned int flags) { g_ffccGxPlant.store(flags, std::memory_order_relaxed); }
++unsigned int aurora_get_gx_plant(void) { return g_ffccGxPlant.load(std::memory_order_relaxed); }

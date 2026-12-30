@@ -1,0 +1,321 @@
+diff --git a/src/memorycard.cpp b/src/memorycard.cpp
+--- a/src/memorycard.cpp
++++ b/src/memorycard.cpp
+@@ -15,4 +15,19 @@
+ #include "string.h"
+ #include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
++#if TARGET_PC
++// port/sdk/port_sdk.h (the game does not include it): a busy-wait under cooperative fibers moves
++// virtual time to the next event (alarm or VI field), fires it and lets a thread it readied run.
++extern "C" void port_spin_wait(void);
++// port/dm/save_codec.h: Mc::SaveDat stays native in memory; the generated
++// swapper (port/dm/save_swap.cpp) converts it to the GameCube's big-endian layout at the encode,
++// decode and checksum steps, so the card holds the GameCube's bytes.
++extern "C" void port_save_encode(void* buf, size_t size);
++extern "C" void port_save_decode(void* buf, size_t size);
++extern "C" const unsigned char* port_save_be_image(const void* dat);
++extern "C" void port_save_crc_checked(int ok);   // port/dm/save_status.cpp: the run's status JSON
++// port/dm/gc_addr.cpp: icon.dat (the card file's banner and icons) is copied raw into the save
++// file's header block, whose format is the GameCube's (big-endian texels): nothing to swap
++extern "C" void port_dm_format_swapped(const char* ext);
++#endif
+ 
+ CMemoryCardMan MemoryCardMan;
+@@ -251,5 +266,22 @@ inline void CMemoryCardMan::Crc32(int count, unsigned char* data, unsigned int*
+ void CMemoryCardMan::Init()
+ {
++#if TARGET_PC
++    {
++        // Aurora's CARDInit(game, maker) takes the codes the SDK's CARDInit() reads from the disc
++        // ID itself: the boot disc's game code (4) and maker (2), NUL-terminated
++        const DVDDiskID* id = DVDGetCurrentDiskID();
++        char game[5] = {id->gameName[0], id->gameName[1], id->gameName[2], id->gameName[3], 0};
++        char maker[3] = {id->company[0], id->company[1], 0};
++        if (game[0] == 0 || maker[0] == 0) {
++            // no disc header read yet: the pinned disc's codes (the port refuses any other disc);
++            // Aurora takes the card's region from the code's last letter ('E': USA)
++            game[0] = 'G', game[1] = 'C', game[2] = 'C', game[3] = 'E';
++            maker[0] = '0', maker[1] = '1';
++        }
++        CARDInit(game, maker);
++    }
++#else
+     CARDInit();
++#endif /* TARGET_PC */
+ 
+     m_result = 0;
+@@ -301,5 +333,9 @@ void CMemoryCardMan::DebugReadWrite(int isWrite, char* filename, void* buffer, i
+     int success = 0;
+     int result;
++#if TARGET_PC
++    u32 sectorSize;   // Aurora: CARDGetSectorSize(s32, u32*)
++#else
+     unsigned long sectorSize;
++#endif /* TARGET_PC */
+     CARDFileInfo fileInfo;
+ 
+@@ -386,5 +422,9 @@ done:
+  * JP Size: TODO
+  */
++#if TARGET_PC
++void Detach(s32 currentSlot, s32 result)
++#else
+ void Detach(long currentSlot, long result)
++#endif /* TARGET_PC */
+ {
+ 	MemoryCardMan.m_result = result;
+@@ -401,5 +441,9 @@ void Detach(long currentSlot, long result)
+  * JP Size: TODO
+  */
++#if TARGET_PC
++void Attach(s32 currentSlot, s32 result)
++#else
+ void Attach(long currentSlot, long result)
++#endif /* TARGET_PC */
+ {
+     MemoryCardMan.m_result = result;
+@@ -413,4 +457,26 @@ void Attach(long currentSlot, long result)
+     MemoryCardMan.m_currentSlot = currentSlot;
+ }
++#if TARGET_PC
++
++// Aurora's CARDMountAsync calls back inside the call; Dolphin's EXI mount
++// takes 4 fields. port/runtime delivers the callback with the measured latency under load replay.
++extern "C" void port_card_callback(const char* op, int32_t chan, int32_t result, void (*cb)(int32_t, int32_t));
++static void AttachMount(s32 currentSlot, s32 result) { port_card_callback("mount", currentSlot, result, &Attach); }
++// the save's read, write and check go the same way, so a measured latency (port/runtime's
++// table, or FFCC_CARD_LATENCY=OP=FIELDS) applies to them too; with none they call back at once
++static void AttachRead(s32 currentSlot, s32 result) { port_card_callback("read", currentSlot, result, &Attach); }
++// A write's EXI time depends on its length (Dolphin MEM1 at every field of save_write:
++// 0x4000 bytes 15 fields, 0xA000 30), so the op is named by the length McWrite passed; Aurora
++// calls back inside CARDWriteAsync, so the length set just before the call is the call's own.
++static s32 s_writeLength = 0;
++static void AttachWrite(s32 currentSlot, s32 result) {
++    const char* op = s_writeLength == 0x4000 ? "write4000" : s_writeLength == 0xA000 ? "writeA000" : "write";
++    port_card_callback(op, currentSlot, result, &Attach);
++}
++static void AttachCheck(s32 currentSlot, s32 result) { port_card_callback("check", currentSlot, result, &Attach); }
++// a synchronous card call that waits for EXI on the console (CARDSetStatus) holds its
++// caller for the op's measured fields under load replay (port/runtime's table); others return
++extern "C" void port_card_sync(const char* op);
++#endif /* TARGET_PC */
+ 
+ /*
+@@ -470,5 +536,9 @@ void CMemoryCardMan::McMount(int chan)
+     m_state = 1;
+ 
++#if TARGET_PC
++    int result = CARDMountAsync(chan, m_mountWorkArea, &Detach, &AttachMount);
++#else
+     int result = CARDMountAsync(chan, m_mountWorkArea, &Detach, &Attach);
++#endif /* TARGET_PC */
+ 
+     if (result < 0)
+@@ -620,4 +690,9 @@ int CMemoryCardMan::McSetStat(int chan)
+ 		&m_cardStat
+ 	);
++#if TARGET_PC
++	// the SDK's CARDSetStatus writes the directory over EXI and sleeps until it is done; Aurora's
++	// returns at once: port/runtime holds the caller for the measured fields
++	port_card_sync("setstatus");
++#endif
+ 
+ 	m_result = result;
+@@ -732,4 +807,7 @@ void CMemoryCardMan::McEnd()
+ void CMemoryCardMan::SetMcIconImage()
+ {
++#if TARGET_PC
++    port_dm_format_swapped(".dat");
++#endif /* TARGET_PC */
+     if (m_saveBuffer == 0)
+     {
+@@ -837,5 +915,9 @@ void CMemoryCardMan::McRead(char* buffer, int length, int offset)
+     m_state = 8;
+ 
++#if TARGET_PC
++    int result = CARDReadAsync(&m_fileInfo, buffer, length, offset, &AttachRead);
++#else
+     int result = CARDReadAsync(&m_fileInfo, buffer, length, offset, &Attach);
++#endif /* TARGET_PC */
+ 
+     if (result < 0)
+@@ -866,4 +948,7 @@ void CMemoryCardMan::McWrite(char* buffer, int length, int offset)
+     m_state = 9;
+ 
++#if TARGET_PC
++    s_writeLength = length;
++#endif /* TARGET_PC */
+     int result = CARDWriteAsync(
+         &m_fileInfo,
+@@ -871,5 +956,9 @@ void CMemoryCardMan::McWrite(char* buffer, int length, int offset)
+         length,
+         offset,
++#if TARGET_PC
++        &AttachWrite
++#else
+         &Attach
++#endif /* TARGET_PC */
+     );
+ 
+@@ -923,5 +1012,9 @@ void CMemoryCardMan::McCheck(int chan)
+     m_state = 11;
+ 
++#if TARGET_PC
++    int result = CARDCheckAsync(chan, &AttachCheck);
++#else
+     int result = CARDCheckAsync(chan, &Attach);
++#endif /* TARGET_PC */
+ 
+     if (result < 0)
+@@ -945,6 +1038,14 @@ int CMemoryCardMan::McFreeBlocks(int chan, int* bytesFree, int* filesFree)
+ {
+     int result;
++#if TARGET_PC
++    s32 localBytes;   // Aurora: CARDFreeBlocks(s32, s32*, s32*)
++#else
+     long localBytes;
++#endif /* TARGET_PC */
++#if TARGET_PC
++    s32 localFiles;
++#else
+     long localFiles;
++#endif /* TARGET_PC */
+ 
+     result = CARDFreeBlocks(chan, &localBytes, &localFiles);
+@@ -1428,4 +1529,9 @@ unsigned int CMemoryCardMan::CalcCrc(Mc::SaveDat* saveData)
+         data = (unsigned char*)saveData;
+     }
++#if TARGET_PC
++    // the CRC is over the GameCube image: the big-endian copy of the native struct (always native
++    // here: MakeSaveData before EncodeData, ChkCrc after DecodeData, ChkParty on a decoded copy)
++    data = (unsigned char*)port_save_be_image(data);
++#endif /* TARGET_PC */
+     crc = 0xFFFFFFFF;
+     Crc32(0x1C, data, &crc);
+@@ -1448,8 +1554,14 @@ unsigned int CMemoryCardMan::ChkCrc(Mc::SaveDat* saveData)
+         saveData = (Mc::SaveDat*)m_saveBuffer;
+     }
++#if TARGET_PC
++    const unsigned int ok = CalcCrc(saveData) == saveData->m_crc;
++    port_save_crc_checked(ok);
++    return ok;
++#else
+     if (CalcCrc(saveData) == saveData->m_crc) {
+         return 1;
+     }
+     return 0;
++#endif /* TARGET_PC */
+ }
+ 
+@@ -1470,4 +1582,10 @@ int CMemoryCardMan::DummySave()
+     while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+     {
++#if TARGET_PC
++        // waits for McMount(0) in DummySave (its CARD callback sets m_opDoneFlag);
++        // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++        // completions are ever deferred to a field boundary a spinning fiber must yield
++        port_spin_wait();
++#endif
+     }
+ 
+@@ -1478,4 +1596,10 @@ int CMemoryCardMan::DummySave()
+         while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+         {
++#if TARGET_PC
++            // waits for McFormat(0) in DummySave (its CARD callback sets m_opDoneFlag);
++            // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++            // completions are ever deferred to a field boundary a spinning fiber must yield
++            port_spin_wait();
++#endif
+         }
+ 
+@@ -1516,4 +1640,10 @@ int CMemoryCardMan::DummySave()
+         while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+         {
++#if TARGET_PC
++            // waits for McCreate(0) (its CARD callback sets m_opDoneFlag);
++            // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++            // completions are ever deferred to a field boundary a spinning fiber must yield
++            port_spin_wait();
++#endif
+         }
+ 
+@@ -1554,4 +1684,10 @@ int CMemoryCardMan::DummySave()
+         while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+         {
++#if TARGET_PC
++            // waits for the header/icon McWrite (its CARD callback sets m_opDoneFlag);
++            // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++            // completions are ever deferred to a field boundary a spinning fiber must yield
++            port_spin_wait();
++#endif
+         }
+ 
+@@ -1605,4 +1741,10 @@ int CMemoryCardMan::DummySave()
+     while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+     {
++#if TARGET_PC
++        // waits for the save-data McWrite (its CARD callback sets m_opDoneFlag);
++        // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++        // completions are ever deferred to a field boundary a spinning fiber must yield
++        port_spin_wait();
++#endif
+     }
+ 
+@@ -1656,4 +1798,10 @@ int CMemoryCardMan::DummyLoad()
+     while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+     {
++#if TARGET_PC
++        // waits for McMount(0) before the load (its CARD callback sets m_opDoneFlag);
++        // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++        // completions are ever deferred to a field boundary a spinning fiber must yield
++        port_spin_wait();
++#endif
+     }
+ 
+@@ -1694,4 +1842,10 @@ int CMemoryCardMan::DummyLoad()
+     while ((((u32)(-((unsigned int)m_opDoneFlag) | (int)m_opDoneFlag)) >> 31) != 1)
+     {
++#if TARGET_PC
++        // waits for the save-data McRead (its CARD callback sets m_opDoneFlag);
++        // Aurora's CARD calls back inside the call today, so this ends at once, but if CARD
++        // completions are ever deferred to a field boundary a spinning fiber must yield
++        port_spin_wait();
++#endif
+     }
+ 
+@@ -1765,6 +1919,14 @@ void CMemoryCardMan::CnvPlayTime(unsigned int frames, int* hours, int* minutes)
+ int CMemoryCardMan::McChkConnect(int chan)
+ {
++#if TARGET_PC
++    s32 type;
++#else
+     long type;
++#endif /* TARGET_PC */
++#if TARGET_PC
++    s32 sectorSize;   // Aurora: CARDProbeEx(s32, s32*, s32*)
++#else
+     long sectorSize;
++#endif /* TARGET_PC */
+ 	int result;
+ 
+@@ -1818,4 +1980,9 @@ int CMemoryCardMan::McChkConnect(int chan)
+ void CMemoryCardMan::EncodeData()
+ {
++#if TARGET_PC
++    // native -> big-endian, then the GameCube's transform (BE load, rotate left, byte-reversed store)
++    port_save_encode(m_saveBuffer, kMemoryCardSaveBufferSize);
++    return;
++#endif /* TARGET_PC */
+     Mc::SaveDat* const save = (Mc::SaveDat*)m_saveBuffer;
+     const int rotAmount = save->m_rotateKey % 0x20;
+@@ -1841,4 +2008,9 @@ void CMemoryCardMan::EncodeData()
+ void CMemoryCardMan::DecodeData()
+ {
++#if TARGET_PC
++    // the GameCube's inverse transform, then big-endian -> native
++    port_save_decode(m_saveBuffer, kMemoryCardSaveBufferSize);
++    return;
++#endif /* TARGET_PC */
+     Mc::SaveDat* const save = (Mc::SaveDat*)m_saveBuffer;
+     u32* ptr = &save->m_random;

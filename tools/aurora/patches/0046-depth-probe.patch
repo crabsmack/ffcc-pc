@@ -1,0 +1,477 @@
+ffcc-pc patch 0046: a depth probe evaluated in the draw's shader (lens-flare occlusion)
+
+Why: lens flares that
+hide behind walls. The game's lens flare (pppFrameLensFlare) peeks the
+EFB's Z with GXPeekZ on a grid around the flare's projected centre and keeps the visible fraction
+as the flare's alpha in game memory; the port's GXPeekZ answers "far" (a real readback would put
+GPU timing and resolution into game state and break the rollback digest between peers), so every
+flare shows through walls where the console (and Dolphin) hide it.
+
+What: GXAuroraSetDepthProbe() / GXAuroraDepthProbeDraws() (new header include/aurora/depth_probe.h)
+and the FIFO command GX_AURORA_DEPTH_PROBE (0x0F01, GXAurora.h). Processing it seals the EFB pass
+and continues it, keeping an R32Float snapshot of the depth as drawn so far
+(gfx::snapshot_efb_depth: resolve_pass's depth case without the FIFO drain), and turns a new
+ShaderConfig bit on for the draws that follow until the probe ends: their shader declares the
+snapshot (texture bind group binding 16, UnfilterableFloat; every bind group now carries the entry,
+the empty texture when no probe is on) and four uniform vectors (the sample grid, the reference Z,
+the console's alpha formula's inputs, the logical-to-render mapping), counts the visible samples
+the way the game's loop does (24-bit Z, refZ <= Z), applies the game's alpha formula and scales the
+TEV's output alpha by that over the alpha the draw carries. Nothing is read back to the CPU and
+nothing in the game changes; the game's m_alpha stays as the stub makes it. Draws without a probe
+get the same shaders as before (the bit is 0).
+
+
+
+diff --git a/include/aurora/depth_probe.h b/include/aurora/depth_probe.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/depth_probe.h
+@@ -0,0 +1,64 @@
++#ifndef AURORA_DEPTH_PROBE_H
++#define AURORA_DEPTH_PROBE_H
++
++/*
++ * ffcc-pc patch 0046: a depth probe for the next draws, evaluated in their shader.
++ *
++ * The game's lens flare (pppFrameLensFlare) peeks the EFB's Z on a grid around the flare's
++ * projected centre with GXPeekZ and stores the visible fraction as the flare's alpha in game memory.
++ * A port cannot read the GPU's depth back into the game without putting GPU timing and resolution
++ * into game state, so the port's GXPeekZ answers "far" and every flare shows through walls. The
++ * probe restores the console's picture without touching the game: the draws made while a probe is
++ * set (the flare's) scale their output alpha by (the alpha the console's formula gives for the
++ * samples the EFB depth shows visible) / (the alpha the draw carries), computed in the draw's
++ * fragment shader from a snapshot of the EFB depth taken where the probe is set (the GX stream's
++ * order: everything drawn before the flare).
++ *
++ * GXAuroraSetDepthProbe(p) is written to the GX FIFO (in order with the draws); NULL ends the probe.
++ * GXAuroraDepthProbeDraws(): draws recorded with a probe so far.
++ *
++ * Samples: x = x0 + i * step, y = y0 + j * step for i, j in [0, n); one counts only when
++ * 0 <= x <= limX and 0 <= y <= limY (the game's own test) and is visible when refZ <= Z(x, y) (24-bit,
++ * far 0xFFFFFF). A logical point (x, y) of the logicalW x logicalH EFB is read at render pixel
++ * (W/2 + (x + 0.5 - logicalW/2) * W/logicalW * xScale, (y + 0.5) * H/logicalH) of the W x H depth
++ * snapshot; xScale is the port's widened projection's factor ((4/3)/aspect, 1 without widescreen).
++ * The console's alpha: v = visible samples (u8), a = v == sampleCount ? 255 : u8(v * (255 /
++ * sampleCount)), then u8(int(float(a) * alphaScale)).
++ */
++
++#ifdef __cplusplus
++#include <cstdint>
++
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++enum {
++  GX_AURORA_DEPTH_PROBE_IGNORE = 1, /* planted control: the scale is 1 (the probe ignored) */
++  GX_AURORA_DEPTH_PROBE_ZERO = 2,   /* the check's baseline: the scale is 0 (the draw's contribution removed) */
++  GX_AURORA_DEPTH_PROBE_DISCARD = 4, /* the check's other baseline: every fragment of the draw discarded */
++};
++
++typedef struct GXAuroraDepthProbe {
++  int32_t x0, y0;
++  int32_t step;
++  uint32_t n;
++  int32_t limX, limY;
++  uint32_t refZ;
++  uint32_t sampleCount;
++  uint32_t stubAlpha;    /* the alpha the draw carries (all samples counted visible), > 0 */
++  float alphaScale;
++  float logicalW, logicalH;
++  float xScale;
++  uint32_t flags;        /* GX_AURORA_DEPTH_PROBE_* */
++} GXAuroraDepthProbe;
++
++void GXAuroraSetDepthProbe(const GXAuroraDepthProbe* probe);
++uint64_t GXAuroraDepthProbeDraws(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -156,6 +156,12 @@
+  * processed live; a replay hands the id to its hooks.
+  */
+ #define GX_AURORA_PORT_TAG 0x0F00
++
++/**
++ * ffcc-pc patch 0046: a depth probe for the next draws (aurora/depth_probe.h), followed by a u8
++ * (0 = end the probe; 1 = a GXAuroraDepthProbe follows, field by field as u32/f32).
++ */
++#define GX_AURORA_DEPTH_PROBE 0x0F01
+ 
+ #define GX2_SET_POLYGON_OFFSET 0x1000
+ 
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -1,4 +1,5 @@
+ #include "dolphin/gx/GXAurora.h"
++#include <aurora/depth_probe.h>
+ 
+ #include <limits>
+ 
+@@ -65,6 +66,34 @@
+   GX_WRITE_AURORA(GX_AURORA_PORT_TAG);
+   GX_WRITE_U32(id);
+ }
++
++// ffcc-pc patch 0046: the depth probe (aurora/depth_probe.h); never into a display list
++extern "C" void GXAuroraSetDepthProbe(const GXAuroraDepthProbe* p) {
++  if (aurora::gx::fifo::in_display_list()) {
++    return;
++  }
++  GX_WRITE_AURORA(GX_AURORA_DEPTH_PROBE);
++  GX_WRITE_U8(p != nullptr ? 1 : 0);
++  if (p != nullptr) {
++    GX_WRITE_U32(static_cast<u32>(p->x0));
++    GX_WRITE_U32(static_cast<u32>(p->y0));
++    GX_WRITE_U32(static_cast<u32>(p->step));
++    GX_WRITE_U32(p->n);
++    GX_WRITE_U32(static_cast<u32>(p->limX));
++    GX_WRITE_U32(static_cast<u32>(p->limY));
++    GX_WRITE_U32(p->refZ);
++    GX_WRITE_U32(p->sampleCount);
++    GX_WRITE_U32(p->stubAlpha);
++    GX_WRITE_F32(p->alphaScale);
++    GX_WRITE_F32(p->logicalW);
++    GX_WRITE_F32(p->logicalH);
++    GX_WRITE_F32(p->xScale);
++    GX_WRITE_U32(p->flags);
++  }
++  aurora::gx::fifo::publish();
++}
++
++extern "C" uint64_t GXAuroraDepthProbeDraws(void) { return aurora::gx::depth_probe_draws(); }
+ 
+ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
+   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -304,6 +304,9 @@
+   return lhs.data == rhs.data && lhs.size == rhs.size && lhs.stride == rhs.stride && lhs.le == rhs.le;
+ }
+ inline bool operator!=(const AttrArray& lhs, const AttrArray& rhs) { return !(lhs == rhs); }
++
++// ffcc-pc patch 0046: the texture bind group's binding of the depth probe's snapshot
++inline constexpr u32 DepthProbeBinding = MaxTextures * 2;
+ 
+ struct GXState {
+   struct CopyTextureKey {
+@@ -413,6 +416,15 @@
+   absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
+   gfx::ClipRect dispCopySrc{0, 0, 640, 480};
+ 
++  // ffcc-pc patch 0046: the depth probe (aurora/depth_probe.h): on while `depthProbeView` is set
++  struct DepthProbe {
++    std::array<s32, 4> grid{};   // x0, y0, step, n
++    std::array<u32, 4> ref{};    // refZ, sampleCount, stubAlpha, flags
++    std::array<f32, 4> map{};    // render pixel = (map.x + x * map.z, (y + 0.5) * map.w), map.y = alphaScale
++    std::array<s32, 4> lim{};    // limX, limY, snapshot width, height
++  } depthProbe;
++  wgpu::TextureView depthProbeView;
++
+   // Cache state
+   bool drawsBlocking = false;
+   std::array<gfx::TextureBind, MaxTextures> textures;
+@@ -438,6 +450,8 @@
+ struct ShaderInfo;
+ 
+ void initialize() noexcept;
++uint64_t depth_probe_draws() noexcept;   // ffcc-pc patch 0046
++void note_depth_probe_draw() noexcept;   // ffcc-pc patch 0046
+ void shutdown() noexcept;
+ void update() noexcept;
+ void set_viewport_policy(AuroraViewportPolicy policy) noexcept;
+@@ -504,7 +518,8 @@
+   u8 vtxStride = 0;
+   u8 lineMode : 2 = 0; // 1 = GX_LINES, 2 = GX_LINESTRIP, 3 = GX_POINTS
+   u8 fogRangeEnabled : 1 = false;
+-  u8 pad1 : 5 = 0;
++  u8 depthProbe : 1 = false; // ffcc-pc patch 0046: alpha scaled by the depth probe (aurora/depth_probe.h)
++  u8 pad1 : 4 = 0;
+   u8 pad2 = 0;
+   std::array<AttrConfig, MaxVtxAttr> attrs;
+   std::array<TevSwap, MaxTevSwap> tevSwapTable;
+@@ -543,6 +558,7 @@
+   bool usesFog : 1 = false;
+   bool lightingEnabled : 1 = false;
+   u8 lineMode : 2 = 0;
++  bool depthProbe : 1 = false; // ffcc-pc patch 0046
+ };
+ struct BindGroupRanges {
+   std::array<gfx::Range, MaxIndexAttr> vaRanges{};
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -382,6 +382,7 @@
+   config.shaderConfig = {};
+   config.shaderConfig.fogType = g_gxState.fog.type;
+   config.shaderConfig.fogRangeEnabled = g_gxState.fog.rangeEnabled;
++  config.shaderConfig.depthProbe = static_cast<bool>(g_gxState.depthProbeView);   // ffcc-pc patch 0046
+   u8 vtxOffset = 0;
+   for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7; ++i) {
+     const auto attr = static_cast<GXAttr>(i);
+@@ -496,13 +497,17 @@
+ GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {
+   ZoneScoped;
+ 
+-  if (!info.sampledTextures.any() && !info.sampledIndTextures.any()) {
++  if (!info.sampledTextures.any() && !info.sampledIndTextures.any() && !info.depthProbe) {
+     // Don't bother re-binding anything
+     return {};
+   }
+ 
+   // Using C WGPU types instead of C++ wrappers to avoid destructor overhead
+-  std::array<WGPUBindGroupEntry, MaxTextures * 2> textureEntries{};
++  // ffcc-pc patch 0046: one more entry, the depth probe's snapshot (empty unless the probe is on)
++  std::array<WGPUBindGroupEntry, MaxTextures * 2 + 1> textureEntries{};
++  textureEntries[MaxTextures * 2].binding = DepthProbeBinding;
++  textureEntries[MaxTextures * 2].textureView =
++      info.depthProbe && g_gxState.depthProbeView ? g_gxState.depthProbeView.Get() : sEmptyTextureView.Get();
+   for (u32 i = 0; i < MaxTextures; ++i) {
+     const auto& tex = g_gxState.textures[i];
+     WGPUBindGroupEntry& textureEntry = textureEntries[i * 2];
+@@ -530,7 +535,17 @@
+ 
+ void initialize() noexcept {
+   {
+-    std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2> textureEntries;
++    std::array<wgpu::BindGroupLayoutEntry, MaxTextures * 2 + 1> textureEntries;
++    // ffcc-pc patch 0046: the depth probe's R32Float snapshot, read with textureLoad
++    textureEntries[MaxTextures * 2] = {
++        .binding = DepthProbeBinding,
++        .visibility = wgpu::ShaderStage::Fragment,
++        .texture =
++            {
++                .sampleType = wgpu::TextureSampleType::UnfilterableFloat,
++                .viewDimension = wgpu::TextureViewDimension::e2D,
++            },
++    };
+     for (u32 i = 0; i < MaxTextures; ++i) {
+       textureEntries[i * 2] = {
+           .binding = i * 2,
+@@ -569,7 +584,11 @@
+     sEmptyTextureView = sEmptyTexture.CreateView();
+   }
+   {
+-    std::array<wgpu::BindGroupEntry, MaxTextures * 2> entries;
++    std::array<wgpu::BindGroupEntry, MaxTextures * 2 + 1> entries;
++    entries[MaxTextures * 2] = {
++        .binding = DepthProbeBinding,   // ffcc-pc patch 0046
++        .textureView = sEmptyTextureView,
++    };
+     for (u32 i = 0; i < MaxTextures; ++i) {
+       entries[i * 2] = {
+           .binding = i * 2,
+@@ -604,7 +623,13 @@
+   }
+ }
+ 
++// ffcc-pc patch 0046: draws recorded with a depth probe
++static std::atomic<uint64_t> sDepthProbeDraws{0};
++uint64_t depth_probe_draws() noexcept { return sDepthProbeDraws.load(std::memory_order_relaxed); }
++void note_depth_probe_draw() noexcept { sDepthProbeDraws.fetch_add(1, std::memory_order_relaxed); }
++
+ void shutdown() noexcept {
++  g_gxState.depthProbeView = {};   // ffcc-pc patch 0046
+   // TODO we should probably store this all in g_state.gx instead
+   sTextureBindGroupLayout = {};
+   for (auto& item : g_gxState.textures) {
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -410,6 +410,10 @@
+     info.uniformSize += MaxIndTexMtxs * sizeof(Mat2x4<float>);
+   }
+   info.uniformSize += info.sampledTextures.count() * sizeof(Vec4<float>);
++  if (config.depthProbe) {   // ffcc-pc patch 0046: probe_grid, probe_ref, probe_map, probe_lim
++    info.depthProbe = true;
++    info.uniformSize += 4 * sizeof(Vec4<float>);
++  }
+   info.uniformSize = gfx::align_uniform(info.uniformSize);
+   if (info.uniformSize > MaxUniformSize) {
+     Log.fatal("Uniform size exceeds maximum: {} > {}", info.uniformSize, MaxUniformSize);
+@@ -620,6 +624,13 @@
+     }
+     buf.append(texture_size_bias(get_texture(static_cast<GXTexMapID>(i))));
+   }
++  if (info.depthProbe) {   // ffcc-pc patch 0046 (aurora/depth_probe.h)
++    const auto& probe = g_gxState.depthProbe;
++    buf.append(probe.grid);
++    buf.append(probe.ref);
++    buf.append(probe.map);
++    buf.append(probe.lim);
++  }
+ }
+ 
+ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1,3 +1,4 @@
++#include "../gfx/efb_wgsl.hpp"   // ffcc-pc patch 0046: gx_z24_from_depth
+ #include "../gfx/hash.hpp"
+ #include "../gfx/types.hpp"
+ 
+@@ -1585,12 +1586,51 @@
+         "var tex{0}_samp: sampler;",
+         i, i * 2, i * 2 + 1);
+   }
++  if (info.depthProbe) {
++    // ffcc-pc patch 0046: the depth probe (aurora/depth_probe.h): the console's lens-flare alpha
++    // from the EFB depth snapshot, over the alpha the draw carries
++    uniBufAttrs +=
++        "\n    probe_grid: vec4i,"
++        "\n    probe_ref: vec4u,"
++        "\n    probe_map: vec4f,"
++        "\n    probe_lim: vec4i,";
++    texBindings += fmt::format("\n@group(2) @binding({})\nvar probe_depth: texture_2d<f32>;\n", DepthProbeBinding);
++    texBindings += gfx::efb_wgsl::z24();
++    texBindings +=
++        "\nfn depth_probe_scale() -> f32 {"
++        "\n    if ((ubuf.probe_ref.w & 1u) != 0u) { return 1.0; }"
++        "\n    if ((ubuf.probe_ref.w & 2u) != 0u) { return 0.0; }"
++        "\n    let n = ubuf.probe_grid.w;"
++        "\n    var visible = 0u;"
++        "\n    for (var j = 0; j < n; j = j + 1) {"
++        "\n        let y = ((ubuf.probe_grid.y + j * ubuf.probe_grid.z) << 16u) >> 16u;"   // the game's (s16)
++        "\n        for (var i = 0; i < n; i = i + 1) {"
++        "\n            let x = ((ubuf.probe_grid.x + i * ubuf.probe_grid.z) << 16u) >> 16u;"
++        "\n            if (x >= 0 && y >= 0 && x <= ubuf.probe_lim.x && y <= ubuf.probe_lim.y) {"
++        "\n                let px = clamp(i32(floor(ubuf.probe_map.x + f32(x) * ubuf.probe_map.z)), 0, ubuf.probe_lim.z - 1);"
++        "\n                let py = clamp(i32(floor((f32(y) + 0.5) * ubuf.probe_map.w)), 0, ubuf.probe_lim.w - 1);"
++        "\n                let z = gx_z24_from_depth(textureLoad(probe_depth, vec2i(px, py), 0).r);"
++        "\n                if (ubuf.probe_ref.x <= z) { visible = (visible + 1u) & 0xFFu; }"
++        "\n            }"
++        "\n        }"
++        "\n    }"
++        "\n    let count = ubuf.probe_ref.y;"
++        "\n    var a = 255u;"
++        "\n    if (visible != count) { a = (visible * (255u / count)) & 0xFFu; }"
++        "\n    a = u32(i32(f32(a) * ubuf.probe_map.y)) & 0xFFu;"
++        "\n    return f32(a) / f32(max(ubuf.probe_ref.z, 1u));"
++        "\n}\n";
++  }
+   if (!prevColorNormalized && !prevAlphaNormalized) {
+     fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
+   } else if (!prevColorNormalized) {
+     fragmentFn += "\n    prev = vec4f(tev_overflow_vec3f(prev.rgb), prev.a);";
+   } else if (!prevAlphaNormalized) {
+     fragmentFn += "\n    prev.a = tev_overflow_f32(prev.a);";
++  }
++  if (info.depthProbe) {   // ffcc-pc patch 0046: the probe scales the TEV's output alpha
++    fragmentFn += "\n    if ((ubuf.probe_ref.w & 4u) != 0u) { discard; }"   // GX_AURORA_DEPTH_PROBE_DISCARD
++                  "\n    prev.a = clamp(prev.a * depth_probe_scale(), 0.0, 1.0);";
+   }
+   if (config.alphaCompare) {
+     const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0);
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -496,6 +496,9 @@
+     instanceCount = vtxCount;
+   }
+   cache.lastDrawFmt = fmt;
++  if (cache.config.shaderConfig.depthProbe) {
++    note_depth_probe_draw();   // ffcc-pc patch 0046
++  }
+   gfx::push_draw_command(DrawData{
+       .pipeline = cache.pipelineRef,
+       .bindGroups = cache.bindGroups,
+@@ -815,6 +818,42 @@
+     if (sReplay == nullptr) {
+       evict_copy_texture(dest);
+     }
++  } else if (subCmd == GX_AURORA_DEPTH_PROBE) {   // ffcc-pc patch 0046 (aurora/depth_probe.h)
++    const bool on = reader.read<u8>() != 0;
++    auto& probe = g_gxState.depthProbe;
++    g_gxState.depthProbeView = {};
++    if (on) {
++      const s32 x0 = static_cast<s32>(reader.read<u32>());
++      const s32 y0 = static_cast<s32>(reader.read<u32>());
++      const s32 step = static_cast<s32>(reader.read<u32>());
++      const u32 n = reader.read<u32>();
++      const s32 limX = static_cast<s32>(reader.read<u32>());
++      const s32 limY = static_cast<s32>(reader.read<u32>());
++      const u32 refZ = reader.read<u32>();
++      const u32 sampleCount = reader.read<u32>();
++      const u32 stubAlpha = reader.read<u32>();
++      const f32 alphaScale = reader.read<f32>();
++      const f32 logicalW = reader.read<f32>();
++      const f32 logicalH = reader.read<f32>();
++      const f32 xScale = reader.read<f32>();
++      const u32 flags = reader.read<u32>();
++      uint32_t width = 0;
++      uint32_t height = 0;
++      // the EFB's depth as drawn so far (the pass is sealed and continued, as for an EFB copy)
++      auto view = (stubAlpha != 0 && sampleCount != 0 && n != 0 && logicalW > 0.f && logicalH > 0.f)
++                      ? gfx::snapshot_efb_depth(width, height)
++                      : wgpu::TextureView{};
++      if (view && width && height) {
++        const f32 sx = static_cast<f32>(width) / logicalW * xScale;
++        probe.grid = {x0, y0, step, static_cast<s32>(n)};
++        probe.ref = {refZ, sampleCount, stubAlpha, flags};
++        probe.map = {static_cast<f32>(width) * 0.5f + (0.5f - logicalW * 0.5f) * sx, alphaScale, sx,
++                     static_cast<f32>(height) / logicalH};
++        probe.lim = {limX, limY, static_cast<s32>(width), static_cast<s32>(height)};
++        g_gxState.depthProbeView = std::move(view);
++      }
++    }
++    g_gxState.dirty |= DirtyPipeline | DirtyTextures | DirtyUniform;
+   } else if (subCmd == GX_AURORA_PORT_TAG) {   // ffcc-pc patch 0026
+     const u32 id = reader.read<u32>();
+     if (sReplay != nullptr && sReplay->tag != nullptr) {
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -122,6 +122,10 @@
+                 float clearDepthValue);
+ // ffcc-pc patch 0013: the game asked for a display copy (GXCopyDisp) in the frame being recorded
+ void note_display_copy() noexcept;
++// ffcc-pc patch 0046: the EFB's depth as drawn so far, as an R32Float snapshot of the render size
++// (the pass is sealed and continued, as resolve_pass does, without draining the FIFO: called while
++// it is processed); null in an offscreen pass, outside a frame or where depth snapshots are unsupported
++wgpu::TextureView snapshot_efb_depth(uint32_t& width, uint32_t& height);
+ uint32_t align_uniform(uint32_t value);
+ Vec2<uint32_t> get_render_target_size() noexcept;
+ void set_viewport(const Viewport& viewport) noexcept;
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1354,6 +1354,29 @@
+   return true;
+ }
+ 
++// ffcc-pc patch 0046: resolve_pass's depth-only EFB case, without the FIFO drain (the caller is the
++// FIFO's own processing: the depth probe, aurora/depth_probe.h)
++wgpu::TextureView snapshot_efb_depth(uint32_t& width, uint32_t& height) {
++  width = height = 0;
++  if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen ||
++      !tex_copy_conv::snapshot_depth_supported()) {
++    return {};
++  }
++  auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
++  width = prevPass.colorAttachments[SceneColorAttachmentIndex].size.width;
++  height = prevPass.colorAttachments[SceneColorAttachmentIndex].size.height;
++  if (!width || !height) {
++    return {};
++  }
++  auto& entry = acquire_pass_snapshot(width, height, false, true, false);
++  prevPass.snapshotDepthDst = entry.depth.view;
++  wgpu::TextureView view = entry.depth.view;
++  prevPass.discardable = !prevPass.has_consumer() && !prevPass.has_content();
++  enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
++  resume_pass_loading(prevPass);
++  return view;
++}
++
+ bool readback::capture_color(StreamHandle stream, uint64_t key, uint32_t* widthOut, uint32_t* heightOut) {
+   gx::fifo::drain();
+   if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || !valid_stream(stream)) {

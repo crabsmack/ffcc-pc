@@ -1,0 +1,631 @@
+ffcc-pc patch 0009: raw card images written off the game thread (opt-in, aurora_card_set_async)
+
+Why. In free play with the real-time pacer at 4K, save_write missed 0.3% of its frames
+(G7's bound: 0.1%), all at the save's three card ops. Measured with the port's FFCC_SAMPLE
+(rows 1,539 / 1,541 / 1,542: 71, 54 and 63 ms of host work): every write op opens an
+AtomicFileWriter in UpdateExisting mode, which copies the whole 16 MiB image to a temporary file,
+then flushes (FlushFileBuffers: ~85% of the samples) and renames it, on the calling thread:
+CARDWrite 0x4000, CARDSetStatus's commit, CARDWrite 0xA000.
+
+What: with aurora_card_set_async(true) before CARDInit, each raw channel keeps the image in memory
+(read once at open). Reads are served from it; writes change it at once and stage the changed
+byte ranges for a worker thread, which applies them to its own copy and writes the whole image to
+"<image>.tmp-async", flushes, closes and renames it over the image (holding card_fs_mutex() for
+the rename only; probeCardFile and CARD_READY take it too, so a by-name query never runs during
+the replace).
+
+Order and reads: an op's ranges are queued whole at the op's end (never half an op: its data
+without its directory), ops in issue order, applied in that order; reads are served from the
+in-memory image, which the calling thread changed before the call returned, so a read sees every
+earlier write. Every CARD call returns what it returns synchronously, in the same call; the bytes
+that reach the disk are the same bytes, and ops that arrive while the worker is busy are merged
+into its next image (an image is always the state between two ops).
+
+Crash safety is Aurora's own: the image is only ever replaced by a complete, flushed file, so a
+power cut leaves the previous image or the new one, never a torn one; what can be lost is the
+image still being written. aurora_card_flush() waits for every channel (the port calls it at
+every exit that writes its status, std::_Exit with no destructors); aurora_card_flush_for() is the
+crash handler's: no lock, a timeout. open(), close() and format() drain the worker first. Failed
+writes are logged, counted and retried with the next op or flush. aurora_card_set_async_test_delay
+holds the worker before each image (tests: an exit right after a write must still find it). Off
+(the default), nothing changes. The raw-image tool functions (aurora_card_raw_*) never turn it on.
+
+
+
+diff --git a/include/aurora/card.h b/include/aurora/card.h
+--- a/include/aurora/card.h
++++ b/include/aurora/card.h
+@@ -37,6 +37,44 @@
+ /** Closes and reopens a mounted channel so external filesystem changes are discovered. */
+ bool aurora_card_remount(s32 channel);
+ 
++/**
++ * ffcc-pc patch 0009. Asynchronous persistence of raw card images (CARD_RAWIMAGE). Call before
++ * CARDInit(); off by default (Aurora's own behaviour: every write op copies the whole image to a
++ * temporary file, flushes it and renames it over the image, on the calling thread).
++ *
++ * On: each channel keeps the image in memory; reads are served from it and writes change it at
++ * once, so every CARD call returns what it returns synchronously. A worker thread then writes the
++ * whole image to "<image>.tmp-async", flushes it and renames it over the image: the file on disk is
++ * always a complete image from between two CARD calls, never a torn one. Writes that arrive while
++ * the worker is busy are merged into its next image.
++ */
++void aurora_card_set_async(bool on);
++
++typedef struct AuroraCardWriteStats {
++  u32 images;       /* images the workers wrote (renamed over the card) */
++  u32 errors;       /* failed attempts to write an image (each retried on the next op or flush) */
++  u32 pending;      /* channels whose last image did not reach the disk */
++  double max_ms;    /* the slowest image write: temp file, flush and rename */
++  double total_ms;
++} AuroraCardWriteStats;
++
++/**
++ * Waits until every channel's worker has written the image the game last changed (ffcc-pc patch
++ * 0007; nothing to wait for when the async mode is off). Returns false if any channel's last image
++ * failed to reach the disk. stats may be null.
++ */
++bool aurora_card_flush(AuroraCardWriteStats* stats);
++
++/**
++ * For a crash handler (ffcc-pc patch 0009): like aurora_card_flush, but it takes no lock (the
++ * faulting thread may hold one) and gives up after timeout_ms. True when every CARD op that
++ * returned before the call is on disk.
++ */
++bool aurora_card_flush_for(u32 timeout_ms);
++
++/** Tests only (ffcc-pc patch 0009): each worker sleeps ms before writing an image (0: off). */
++void aurora_card_set_async_test_delay(u32 ms);
++
+ /** Calls visit for each filename matching game and maker. Returns false if the image cannot be read. */
+ bool aurora_card_raw_list(const char* imagePath, const char* game, const char* maker,
+                           void (*visit)(const char* fileName, void* userData), void* userData);
+diff --git a/lib/card/CardRawFile.hpp b/lib/card/CardRawFile.hpp
+--- a/lib/card/CardRawFile.hpp
++++ b/lib/card/CardRawFile.hpp
+@@ -2,7 +2,10 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <memory>
++#include <mutex>
+ #include <string>
++#include <vector>
+ 
+ #include "FileIO.hpp"
+ #include "../io.hpp"
+@@ -15,6 +18,18 @@
+ #include "ICard.hpp"
+ 
+ namespace aurora::card {
++
++// ffcc-pc patch 0009: the worker that writes a raw image off the game thread (CardRawFile.cpp).
++class CardAsyncWriter;
++// Held by a worker across its rename and by every by-name query of a card file (probeCardFile,
++// card.cpp's CARD_READY), so a query never runs during a replace.
++std::mutex& card_fs_mutex();
++struct CardAsyncTotals {
++  uint32_t images = 0, errors = 0;
++  double max_ms = 0, total_ms = 0;
++};
++CardAsyncTotals card_async_totals();
++void card_set_async_test_delay(uint32_t ms);
+ 
+ class CardRawFile : public ICard {
+ #pragma pack(push, 4)
+@@ -67,6 +82,16 @@
+   bool m_opened = false;
+   ECardResult _pumpOpen();
+ 
++  // ffcc-pc patch 0009: asynchronous persistence (CardRawFile.cpp, CardAsyncWriter)
++  bool m_async = false;
++  std::vector<uint8_t> m_image;                 // the whole image, as the file will be
++  std::unique_ptr<CardAsyncWriter> m_writer;    // set while open with m_async
++  bool _imageWrite(uint64_t offset, const void* src, size_t size);
++  bool _imageRead(uint64_t offset, void* dst, size_t size) const;
++  void _writeMetadataImage();
++  void _startWriter();
++  void _stopWriter();
++
+ public:
+   CardRawFile();
+   CardRawFile(const CardRawFile& other) = delete;
+@@ -83,6 +108,13 @@
+   void InitCard(const char* game = nullptr, const char* maker = nullptr) override;
+ 
+   ~CardRawFile() override;
++
++  /** ffcc-pc patch 0009: keep the image in memory and persist it on a worker (before open()). */
++  void setAsyncWrites(bool on) { m_async = on; }
++  /** Waits for the worker; true when the image the game last changed is on disk (or not async). */
++  bool flushWrites();
++  /** For a crash handler: waits at most timeoutMs, takes no lock; true when the ops so far are on disk. */
++  bool flushWritesFor(uint32_t timeoutMs) const;
+ 
+   /**
+    * @brief openFile
+diff --git a/lib/card/CardRawFile.cpp b/lib/card/CardRawFile.cpp
+--- a/lib/card/CardRawFile.cpp
++++ b/lib/card/CardRawFile.cpp
+@@ -1,6 +1,10 @@
+ #include "CardRawFile.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <thread>
+ #include <cstdio>
+ #include <cstring>
+ #include <filesystem>
+@@ -9,6 +13,9 @@
+ #include "../io.hpp"
+ #include "../internal.hpp"
+ #include "SRAM.hpp"
++
++#include <SDL3/SDL_error.h>
++#include <SDL3/SDL_filesystem.h>
+ 
+ namespace aurora::card {
+ namespace {
+@@ -28,7 +35,241 @@
+ }
+ 
+ void null_file_access() { fprintf(stderr, "Attempted to access null file\n"); }
++
++std::mutex s_totalsMutex;
++CardAsyncTotals s_totals;
++std::atomic<uint32_t> s_testDelayMs{0};
+ } // namespace
++
++void card_set_async_test_delay(const uint32_t ms) { s_testDelayMs.store(ms); }
++
++std::mutex& card_fs_mutex() {
++  static std::mutex m;
++  return m;
++}
++
++CardAsyncTotals card_async_totals() {
++  std::lock_guard lock(s_totalsMutex);
++  return s_totals;
++}
++
++// ffcc-pc patch 0009. Aurora writes a raw image with an AtomicFileWriter per op: the whole image
++// (16 MiB for a 2043-block card) is copied to a temporary file, flushed and renamed over the image,
++// on the game's thread (measured in FFCC, 4K window, real-time pacer: 54-71 ms per op, ~85% of it
++// in FlushFileBuffers). This worker does the same write off the game's thread. It keeps its own
++// copy of the image (`m_disk`); the game thread stages each changed byte range of an op (stage():
++// a copy of the bytes, ~56 KiB for a save) and kick()s at the op's end, which queues the op whole;
++// the worker applies the queued ranges in issue order to m_disk and writes all of it to
++// "<image>.tmp-async", flushes, closes and renames it
++// over the image (holding card_fs_mutex() for the rename only). Crash safety is Aurora's: the image
++// is only ever replaced by a complete, flushed file. A failed write is logged, counted, and
++// retried with the next kick() or drain().
++class CardAsyncWriter {
++public:
++  CardAsyncWriter(const std::filesystem::path& target, std::vector<uint8_t> image)
++  : m_target(io::fs_path_to_string(target)), m_temp(m_target + ".tmp-async"), m_disk(std::move(image)) {
++    m_thread = std::thread([this] { run(); });
++  }
++
++  ~CardAsyncWriter() {
++    {
++      std::lock_guard lock(m_mutex);
++      m_stop = true;
++    }
++    m_cv.notify_all();
++    m_thread.join();   // writes whatever is still requested first
++  }
++
++  CardAsyncWriter(const CardAsyncWriter&) = delete;
++  CardAsyncWriter& operator=(const CardAsyncWriter&) = delete;
++
++  // The ranges of the op in progress (the game thread's only), published by kick() at the op's end,
++  // so the worker never writes half an op (an op's data without its directory).
++  bool stage(uint64_t offset, const void* src, size_t size) {
++    if (offset > m_disk.size() || size > m_disk.size() - offset) {
++      return false;
++    }
++    const auto* p = static_cast<const uint8_t*>(src);
++    m_op.push_back(Range{offset, std::vector<uint8_t>(p, p + size)});
++    return true;
++  }
++
++  // The end of one CARD op: its ranges join the queue, in issue order, and the worker is woken.
++  void kick() {
++    {
++      std::lock_guard lock(m_mutex);
++      for (Range& r : m_op) {
++        m_staged.push_back(std::move(r));
++      }
++      m_op.clear();
++      m_requested.fetch_add(1);
++    }
++    m_cv.notify_all();
++  }
++
++  bool drain() {
++    std::unique_lock lock(m_mutex);
++    if (!m_lastOk && m_requested == m_completed) {
++      m_requested.fetch_add(1);   // the last image failed: try once more
++      m_cv.notify_all();
++    }
++    m_doneCv.wait(lock, [this] { return m_completed == m_requested; });
++    return m_lastOk;
++  }
++
++  // For a crash handler: no lock is taken (the faulting thread may hold m_mutex), and it gives up
++  // after timeoutMs. True when every op published before the call reached the disk.
++  bool drainFor(uint32_t timeoutMs) const {
++    const uint64_t want = m_requested.load();
++    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
++    while (m_completed.load() < want) {
++      if (std::chrono::steady_clock::now() >= end) {
++        return false;
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    return m_lastOk.load();
++  }
++
++private:
++  struct Range {
++    uint64_t offset;
++    std::vector<uint8_t> bytes;
++  };
++
++  void run() {
++    std::unique_lock lock(m_mutex);
++    for (;;) {
++      m_cv.wait(lock, [this] { return m_stop || m_requested != m_completed; });
++      if (m_requested == m_completed) {
++        break;   // stopping, nothing left to write
++      }
++      const uint64_t target = m_requested;
++      std::vector<Range> ranges;
++      ranges.swap(m_staged);
++      lock.unlock();
++      for (const Range& r : ranges) {   // in issue order: a later write of the same bytes wins
++        std::memcpy(m_disk.data() + r.offset, r.bytes.data(), r.bytes.size());
++      }
++      // tests only (aurora_card_set_async_test_delay): held while the delay lasts, re-read every millisecond,
++      // so setting it to 0 releases a held image at once (ffcc-pc: card_tests holds an image until the
++      // drain, not for a wall-clock time a loaded machine outlasts)
++      for (const auto held = std::chrono::steady_clock::now();
++           std::chrono::steady_clock::now() - held < std::chrono::milliseconds(s_testDelayMs.load());) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++      }
++      const bool ok = persist();
++      lock.lock();
++      m_completed = target;
++      m_lastOk = ok;
++      m_doneCv.notify_all();
++    }
++  }
++
++  bool persist() {
++    const auto t0 = std::chrono::steady_clock::now();
++    bool ok = false;
++    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
++      if (attempt != 0) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(20));   // e.g. a scanner holding the image
++      }
++      auto stream = io::open_file(io::fs_path_from_string(m_temp), "wb");
++      if (!stream) {
++        continue;
++      }
++      const bool written = io::write_exact(stream.get(), m_disk.data(), m_disk.size()) && SDL_FlushIO(stream.get());
++      const bool closed = SDL_CloseIO(stream.release());
++      if (!written || !closed) {
++        SDL_RemovePath(m_temp.c_str());
++        continue;
++      }
++      std::lock_guard fsLock(card_fs_mutex());
++      ok = SDL_RenamePath(m_temp.c_str(), m_target.c_str());
++    }
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    std::lock_guard lock(s_totalsMutex);
++    if (ok) {
++      ++s_totals.images;
++    } else {
++      ++s_totals.errors;
++      SDL_RemovePath(m_temp.c_str());
++      Log.error("Failed to write raw card image {}: {}", m_target, SDL_GetError());
++    }
++    s_totals.max_ms = std::max(s_totals.max_ms, ms);
++    s_totals.total_ms += ms;
++    return ok;
++  }
++
++  std::string m_target, m_temp;
++  std::vector<uint8_t> m_disk;   // the worker's copy: touched only by run() after construction
++  std::mutex m_mutex;
++  std::condition_variable m_cv, m_doneCv;
++  std::vector<Range> m_op;       // the op in progress (game thread)
++  std::vector<Range> m_staged;   // published ops, oldest first (under m_mutex)
++  std::atomic<uint64_t> m_requested{0}, m_completed{0};   // written under m_mutex, read lock-free by drainFor
++  std::atomic<bool> m_lastOk{true};
++  bool m_stop = false;
++  std::thread m_thread;
++};
++
++bool CardRawFile::flushWritesFor(uint32_t timeoutMs) const { return m_writer ? m_writer->drainFor(timeoutMs) : true; }
++
++bool CardRawFile::_imageWrite(uint64_t offset, const void* src, size_t size) {
++  if (!m_writer || offset > m_image.size() || size > m_image.size() - offset) {
++    return false;
++  }
++  std::memcpy(m_image.data() + offset, src, size);
++  return m_writer->stage(offset, src, size);
++}
++
++bool CardRawFile::_imageRead(uint64_t offset, void* dst, size_t size) const {
++  if (offset > m_image.size() || size > m_image.size() - offset) {
++    return false;
++  }
++  std::memcpy(dst, m_image.data() + offset, size);
++  return true;
++}
++
++// _writeMetadata's bytes, into the image (m_writer set).
++void CardRawFile::_writeMetadataImage() {
++  m_tmpCh = m_ch;
++  m_tmpCh._swapEndian();
++  _imageWrite(0, m_tmpCh.raw.data(), BlockSize);
++  for (size_t i = 0; i < m_dirs.size(); ++i) {
++    m_tmpDirs[i] = m_dirs[i];
++    m_tmpDirs[i].updateChecksum();
++    m_tmpDirs[i].swapEndian();
++    _imageWrite(BlockSize * (1 + i), m_tmpDirs[i].raw.data(), BlockSize);
++    m_tmpBats[i] = m_bats[i];
++    m_tmpBats[i].updateChecksum();
++    m_tmpBats[i].swapEndian();
++    _imageWrite(BlockSize * (3 + i), m_tmpBats[i].raw.data(), BlockSize);
++  }
++}
++
++void CardRawFile::_startWriter() {
++  if (!m_async || !m_fileHandle || m_writer) {
++    return;
++  }
++  auto data = io::read_file(m_filename);
++  if (!data) {
++    Log.warn("Raw card image {} not read whole; writing it synchronously", io::fs_path_to_string(m_filename));
++    return;
++  }
++  m_image = std::move(*data);
++  m_writer = std::make_unique<CardAsyncWriter>(m_filename, m_image);
++}
++
++void CardRawFile::_stopWriter() {
++  if (m_writer) {
++    m_writer->drain();
++    m_writer.reset();
++  }
++  m_image.clear();
++  m_image.shrink_to_fit();
++}
++
++bool CardRawFile::flushWrites() { return m_writer ? m_writer->drain() : true; }
+ 
+ void CardRawFile::CardHeader::_swapEndian() {
+   m_formatTime = bswap(m_formatTime);
+@@ -57,6 +298,9 @@
+   m_maxBlock = other.m_maxBlock;
+   std::copy(std::cbegin(other.m_game), std::cend(other.m_game), std::begin(m_game));
+   std::copy(std::cbegin(other.m_maker), std::cend(other.m_maker), std::begin(m_maker));
++  m_async = other.m_async;   // ffcc-pc patch 0009
++  m_image = std::move(other.m_image);
++  m_writer = std::move(other.m_writer);
+ }
+ 
+ CardRawFile& CardRawFile::operator=(CardRawFile&& other) {
+@@ -73,6 +317,9 @@
+   m_maxBlock = other.m_maxBlock;
+   std::copy(std::cbegin(other.m_game), std::cend(other.m_game), std::begin(m_game));
+   std::copy(std::cbegin(other.m_maker), std::cend(other.m_maker), std::begin(m_maker));
++  m_async = other.m_async;   // ffcc-pc patch 0009 (close() above drained ours)
++  m_image = std::move(other.m_image);
++  m_writer = std::move(other.m_writer);
+ 
+   return *this;
+ }
+@@ -409,6 +656,44 @@
+     }
+     return result;
+   };
++  if (m_writer) {
++    // ffcc-pc patch 0009: the same block walk, into the image, then one kick for the worker. The
++    // whole walk is checked first, so a bad chain changes nothing (as the discarded temp file did).
++    std::vector<std::pair<uint32_t, size_t>> chunks;
++    uint16_t walk = file->m_firstBlock;
++    for (uint16_t i = 0; i < static_cast<uint16_t>(fh.offset / BlockSize); i++)
++      walk = m_bats[m_currentBat].getNextBlock(walk);
++    uint32_t walkOffset = fh.offset % BlockSize;
++    for (size_t left = size; left;) {
++      if (walk < FSTBlocks || walk >= m_maxBlock) {
++        return failWrite(ECardResult::BROKEN);
++      }
++      const size_t n = std::min<size_t>(left, BlockSize - walkOffset);
++      const uint32_t offset = (walk * BlockSize) + walkOffset;
++      if (offset + n > m_image.size()) {
++        return failWrite(ECardResult::IOERROR);
++      }
++      chunks.emplace_back(offset, n);
++      left -= n;
++      walkOffset += n;
++      if (walkOffset >= BlockSize) {
++        walk = m_bats[m_currentBat].getNextBlock(walk);
++        walkOffset = 0;
++      }
++    }
++    const uint8_t* src = static_cast<const uint8_t*>(buf);
++    for (const auto& [offset, n] : chunks) {
++      _imageWrite(offset, src, n);
++      src += n;
++    }
++    if (m_dirty) {
++      _writeMetadataImage();
++    }
++    m_writer->kick();
++    m_dirty = false;
++    fh.offset += size;
++    return ECardResult::READY;
++  }
+   auto writer = io::open_atomic_file(m_filename, io::AtomicFileMode::UpdateExisting);
+   if (!writer) {
+     return failWrite(ECardResult::IOERROR);
+@@ -489,7 +774,7 @@
+     if (cacheSize + blockOffset > BlockSize)
+       cacheSize = BlockSize - blockOffset;
+     uint32_t offset = (curBlock * BlockSize) + blockOffset;
+-    if (!m_fileHandle.fileRead(tmpBuf, cacheSize, offset))
++    if (!(m_writer ? _imageRead(offset, tmpBuf, cacheSize) : m_fileHandle.fileRead(tmpBuf, cacheSize, offset)))
+       return ECardResult::FATAL_ERROR;
+     tmpBuf += cacheSize;
+     rem -= cacheSize;
+@@ -805,6 +1090,7 @@
+ void CardRawFile::getEncoding(uint16_t& encoding) const { encoding = m_ch.m_encoding; }
+ 
+ ECardResult CardRawFile::format(ECardSlot id, ECardSize size, EEncoding encoding) {
++  _stopWriter();   // ffcc-pc patch 0009: format writes the file itself; the worker restarts below
+   m_ch.raw.fill(0xFF);
+ 
+   uint64_t rand = static_cast<uint64_t>(getGCTime());
+@@ -845,10 +1131,12 @@
+   }
+   m_fileHandle = FileIO{m_filename};
+   m_opened = true;
++  _startWriter();   // ffcc-pc patch 0009
+   return m_fileHandle ? ECardResult::READY : ECardResult::IOERROR;
+ }
+ 
+ ProbeResults CardRawFile::probeCardFile(const std::filesystem::path& filename) {
++  std::lock_guard fsLock(card_fs_mutex());   // ffcc-pc patch 0009: never during a worker's rename
+   if (!std::filesystem::exists(filename))
+     return {ECardResult::NOCARD, 0, 0};
+   return {ECardResult::READY, static_cast<uint32_t>(std::filesystem::file_size(filename) / BlockSize) / MbitToBlocks,
+@@ -979,6 +1267,12 @@
+   if (!m_dirty) {
+     return ECardResult::READY;
+   }
++  if (m_writer) {   // ffcc-pc patch 0009
++    _writeMetadataImage();
++    m_writer->kick();
++    m_dirty = false;
++    return ECardResult::READY;
++  }
+   auto writer = io::open_atomic_file(m_filename, io::AtomicFileMode::UpdateExisting);
+   if (!writer || !_writeMetadata(writer.get()) || !writer.commit()) {
+     open(m_filename);
+@@ -989,6 +1283,7 @@
+ }
+ 
+ bool CardRawFile::open(const std::filesystem::path& filepath) {
++  _stopWriter();   // ffcc-pc patch 0009: what the worker still holds reaches the disk first
+   m_opened = false;
+   m_dirty = false;
+   m_filename = filepath;
+@@ -1005,6 +1300,7 @@
+     if (!m_fileHandle.fileRead(m_bats[1].raw.data(), BlockSize, BlockSize * 4))
+       return false;
+     _repairCard();
++    _startWriter();   // ffcc-pc patch 0009
+     return true;
+   }
+   return false;
+@@ -1014,8 +1310,10 @@
+   m_opened = false;
+   if (m_fileHandle) {
+     commit();
++    _stopWriter();   // ffcc-pc patch 0009: waits for the image to reach the disk
+     m_fileHandle = {};
+   }
++  _stopWriter();
+ }
+ 
+ ECardResult CardRawFile::getError() const {
+diff --git a/lib/dolphin/card.cpp b/lib/dolphin/card.cpp
+--- a/lib/dolphin/card.cpp
++++ b/lib/dolphin/card.cpp
+@@ -17,6 +17,14 @@
+ aurora::Module Log("aurora::card");
+ std::array<std::unique_ptr<aurora::card::ICard>, 2> CardChannels = {{}};
+ std::array<std::filesystem::path, 2> cardPaths;
++// ffcc-pc patch 0009: the raw channels (CardChannels' CardRawFile objects) and the async switch
++std::array<aurora::card::CardRawFile*, 2> RawChannels = {{}};
++bool AsyncWrites = false;
++
++bool card_file_exists(const std::filesystem::path& path) {
++  std::lock_guard fsLock(aurora::card::card_fs_mutex());   // never during a worker's rename
++  return std::filesystem::exists(path);
++}
+ 
+ constexpr uint16_t CARD_SECTOR_SIZE = 8192;
+ 
+@@ -37,7 +45,7 @@
+ 
+ #define GET_CARD(slot) CardChannels[slot]
+ #define CARD_USE_GCI_FOLDER SelectedFileType == CARD_GCIFOLDER
+-#define CARD_READY(slot) (CARD_USE_GCI_FOLDER ? true : std::filesystem::exists(CardChannels[slot]->cardFilename()))
++#define CARD_READY(slot) (CARD_USE_GCI_FOLDER ? true : card_file_exists(CardChannels[slot]->cardFilename()))
+ #define CARD_STUB Log.debug("{} is stubbed.", __FUNCTION__);
+ 
+ bool Initialized = false;
+@@ -129,6 +137,40 @@
+   CardChannels[channel]->close();
+   return CardChannels[channel]->open(cardPaths[channel]);
+ }
++
++void aurora_card_set_async(const bool on) { AsyncWrites = on; }
++
++bool aurora_card_flush(AuroraCardWriteStats* stats) {
++  bool ok = true;
++  u32 pending = 0;
++  for (aurora::card::CardRawFile* raw : RawChannels) {
++    if (raw != nullptr && !raw->flushWrites()) {
++      ok = false;
++      ++pending;
++    }
++  }
++  if (stats != nullptr) {
++    const aurora::card::CardAsyncTotals t = aurora::card::card_async_totals();
++    stats->images = t.images;
++    stats->errors = t.errors;
++    stats->pending = pending;
++    stats->max_ms = t.max_ms;
++    stats->total_ms = t.total_ms;
++  }
++  return ok;
++}
++
++bool aurora_card_flush_for(const u32 timeout_ms) {
++  bool ok = true;
++  for (const aurora::card::CardRawFile* raw : RawChannels) {
++    if (raw != nullptr && !raw->flushWritesFor(timeout_ms)) {
++      ok = false;
++    }
++  }
++  return ok;
++}
++
++void aurora_card_set_async_test_delay(const u32 ms) { aurora::card::card_set_async_test_delay(ms); }
+ 
+ bool aurora_card_raw_list(const char* imagePath, const char* game, const char* maker,
+                           void (*visit)(const char* fileName, void* userData), void* userData) {
+@@ -300,9 +342,13 @@
+ 
+   for (int i = 0; i < CardChannels.size(); ++i) {
+     switch (SelectedFileType) {
+-    case CARD_RAWIMAGE:
+-      CardChannels[i] = std::make_unique<aurora::card::CardRawFile>();
++    case CARD_RAWIMAGE: {
++      auto raw = std::make_unique<aurora::card::CardRawFile>();
++      raw->setAsyncWrites(AsyncWrites);   // ffcc-pc patch 0009
++      RawChannels[i] = raw.get();
++      CardChannels[i] = std::move(raw);
+       break;
++    }
+     case CARD_GCIFOLDER:
+       CardChannels[i] = std::make_unique<aurora::card::CardGciFolder>();
+       break;

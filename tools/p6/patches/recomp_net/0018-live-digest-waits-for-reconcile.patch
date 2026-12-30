@@ -1,0 +1,126 @@
+ffcc-pc patch 0018: a live tick's digest waits until reconcile has compared the remote rows it predicted
+
+Why: a peer notes its digest of a live tick in the hash chain the moment the tick ends
+(rb_hc_note_local in the live finish). When the tick ran on a remote row the peer only predicted and
+the other peer's digest of that tick had already arrived, the watermark (try_advance) moved past it at
+once; reconcile scans only past the watermark, so the predicted row was never compared with the one
+that came: kept in the input history as the timeline's row, never corrected. Harmless to the state only
+when the row changed nothing (the digests agreed); but whether an injected misprediction (the validation
+injector, FORCE_MISPREDICT) opened an episode then depended on which of the two came first on the host:
+measured in an ffcc-pc test (2 seats, 0 ms, FORCE_MISPREDICT=2 on the guest, a single-player scenario
+whose rows change nothing): 1,089 injections took, 27 episodes, 1,062 confirmed ticks holding the
+invented row (the two timelines' rows unequal); and no try of four had a restore cross the save tick
+the test is about.
+
+What: the live finish notes its digest through rb_live_note: into the chain at once when every remote
+row of the tick is real, else held (per tick, RNET_HC_RING of them) until rb_release_held, called right
+after rb_reconcile_wire in every poll, sees the rows compared (promoted, owed or an episode begun: the
+order reconcile winning gave before) or out of the input history. Any other note of the tick (a replay's,
+a roll-forward's) supersedes a held one. A tick whose rows were all real is noted as before.
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -413,6 +413,20 @@ struct RNetRbDriver {
+     uint32_t replay_dig[RNET_RB_PEER_SEAL_MASK_BITS];
+     uint64_t replay_dig_mask;
+ 
++    /* ffcc-pc patch 0018: a live tick run on a remote row this peer only
++     * predicted keeps its digest out of the chain until reconcile has compared
++     * that row (rb_live_note, rb_release_held). Noted at once, the peer's
++     * digest could confirm the tick first (try_advance) -- reconcile scans only
++     * past the watermark, so an invented row that left the state equal was
++     * never compared: kept as the timeline's row, never corrected, and the
++     * validation injector's episodes happened only when reconcile won that
++     * race (measured, 2 seats 0 ms, FORCE_MISPREDICT=2: 27 episodes of 1,089
++     * injections; 1,062 confirmed ticks holding an invented row). Indexed by
++     * tick % RNET_HC_RING. */
++    uint32_t held_tick[RNET_HC_RING];
++    uint32_t held_dig[RNET_HC_RING];
++    uint8_t  held_valid[RNET_HC_RING];
++
+     /* Coordinated stop (rnet_rb_driver_request_quiesce). */
+     RNetRbQuiesce quiesce;
+     uint32_t quiesce_req_ms;
+@@ -609,11 +623,66 @@ static void rb_hc_note_local(RNetRbDriver *d, uint32_t tick, uint32_t dig)
+ {
+     uint32_t m = rb_expect_mask(d);
+     int i;
++    /* ffcc-pc patch 0018: any note of this tick (a replay's, a roll-forward's)
++     * supersedes a live digest still held for it */
++    if (d->held_valid[tick % RNET_HC_RING] && d->held_tick[tick % RNET_HC_RING] == tick)
++        d->held_valid[tick % RNET_HC_RING] = 0u;
+     for (i = 0; i < RB_MAX_SLOTS; ++i)
+         if (m & (1u << i))
+             rnet_hc_note_local(&d->hc[i], tick, dig);
+ }
+ 
++/* ffcc-pc patch 0018: whether this peer ran `tick` on a remote row it still
++ * only predicted (the shape of 0007's confirmed_through test) */
++static int rb_tick_predicted(const RNetRbDriver *d, uint32_t tick)
++{
++    uint32_t expect = rb_expect_mask(d);
++    int s, slots = rb_slot_count(d), local = rb_local_slot(d);
++    for (s = 0; s < slots; ++s) {
++        RNetRbFrame f;
++        if (s == local || !(expect & (1u << s)))
++            continue;
++        if (rnet_ih_get(&d->ih, s, tick, &f) && f.is_predicted)
++            return 1;
++    }
++    return 0;
++}
++
++/* ffcc-pc patch 0018: a live tick's digest, into the chain now when every row
++ * it ran on is real, else held until reconcile has compared the predicted ones */
++static void rb_live_note(RNetRbDriver *d, uint32_t tick, uint32_t dig)
++{
++    uint32_t i = tick % RNET_HC_RING;
++    if (!rb_tick_predicted(d, tick)) {
++        rb_hc_note_local(d, tick, dig);
++        return;
++    }
++    if (d->held_valid[i] && d->held_tick[i] != tick)   /* the ring wrapped: the older one goes in as it is */
++        rb_hc_note_local(d, d->held_tick[i], d->held_dig[i]);
++    d->held_tick[i] = tick;
++    d->held_dig[i] = dig;
++    d->held_valid[i] = 1u;
++}
++
++/* ffcc-pc patch 0018: after reconcile, the held digests whose rows it has
++ * compared (promoted: equal, or a correction owed / an episode begun) go into
++ * the chain, as they would have had reconcile run before the peer's digest
++ * arrived; one whose rows left the input history goes in as it is */
++static void rb_release_held(RNetRbDriver *d)
++{
++    uint32_t i;
++    for (i = 0; i < RNET_HC_RING; ++i) {
++        uint32_t t;
++        if (!d->held_valid[i])
++            continue;
++        t = d->held_tick[i];
++        if (rb_tick_predicted(d, t) && !(d->sim > RNET_INPUT_HIST_DEPTH && t < d->sim - RNET_INPUT_HIST_DEPTH))
++            continue;
++        d->held_valid[i] = 0u;
++        rb_hc_note_local(d, t, d->held_dig[i]);
++    }
++}
++
+ static uint32_t rb_hc_resolved(const RNetRbDriver *d)
+ {
+     uint32_t m = rb_expect_mask(d);
+@@ -4559,6 +4628,7 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+      * never seeing its identity, could not refuse on the same evidence. */
+     rb_send_identity(d);
+     rb_reconcile_wire(d);
++    rb_release_held(d);   /* ffcc-pc patch 0018: the digests of the ticks reconcile has compared */
+     rb_pump_episode(d);
+     /* A peer that said BYE has left even while the session still reads
+      * RUNNING; a drain must not wait for its acknowledgement. With more than
+@@ -4963,7 +5033,7 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d)
+         rb_log_raw(d, "rbe: forced boot fork — publishing %08x for tick 0\n",
+                    (unsigned)master);
+     }
+-    rb_hc_note_local(d, d->sim, master);
++    rb_live_note(d, d->sim, master);   /* ffcc-pc patch 0018: held while a row it ran on is predicted */
+     if (s && d->drop_commit_tick >= 0 && d->sim == (uint32_t)d->drop_commit_tick)
+         rb_log(d, "RB DROP_COMMIT: tick %u's commit not sent (validation)\n", (unsigned)d->sim);
+     else if (s)

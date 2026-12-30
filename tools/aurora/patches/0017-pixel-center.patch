@@ -1,0 +1,67 @@
+ffcc-pc patch 0017: pixel centres at 7/12, as the console (and Dolphin) rasterize
+
+Why: the chalice barrier (pppRenderMiasma) copies a mask of the dome (white over black,
+GX_CTF_R8) and draws a screen quad whose alpha is K (1 - m) m of the mask value m sampled with
+GX_LINEAR: nonzero only where m is between 0 and 1, the dome's edge. On the console the pixel
+centre is at 7/12 of a pixel (no antialiasing), so the screen quad's texture coordinates sit 1/12
+texel off the mask's texel centres, and the row (and column) beside the edge picks up 1/12 of
+the other side: a thin rim line. Aurora rasterized at 1/2: m stayed 0 or 1 and no rim was drawn.
+Dolphin, the oracle, models the 7/12 centre (VideoCommon/VertexShaderManager.cpp:
+pixel_center_correction = 7/12 - 1/2, applied in VertexShaderGen.cpp as o.pos.xy -= o.pos.w *
+pixelcentercorrection, at the oracle pin 2609b). Measured on dungeon row 4840, column 450: Dolphin's
+rim is one row (125) about +22/+20/+30 over the ground beside it; m (1 - m) at m = 1/12 is 0.076.
+(Rejected on the way: the copy's vertical deflicker filter. The console applies it, but Dolphin's
+texture-cache copies do not by default (DisableCopyFilter, VRAM path), and with it the rim was
+two rows of +50: m = 1/4 and 3/4.)
+
+What: the projection uniform (build_shader_info's proj) moves every vertex 1/12 render pixel left
+and up in clip space (x += dx w, y += dy w, dx = -(1/6) / viewport width, dy = +(1/6) / viewport
+height). AURORA_GX_PLANT_PIXEL_CENTER_HALF (include/aurora/gx_plant.h; the port:
+FFCC_PLANT=pixel_center_half) turns it off: the planted control.
+
+
+
+diff --git a/include/aurora/gx_plant.h b/include/aurora/gx_plant.h
+--- a/include/aurora/gx_plant.h
++++ b/include/aurora/gx_plant.h
+@@ -14,6 +14,8 @@
+ 
+ /* patch 0016: GX_AF_SPOT attenuation clamped after the division (upstream), not before */
+ #define AURORA_GX_PLANT_SPOT_CLAMP 0x1u
++/* patch 0017: pixel centres at 1/2 (upstream), not the console's 7/12 */
++#define AURORA_GX_PLANT_PIXEL_CENTER_HALF 0x2u
+ 
+ void aurora_set_gx_plant(unsigned int flags);
+ unsigned int aurora_get_gx_plant(void);
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -1,6 +1,9 @@
+ #include "shader_info.hpp"
+ 
+ #include "../gfx/recording.hpp"
++
++#include <aurora/gx_plant.h>
++#include <algorithm>
+ 
+ #include <atomic>
+ #include <cmath>
+@@ -503,6 +506,18 @@
+     }
+   }
+   auto proj = g_gxState.proj;
++  // ffcc-pc patch 0017: the console samples a pixel at 7/12 of it, not 1/2 (unless antialiasing):
++  // move the geometry 1/12 render pixel left and up, as Dolphin's VertexShaderGen does
++  // ("o.pos.xy -= o.pos.w * pixelcentercorrection", VertexShaderManager: (7/12 - 1/2) pixel).
++  // clip.x = dot(pos, m0), clip.w = dot(pos, m3): x' = x + dx * w, NDC y points up.
++  if ((aurora_get_gx_plant() & AURORA_GX_PLANT_PIXEL_CENTER_HALF) == 0) {
++    const f32 w = std::max(std::abs(g_gxState.renderViewport.width), 1.f);
++    const f32 h = std::max(std::abs(g_gxState.renderViewport.height), 1.f);
++    const f32 dx = -(7.f / 12.f - 0.5f) * 2.f / w;
++    const f32 dy = (7.f / 12.f - 0.5f) * 2.f / h;
++    proj.m0 = proj.m0 + proj.m3 * Vec4{dx, dx, dx, dx};
++    proj.m1 = proj.m1 + proj.m3 * Vec4{dy, dy, dy, dy};
++  }
+   if constexpr (UseReversedZ) {
+     proj.m2 = proj.m2 * Vec4{-1.f, -1.f, -1.f, -1.f};
+   } else {

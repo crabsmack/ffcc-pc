@@ -1,0 +1,149 @@
+ffcc-pc patch 0072: a texture copy takes only the pixels that were drawn (no undrawn or part-drawn column or row)
+
+Why: at 3840x2104, glare over large parts of the rivers that came and went with the distance.
+Aurora maps a copy's source rectangle to the scaled EFB with map_logical_scissor, which rounds outward (floor, ceil),
+while a viewport of the same rectangle rasterizes less. The game draws its 64x64 light maps (CLightPcs::MakeLightMap) in
+the EFB's corner and copies them: at 853x448 that corner is 85.33 pixels wide, 85 are drawn, 86 were copied. The last
+column held the EFB's clear colour, and the water's light map is clamped at its edge 100 units from the camera
+(m_bumpTexMtx2), so that column lit all the water beyond. At whole-number scales (4:3 at 1x, 2x, ..) the two agree,
+which hid it.
+At 2560x1600 at 1x the glare was still there. The first version took the pixels whose centres
+lie inside, which only cures an edge less than half a pixel in. Measured at the ferry pier (tas_y3_port row 4948, the
+water beside it; Dolphin's is dark blue): glare at every window whose map edge lies past a pixel's middle (1280x720:
+102.86 rows; 1600x900, 1920x1078, 2560x1440, 3840x2160, each with multisampling off), none at 1920x1080, 1920x1083 or
+1600x896; one pixel less copied cures it.
+
+What: copy_tex's source rectangle is the pixels whose centres are inside it, and at an edge that is the viewport's own
+(a map drawn in the corner, then copied) only whole pixels. The copy's clear goes outward there, so the part-drawn strip
+doesn't stay in the EFB. A copy of the whole screen, and every copy at a whole-number scale, is unchanged; so is an edge
+between two halves of the screen. A rectangle thinner than a pixel keeps the outward rounding.
+
+
+
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -68,11 +68,66 @@ static std::atomic<uint64_t> g_copy_native_count{0};
+ extern "C" uint64_t GXAuroraCopyNativeCount(void) { return g_copy_native_count.load(std::memory_order_relaxed); }
+ 
+ namespace aurora::gx {
++// ffcc-pc patch 0072: a copy's source rectangle, only the pixels that were drawn. At a scale that is no whole number
++// (64 logical pixels are 85.33 at 853/640) map_logical_scissor's outward rounding also copied column 85, which nothing
++// had drawn. An edge inside the viewport (half a screen) takes the pixels whose centres lie inside. An edge that is the
++// viewport's own (a small map drawn in the corner, then copied) takes whole pixels only: the last one is part covered,
++// blended with the clear colour under multisampling, and measured undrawn without it at 102.86 and 191.6 pixels.
++// `clear` is what the copy clears: the same, but outward at the viewport's edges, so no part-drawn strip stays behind
++static gfx::ClipRect map_copy_src(const gfx::ClipRect& logical, gfx::ClipRect& clear) noexcept {
++  const auto outer = map_logical_scissor(logical);
++  clear = outer;
++  const auto [logicalWidth, logicalHeight] = logical_fb_size();
++  const auto [targetWidth, targetHeight] = gfx::get_render_target_size();
++  if (g_gxState.viewportPolicy == AURORA_VIEWPORT_NATIVE || logicalWidth == 0 || logicalHeight == 0 ||
++      targetWidth == 0 || targetHeight == 0) {
++    return outer;
++  }
++  constexpr double kNear = 1.0 / 64.0;   // of a pixel: float error, not a part-covered pixel
++  const auto inner = [](int32_t pos, int32_t size, uint32_t target, uint32_t logicalSize, double vpLo, double vpHi,
++                        int32_t& at, int32_t& n, int32_t& clearAt, int32_t& clearN) {
++    const double scale = static_cast<double>(target) / static_cast<double>(logicalSize);
++    const double lo = pos * scale, hi = (pos + size) * scale;
++    const auto pixel = [&](double v) {
++      return std::clamp(static_cast<int32_t>(v), 0, static_cast<int32_t>(target));
++    };
++    // pixel i is inside when lo <= i + 0.5 < hi; at the viewport's edge when lo <= i and i + 1 <= hi
++    const bool loDrawn = std::abs(lo - vpLo) < kNear, hiDrawn = std::abs(hi - vpHi) < kNear;
++    const int32_t first = pixel(std::ceil(loDrawn ? lo - kNear : lo - 0.5));
++    const int32_t last = pixel(hiDrawn ? std::floor(hi + kNear) : std::ceil(hi - 0.5));
++    if (last > first) {   // a rectangle thinner than a pixel keeps the outward rounding
++      at = first;
++      n = last - first;
++      const int32_t clearFirst = loDrawn ? clearAt : first;
++      const int32_t clearLast = hiDrawn ? clearAt + clearN : last;
++      clearAt = clearFirst;
++      clearN = clearLast - clearFirst;
++    }
++  };
++  auto rect = outer;
++  const auto& vp = g_gxState.renderViewport;
++  inner(logical.x, logical.width, targetWidth, logicalWidth, vp.left, static_cast<double>(vp.left) + vp.width, rect.x,
++        rect.width, clear.x, clear.width);
++  inner(logical.y, logical.height, targetHeight, logicalHeight, vp.top, static_cast<double>(vp.top) + vp.height, rect.y,
++        rect.height, clear.y, clear.height);
++  return rect;
++}
++
+ void copy_tex(const void* dest, GXBool clear) noexcept {
+   g_tex_copy_dest[g_tex_copies % 64] = dest;
+   ++g_tex_copies;
+-  const auto rect = map_logical_scissor(g_gxState.texCopySrc);
++  gfx::ClipRect cleared;
++  const auto rect = map_copy_src(g_gxState.texCopySrc, cleared);   // ffcc-pc patch 0072
+   auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
++  // pixel for pixel where the game copies one to one (half of an odd width rounds to a pixel more: a resample, a blur)
++  if (g_gxState.texCopyDstWidth == static_cast<u32>(g_gxState.texCopySrc.width) && rect.width > 0 &&
++      std::abs(static_cast<int32_t>(dstWidth) - rect.width) == 1) {
++    dstWidth = static_cast<u32>(rect.width);
++  }
++  if (g_gxState.texCopyDstHeight == static_cast<u32>(g_gxState.texCopySrc.height) && rect.height > 0 &&
++      std::abs(static_cast<int32_t>(dstHeight) - rect.height) == 1) {
++    dstHeight = static_cast<u32>(rect.height);
++  }
+   // ffcc-pc patch 0066: a native copy keeps the logical size; tex_copy_conv box-filters the scaled EFB into it
+   if (g_gxState.texCopyNative &&
+       (dstWidth != g_gxState.texCopyDstWidth || dstHeight != g_gxState.texCopyDstHeight)) {
+@@ -85,7 +140,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+   const auto clearDepth = clear && g_gxState.depthUpdate;
+   // ffcc-pc patch 0067: logged with its clear; a planted skip resolves into a throwaway key instead
+-  const void* into = copydeps_copy(dest, rect, clear_flags(rect, clearColor, clearAlpha, clearDepth));
++  const void* into = copydeps_copy(dest, cleared, clear_flags(cleared, clearColor, clearAlpha, clearDepth));
+   const auto copy = texture::resolve_copy_texture({
+       .dest = into,
+       .width = dstWidth,
+@@ -100,7 +155,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   current.height = g_gxState.texCopyDstHeight;
+   current.pixelFormat = g_gxState.pixelFmt;
+ 
+-  gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
++  gfx::resolve_pass_into(copy.handle, rect, cleared, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
+                          clear_depth_value(), texCopyFmt, g_gxState.pixelFmt);
+ }
+ 
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1110,8 +1110,8 @@ static void resume_pass_after_copy(const RenderPass& prevPass, ClipRect rect, bo
+   push_command(CommandType::SetScissor, Command::Data{.setScissor = g_recorder.cachedScissor});
+ }
+ 
+-void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+-                       Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
++void resolve_pass_into(TextureHandle texture, ClipRect rect, ClipRect cleared, bool clearColor, bool clearAlpha,
++                       bool clearDepth, Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
+                        GXPixelFmt sourceFormat) {
+   // Resolve current render pass
+   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
+@@ -1137,7 +1137,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
+   };
+   prevPass.resolveUniformRange = push_uniform(uniforms);
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+-  resume_pass_after_copy(prevPass, rect, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
++  resume_pass_after_copy(prevPass, cleared, clearColor, clearAlpha, clearDepth, clearColorValue, clearDepthValue);
+ }
+ 
+ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -119,8 +119,9 @@ DrawData* get_last_draw_command();
+ template <typename PipelineConfig>
+ PipelineRef pipeline_ref(const PipelineConfig& config);
+ 
+-void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+-                       Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
++// ffcc-pc patch 0072: `cleared`, what the copy clears (`rect` is what it takes)
++void resolve_pass_into(TextureHandle texture, ClipRect rect, ClipRect cleared, bool clearColor, bool clearAlpha,
++                       bool clearDepth, Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
+                        GXPixelFmt sourceFormat);
+ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+                float clearDepthValue);

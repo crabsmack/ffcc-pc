@@ -1,0 +1,55 @@
+diff --git a/include/recomp_net/rb_driver.h b/include/recomp_net/rb_driver.h
+index 18abf52..e5c471b 100644
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -179,6 +179,14 @@ typedef struct RNetRbHost
+     void (*log)(void *ctx, const char *line);
+     /* Monotonic milliseconds. */
+     uint32_t (*now_ms)(void *ctx);
++    /* ffcc-pc patch 0014, optional: the tick a replay loading `load_tick`
++     * should start at instead (<= load_tick), for state the snapshots don't
++     * hold but the engine's own frame rebuilds (a GPU's framebuffer, which a
++     * game resets at its frame's end). The driver pre-rolls from there (a
++     * snapshot at or below it, every row of the stretch authoritative) and
++     * sends the baseline at the load tick; otherwise it loads the load tick
++     * as before. NULL: never. */
++    uint32_t (*replay_from)(void *ctx, uint32_t load_tick);
+ } RNetRbHost;
+ 
+ typedef int (*RNetRbModSetCheckFn)(const char *want, char *reason, uint32_t cap);
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 0b78af1..bc7af02 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -2255,6 +2255,31 @@ static int rb_run_replay(RNetRbDriver *d)
+                          "could not save the live tip before the baseline load");
+         return 0;
+     }
++    /* ffcc-pc patch 0014: the host may want the replay to
++     * start a little earlier (host.replay_from: where its frame began), for
++     * either role; the same pre-roll, when every row of the stretch is
++     * authoritative here (else the state at the load tick would be a
++     * prediction) and a snapshot lies at or below the tick it names. */
++    if (!d->preroll_from && d->host.replay_from &&
++        d->cfg.replay_mode == RNET_RB_REPLAY_INCREMENTAL) {
++        uint32_t want = d->host.replay_from(d->host.ctx, d->corr.load_tick), f = 0u, t;
++        int ok = want < d->corr.load_tick && d->corr.load_tick - want <= 8u &&
++                 rb_snap_floor(d, want, &f) && f < d->corr.load_tick && d->corr.load_tick - f <= 6u;
++        int s2, slots2 = rb_slot_count(d), loc2 = rb_local_slot(d);
++        for (t = f; ok && t < d->corr.load_tick; ++t)
++            for (s2 = 0; s2 < slots2 && ok; ++s2) {
++                RNetRbFrame hf;
++                if (s2 != loc2 && !(rb_expect_mask(d) & (1u << s2)))
++                    continue;
++                if (!rnet_ih_get(&d->ih, s2, t, &hf) || hf.is_predicted)
++                    ok = 0;
++            }
++        if (ok)
++            d->preroll_from = f;
++        else if (want < d->corr.load_tick)
++            rb_log(d, "RB frame pre-roll skipped epoch=%u want=%u load=%u\n",
++                   (unsigned)d->corr.epoch_id, (unsigned)want, (unsigned)d->corr.load_tick);
++    }
+     /* ffcc-pc patch 0013: a follower's pre-roll loads its floor below the load
+      * tick; the baseline goes out when the replay reaches the load tick. */
+     if (d->preroll_from && d->preroll_from < d->corr.load_tick &&

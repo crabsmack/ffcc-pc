@@ -1,0 +1,8 @@
+# Patches are applied with `git apply` to trees checked out with LF endings: keep them LF.
+tools/dolphin/patches/*.diff eol=lf
+tools/aurora/patches/*.patch eol=lf
+tools/aurora/experiments/*.patch eol=lf
+tools/p6/patches/**/*.patch eol=lf
+game/gba/patches/**/*.patch eol=lf
+# Shell scripts run by bash in WSL: a CR breaks them.
+*.sh eol=lf

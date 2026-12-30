@@ -1,0 +1,262 @@
+diff --git a/src/THPSimple.cpp b/src/THPSimple.cpp
+--- a/src/THPSimple.cpp
++++ b/src/THPSimple.cpp
+@@ -1,2 +1,17 @@
++#if TARGET_PC
++// Aurora's <dolphin/thp.h> is already in (its dolphin.h umbrella, force-included through
++// port/compat/ffcc_compat.h) and declares the THP records with other field names. This unit keeps the
++// decomp's own records (dolphin/thp/*.h) under unit-local names, and calls Aurora's two decoders
++// through Aurora's declarations (const inputs; the same C symbols).
++#define THPHeader ffcc_thpsimple_THPHeader
++#define THPVideoInfo ffcc_thpsimple_THPVideoInfo
++#define THPAudioInfo ffcc_thpsimple_THPAudioInfo
++#define THPFrameCompInfo ffcc_thpsimple_THPFrameCompInfo
++#define THPTextureSet ffcc_thpsimple_THPTextureSet
++#define THPAudioBuffer ffcc_thpsimple_THPAudioBuffer
++#define THPReadBuffer ffcc_thpsimple_THPReadBuffer
++#define THPVideoDecode ffcc_thpsimple_unused_THPVideoDecode
++#define THPAudioDecode ffcc_thpsimple_unused_THPAudioDecode
++#endif
+ #include "ffcc/THPSimple.h"
+ #include "ffcc/file.h"
+@@ -14,4 +29,31 @@
+ #include <string.h>
+ 
++#if TARGET_PC
++#undef THPVideoDecode
++#undef THPAudioDecode
++// TARGET_PC: the SDK's simple player runs on Aurora's THPVideoDecode/THPAudioDecode (C
++// linkage, the same symbols this unit's dolphin/thp headers declare) and the port's AI layer
++// (port/audio/ai.cpp). The movie file is big-endian: the header records are swapped after their
++// copy, and the per-frame words (the next frame's size, the component size table) are read
++// big-endian; the decoders read their own components big-endian.
++#include <stdint.h>
++// port/runtime/thp.cpp: the status JSON's thp_* keys
++extern "C" void port_thp_need_memory(long long bytes);
++extern "C" void port_thp_frame(int frame);
++extern "C" void port_thp_audio(unsigned long frames);
++extern "C" u16 port_thp_volume(u16 volume);
++static inline u32 thp_be32(const void* p)
++{
++    const u8* b = static_cast<const u8*>(p);
++    return (static_cast<u32>(b[0]) << 24) | (static_cast<u32>(b[1]) << 16) | (static_cast<u32>(b[2]) << 8) | b[3];
++}
++static inline void thp_swap_words(void* p, u32 bytes)
++{
++    u32* w = static_cast<u32*>(p);
++    for (u32 i = 0; i < bytes / 4; i++) {
++        w[i] = thp_be32(&w[i]);
++    }
++}
++#endif
+ #ifdef VERSION_GCCP01
+ enum { kTHPReadBufferCount = 8 };
+@@ -84,5 +126,9 @@ static s16 SoundBuffer[0x280] ATTRIBUTE_ALIGN(32);
+ static const char sTHPMagic[] = "THP";
+ 
++#if TARGET_PC
++static void __THPSimpleDVDCallback(s32 result, DVDFileInfo* fileInfo);   // DVDCallback's s32 (long is the same width on the GC, not a match in C++)
++#else
+ static void __THPSimpleDVDCallback(long result, DVDFileInfo* fileInfo);
++#endif
+ static inline void CheckPrefetch();
+ static inline BOOL VideoDecode(u8* compData);
+@@ -118,4 +164,17 @@ static inline void checkError()
+ static inline void _kami_DVDREAD(DVDFileInfo* fileInfo, void* addr, long length, long offset)
+ {
++#if TARGET_PC
++    // The movie's synchronous reads (THPSimpleOpen's 4, PreLoad's 10) as the host's synchronous
++    // DVDReadPrio (no command in the load replay's issue order), and the time they take is the
++    // frame's: a VI read here is where the load replay applies the frame's in-frame stall (Dolphin's
++    // movie-start frame takes 9 fields, its 14 reads before the first Decode)., title_movie:
++    // as asynchronous commands polled here, each waited for a field boundary (port/sdk/irq.cpp
++    // delivers only there), 14 fields, and the movie's sound came 165 ms after Dolphin's; with no
++    // time at all, the first Decode ran before the stall and the sound came 52 ms after.
++    while (DVDReadPrio(fileInfo, addr, length, offset, 2) < 0) {
++        checkError();
++    }
++    (void)VIGetRetraceCount();
++#else
+     while (!DVDReadAsyncPrio(fileInfo, addr, length, offset, (DVDCallback)0, 2)) {
+         checkError();
+@@ -127,4 +186,5 @@ static inline void _kami_DVDREAD(DVDFileInfo* fileInfo, void* addr, long length,
+         checkError();
+     }
++#endif
+ }
+ 
+@@ -168,5 +228,9 @@ s32 THPSimpleInit(s32 audioMixMode)
+         memset(SoundBuffer, 0, 0x500);
+         DCFlushRange(SoundBuffer, 0x500);
++#if TARGET_PC
++        AIInitDMA(reinterpret_cast<uintptr_t>(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);   // PORT-DM-OK(the AI API takes the host address as uintptr_t under TARGET_PC)
++#else
+         AIInitDMA((u32)(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);
++#endif
+         AIStartDMA();
+     }
+@@ -229,4 +293,7 @@ s32 THPSimpleOpen(const char* path)
+     _kami_DVDREAD(&SimpleControl.fileInfo, WorkBuffer, 0x40, 0);
+     memcpy(&SimpleControl.header, WorkBuffer, sizeof(THPHeader));
++#if TARGET_PC
++    thp_swap_words(&SimpleControl.header.mVersion, sizeof(THPHeader) - 4);
++#endif
+ 
+     if (strcmp(SimpleControl.header.mMagic, sTHPMagic) != 0) {
+@@ -244,4 +311,7 @@ s32 THPSimpleOpen(const char* path)
+     _kami_DVDREAD(&SimpleControl.fileInfo, WorkBuffer, 0x20, componentOffset);
+     memcpy(&SimpleControl.compInfo, WorkBuffer, sizeof(THPFrameCompInfo));
++#if TARGET_PC
++    SimpleControl.compInfo.mNumComponents = thp_be32(&SimpleControl.compInfo.mNumComponents);
++#endif
+ 
+     SimpleControl.hasAudio = 0;
+@@ -254,4 +324,7 @@ s32 THPSimpleOpen(const char* path)
+ 
+             memcpy(&SimpleControl.videoInfo, WorkBuffer, sizeof(THPVideoInfo));
++#if TARGET_PC
++            thp_swap_words(&SimpleControl.videoInfo, sizeof(THPVideoInfo));
++#endif
+             componentOffset += sizeof(THPVideoInfo);
+             break;
+@@ -260,4 +333,7 @@ s32 THPSimpleOpen(const char* path)
+ 
+             memcpy(&SimpleControl.audioInfo, WorkBuffer, sizeof(THPAudioInfo));
++#if TARGET_PC
++            thp_swap_words(&SimpleControl.audioInfo, sizeof(THPAudioInfo));
++#endif
+             componentOffset += sizeof(THPAudioInfo);
+             SimpleControl.hasAudio = 1;
+@@ -339,4 +415,7 @@ s32 THPSimpleCalcNeedMemory(void)
+         }
+ 
++#if TARGET_PC
++        port_thp_need_memory(need + 0x1000);
++#endif
+         return need + 0x1000;
+     }
+@@ -452,5 +531,9 @@ static inline void ReadFrameAsync()
+  * JP Size: 380b
+  */
++#if TARGET_PC
++static void __THPSimpleDVDCallback(s32 result, DVDFileInfo* fileInfo)   // DVDCallback's s32 (long is the same width on the GC, not a match in C++)
++#else
+ static void __THPSimpleDVDCallback(long result, DVDFileInfo* fileInfo)
++#endif
+ {
+     if (result == -1) {
+@@ -462,5 +545,9 @@ static void __THPSimpleDVDCallback(long result, DVDFileInfo* fileInfo)
+         SimpleControl.readBuffer[SimpleControl.readIndex].mIsValid = 1;
+         SimpleControl.readOffset += SimpleControl.readSize;
++#if TARGET_PC
++        SimpleControl.readSize = static_cast<s32>(thp_be32(SimpleControl.readBuffer[SimpleControl.readIndex].mPtr));
++#else
+         SimpleControl.readSize = *reinterpret_cast<s32*>(SimpleControl.readBuffer[SimpleControl.readIndex].mPtr);
++#endif
+         SimpleControl.readIndex = (SimpleControl.readIndex + 1 >= kTHPReadBufferCount) ? 0 : SimpleControl.readIndex + 1;
+ 
+@@ -496,5 +583,9 @@ s32 THPSimplePreLoad(s32 loop)
+ 
+             SimpleControl.readOffset += SimpleControl.readSize;
++#if TARGET_PC
++            SimpleControl.readSize = static_cast<s32>(thp_be32(SimpleControl.readBuffer[SimpleControl.readIndex].mPtr));
++#else
+             SimpleControl.readSize = *reinterpret_cast<s32*>(SimpleControl.readBuffer[SimpleControl.readIndex].mPtr);
++#endif
+             SimpleControl.readBuffer[SimpleControl.readIndex].mIsValid = 1;
+             SimpleControl.readBuffer[SimpleControl.readIndex].mFrameNumber = SimpleControl.curAudioTrack;
+@@ -604,9 +695,19 @@ s32 THPSimpleDecode(s32 audioTrack)
+     u8* compData;
+     u32* compSizeTable;
++#if TARGET_PC
++    u32 compSizeHost[16] = {};
++#endif
+ 
+     CheckPrefetch();
+ 
+     if (SimpleControl.readBuffer[SimpleControl.readFrame].mIsValid != 0) {
++#if TARGET_PC
++        compSizeTable = compSizeHost;
++        for (i = 0; (i < SimpleControl.compInfo.mNumComponents) && (i < 16); i++) {
++            compSizeHost[i] = thp_be32(SimpleControl.readBuffer[SimpleControl.readFrame].mPtr + 8 + i * 4);
++        }
++#else
+         compSizeTable = reinterpret_cast<u32*>(SimpleControl.readBuffer[SimpleControl.readFrame].mPtr + 8);
++#endif
+         compData = SimpleControl.readBuffer[SimpleControl.readFrame].mPtr + 8 + SimpleControl.compInfo.mNumComponents * 4;
+ 
+@@ -706,4 +807,7 @@ static inline BOOL VideoDecode(u8* compData)
+                        SimpleControl.thpWorkArea) == 0) {
+         SimpleControl.curFrame = SimpleControl.readBuffer[SimpleControl.readFrame].mFrameNumber;
++#if TARGET_PC
++        port_thp_frame(SimpleControl.curFrame);
++#endif
+         return TRUE;
+     }
+@@ -774,4 +878,7 @@ static void MixAudio(short* output, short* input, unsigned long samples)
+                     }
+                     volume = VolumeTable[static_cast<s32>(SimpleControl.curVolume)];
++#if TARGET_PC
++                    volume = port_thp_volume(volume);   // FFCC_THP_MUTE=1: the negative control
++#endif
+ 
+                     mixedSample = static_cast<s32>(*input) +
+@@ -801,4 +908,7 @@ static void MixAudio(short* output, short* input, unsigned long samples)
+ 
+                 samples -= availableSamples;
++#if TARGET_PC
++                port_thp_audio(availableSamples);
++#endif
+                 SimpleControl.audioBuffer[SimpleControl.audioPlayIndex].mValidSample -= availableSamples;
+                 SimpleControl.audioBuffer[SimpleControl.audioPlayIndex].mCurPtr = audioPtr;
+@@ -837,4 +947,7 @@ static void MixAudio(short* output, short* input, unsigned long samples)
+                     }
+                     volume = VolumeTable[static_cast<s32>(SimpleControl.curVolume)];
++#if TARGET_PC
++                    volume = port_thp_volume(volume);   // FFCC_THP_MUTE=1: the negative control
++#endif
+ 
+                     mixedSample = (static_cast<s32>(volume) * static_cast<s32>(*audioPtr)) >> 15;
+@@ -861,4 +974,7 @@ static void MixAudio(short* output, short* input, unsigned long samples)
+ 
+                 samples -= availableSamples;
++#if TARGET_PC
++                port_thp_audio(availableSamples);
++#endif
+                 SimpleControl.audioBuffer[SimpleControl.audioPlayIndex].mValidSample -= availableSamples;
+                 SimpleControl.audioBuffer[SimpleControl.audioPlayIndex].mCurPtr = audioPtr;
+@@ -900,5 +1016,9 @@ static void THPAudioMixCallback()
+ 	if (AudioSystem == 0) {
+ 		SoundBufferIndex ^= 1;
++#if TARGET_PC
++		AIInitDMA(reinterpret_cast<uintptr_t>(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);   // PORT-DM-OK(the AI API takes the host address as uintptr_t under TARGET_PC)
++#else
+ 		AIInitDMA((u32)(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);
++#endif
+ 		interruptState = OSEnableInterrupts();
+ 		MixAudio(reinterpret_cast<s16*>(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280),
+@@ -914,12 +1034,24 @@ static void THPAudioMixCallback()
+ 		}
+ 		OldAIDCallback();
++#if TARGET_PC
++		LastAudioBuffer = reinterpret_cast<s16*>(static_cast<uintptr_t>(AIGetDMAStartAddr()));   // PORT-DM-OK(ai.cpp returns the AX buffer's host address; above 4 GB is counted)
++#else
+ 		LastAudioBuffer = reinterpret_cast<s16*>(OSPhysicalToCached(AIGetDMAStartAddr()));
++#endif
+ 	} else {
+ 		OldAIDCallback();
++#if TARGET_PC
++		CurAudioBuffer = reinterpret_cast<s16*>(static_cast<uintptr_t>(AIGetDMAStartAddr()));   // PORT-DM-OK(ai.cpp returns the AX buffer's host address; above 4 GB is counted)
++#else
+ 		CurAudioBuffer = reinterpret_cast<s16*>(OSPhysicalToCached(AIGetDMAStartAddr()));
++#endif
+ 	}
+ 
+ 	SoundBufferIndex ^= 1;
++#if TARGET_PC
++	AIInitDMA(reinterpret_cast<uintptr_t>(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);   // PORT-DM-OK(the AI API takes the host address as uintptr_t under TARGET_PC)
++#else
+ 	AIInitDMA((u32)(reinterpret_cast<u8*>(SoundBuffer) + SoundBufferIndex * 0x280), 0x280);
++#endif
+ 	interruptState = OSEnableInterrupts();
+ 	if (CurAudioBuffer != NULL) {

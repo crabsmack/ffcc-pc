@@ -1,0 +1,248 @@
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -227,6 +227,11 @@
+     uint32_t urgent_tick;
+     uint32_t urgent_tries;
+ #define RB_URGENT_TRIES 4u
++    /* 0009: the sim of the first urgent try of urgent_tick, and the sim before
++     * which the next urgent try waits (urgent tries are spaced, and LOST needs
++     * the tries to have outlasted a peer's tip-hold, not one burst of NACKs) */
++    uint32_t urgent_first_sim;
++    uint32_t urgent_next_sim;
+ 
+     /* Live-tip restore. Loading the baseline rewinds the engine; an abort
+      * after that (baseline fork, missing row) used to leave it on the load
+@@ -345,6 +350,13 @@
+     uint32_t n_follow_deferred;
+     uint32_t n_follow_at_tip;
+     uint32_t n_observer_skipped;  /* BEGINs an observer ignored */
++    /* ffcc-pc (0009): a held BEGIN waits while a remote row before its
++     * load tick is still only predicted (defer_pred_t = that tick + 1, 0 =
++     * none); counted with the replayed rows written back to the history. */
++    uint32_t defer_pred_t;
++    uint32_t n_follow_wait_predicted;
++    uint32_t n_follow_refused_predicted;
++    uint32_t n_replay_promoted;
+ 
+     /* SEAL_ROWS chunks for an epoch whose BEGIN has not opened here yet: a
+      * deferred follow, or a chunk that overtook its BEGIN under jitter. Same
+@@ -2077,6 +2089,36 @@
+      * Waiting for the commit re-opened episodes for ticks already fixed: a
+      * tip-extend the peer declined after we had replayed it, for one. */
+     rb_owed_clear_span(d, d->corr.load_tick, d->corr.target_tick);
++    /* ffcc-pc (0009): and the history must say so. The replay
++     * ran every remote seat on its sealed (authoritative) row, but the input
++     * history kept whatever was there before -- an invented row for a tick we
++     * had not finished running live, say. Reconcile scans from the watermark,
++     * which an open episode has not raised yet, so the late wire for that row
++     * then marked a correction for a tick the replay had already run right:
++     * 4 seats, 0 ms, seat 3 followed 1664..1671 holding an invented slot 1 row
++     * at 1671 (not yet run), the timelines stayed equal, and the spurious
++     * correction's retries were refused and declared LOST. The replayed rows
++     * are what the timeline ran, so they are the history. */
++    {
++        int s2, slots2 = rb_slot_count(d), loc2 = rb_local_slot(d);
++        uint32_t t2;
++        for (t2 = d->corr.load_tick; t2 <= d->corr.target_tick; ++t2) {
++            for (s2 = 0; s2 < slots2; ++s2) {
++                RNetRbFrame hf, sf;
++                if (s2 == loc2 || !(rb_expect_mask(d) & (1u << s2)))
++                    continue;
++                if (rnet_ih_get(&d->ih, s2, t2, &hf) && !hf.is_predicted)
++                    continue;
++                if (!rnet_rb_seat_row_authoritative(d->rb, s2, t2) ||
++                    !rnet_rb_get_sealed_frame(d->rb, s2, t2, &sf))
++                    continue;
++                sf.tick = t2;
++                rb_row_sanitize(d, s2, &sf);
++                rnet_ih_promote(&d->ih, s2, &sf);
++                d->n_replay_promoted++;
++            }
++        }
++    }
+     rb_resim_end(d);
+     /* Anything keyed past the target belongs to the timeline we just
+      * discarded; a later episode must never load one of those. */
+@@ -2754,9 +2796,59 @@
+ /* Follow a peer's BEGIN now, or hold it until our sim reaches its load tick
+  * (defer_valid). A load tick we have passed, or are standing on, is followed
+  * at once -- rb_begin_episode takes the snapshot at our tip if it has to. */
++/* ffcc-pc (0009): the first tick before `load` this peer ran on
++ * a remote row it still only predicts (1, *first set), else 0. Following an
++ * episode from such a load loads a state built on a guess: 4 seats, 60 ms +
++ * 5 % loss, a peer ran 889 on an injected row, followed another seat's episode
++ * at load 890 before 889's real row came ("late wire UNAPPLIED ... stage=
++ * sealing tick=889"), the owed correction was then refused until LOST, the
++ * peers diverged at 890 and the diverged one crashed. The owed-correction
++ * refusal in rb_begin_episode covers a row KNOWN wrong; this covers one not
++ * yet known: the follow waits until reconcile has compared it. */
++static int rb_predicted_before(const RNetRbDriver *d, uint32_t load, uint32_t *first)
++{
++    uint32_t t, lo = load > 64u ? load - 64u : 0u;
++    uint32_t expect = rb_expect_mask(d);
++    int s2, slots = rb_slot_count(d), local = rb_local_slot(d);
++    if (d->rb && rnet_rb_resolved_through(d->rb) + 1u > lo)
++        lo = rnet_rb_resolved_through(d->rb) + 1u;
++    for (t = lo; t < load && t < d->sim; ++t) {
++        for (s2 = 0; s2 < slots; ++s2) {
++            RNetRbFrame f;
++            if (s2 == local || !(expect & (1u << s2)))
++                continue;
++            if (rnet_ih_get(&d->ih, s2, t, &f) && f.is_predicted) {
++                *first = t;
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
+ static void rb_follow_or_defer(RNetRbDriver *d, uint32_t epoch, uint32_t mismatch,
+                                uint32_t load, uint32_t target, int slot, uint8_t flags)
+ {
++    uint32_t pt = 0u;
++    if (load <= d->sim && mismatch != 0u && d->stage == kRbIdle &&
++        rb_predicted_before(d, load, &pt)) {
++        if (!d->defer_valid || d->defer_epoch != epoch) {
++            d->defer_valid = 1;
++            d->defer_epoch = epoch;
++            d->defer_mismatch = mismatch;
++            d->defer_load = load;
++            d->defer_target = target;
++            d->defer_slot = slot;
++            d->defer_flags = flags;
++            d->defer_since_ms = rb_now(d);
++            d->defer_pred_t = pt + 1u;
++            d->n_follow_wait_predicted++;
++            rb_log(d, "RB follow deferred epoch=%u span=%u..%u — we ran tick=%u "
++                      "on a predicted row; following once it is compared\n",
++                   (unsigned)epoch, (unsigned)load, (unsigned)target, (unsigned)pt);
++        }
++        return;
++    }
+     if (load > d->sim && mismatch != 0u && d->stage == kRbIdle) {
+         if (!d->defer_valid || d->defer_epoch != epoch) {
+             d->defer_valid = 1;
+@@ -2767,6 +2859,7 @@
+             d->defer_slot = slot;
+             d->defer_flags = flags;
+             d->defer_since_ms = rb_now(d);
++            d->defer_pred_t = 0u;
+             d->n_follow_deferred++;
+             rb_log(d, "RB follow deferred epoch=%u span=%u..%u — our sim=%u has "
+                       "not reached the load tick; following when it does\n",
+@@ -2787,7 +2880,37 @@
+         return;
+     waited = rb_now(d) - d->defer_since_ms;
+     if (d->sim >= d->defer_load) {
++        uint32_t pt = 0u;
++        /* 0009: not while a row before the load tick is still only predicted
++         * (rb_predicted_before); on the bound, refused with our frontier
++         * below that tick, as for an owed correction. */
++        if (rb_predicted_before(d, d->defer_load, &pt)) {
++            if (!d->defer_pred_t) {
++                d->defer_pred_t = pt + 1u;
++                d->n_follow_wait_predicted++;
++                rb_log(d, "RB follow deferred epoch=%u span=%u..%u — we ran "
++                          "tick=%u on a predicted row; following once it is "
++                          "compared\n",
++                       (unsigned)d->defer_epoch, (unsigned)d->defer_load,
++                       (unsigned)d->defer_target, (unsigned)pt);
++            }
++            if (waited > d->seal_timeout_ms / 2u) {
++                d->defer_valid = 0;
++                d->defer_pred_t = 0u;
++                d->n_follow_refused_predicted++;
++                rb_log(d, "RB follow refused epoch=%u span=%u..%u — tick=%u still "
++                          "ran on a predicted row after %u ms; NACK at "
++                          "frontier=%u\n",
++                       (unsigned)d->defer_epoch, (unsigned)d->defer_load,
++                       (unsigned)d->defer_target, (unsigned)pt, (unsigned)waited,
++                       (unsigned)(pt ? pt - 1u : 0u));
++                rb_nack_begin(d, d->defer_epoch, d->defer_mismatch, d->defer_load,
++                              pt ? pt - 1u : 0u, d->defer_slot);
++            }
++            return;
++        }
+         d->defer_valid = 0;
++        d->defer_pred_t = 0u;
+         rb_log(d, "RB follow resumed epoch=%u after %u ms — our sim=%u reached "
+                   "load=%u\n",
+                (unsigned)d->defer_epoch, (unsigned)waited, (unsigned)d->sim,
+@@ -3556,7 +3679,7 @@
+      * back to (its sim - depth); once an owed tick is that close to leaving,
+      * it is retried through the cooldown, and a refused urgent retry backs off
+      * by two ticks, not thirty. */
+-    int urgent = 0;
++    int urgent = 0, urgent_wait = 0;
+     d->owed_urgent = 0;
+     if (d->stage == kRbIdle && d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
+         uint32_t t0;
+@@ -3585,12 +3708,15 @@
+             lim = reach > ahead + 2u ? reach - ahead : 2u;
+             if (d->sim - t0 >= lim)
+                 urgent = 1;
++            /* 0009: urgent tries of one tick are spaced (see the bound below) */
++            if (urgent && d->urgent_tick == t0 + 1u && d->sim < d->urgent_next_sim)
++                urgent_wait = 1;
+         }
+     }
+     /* A correction owed from an episode that did not commit comes first: it is
+      * the oldest thing wrong with our timeline. */
+     if (d->stage == kRbIdle && (!rb_cooldown_active(d) || urgent) &&
+-        (d->sim >= d->owed_retry_after || urgent) &&
++        (d->sim >= d->owed_retry_after || urgent) && !urgent_wait &&
+         d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
+         uint32_t t, load;
+         int oslot;
+@@ -3634,18 +3760,33 @@
+              * aborts, no tick confirmed for 120 s. Bounded: after
+              * RB_URGENT_TRIES refused urgent opens of one tick the correction is
+              * declared LOST (said so; the chain then names any fork it leaves). */
++            /* 0009: the 4 tries must be spaced and outlast a peer's tip-hold.
++             * Unspaced, a NACK that comes straight back (0 ms) re-opened the
++             * episode on the next poll: 4 seats, 0 ms, seat 3's four urgent
++             * retries of tick 1671 all fell inside one follower's 12-tick
++             * tip-hold ("busy in tiphold"), and the correction was declared
++             * LOST while every ring still held its load tick. Now an urgent
++             * try waits 2 ticks after the last, and LOST needs both the tries
++             * and the tip runway + 2 ticks of sim since the first; a refusal
++             * because the ring no longer reaches is still caught by the
++             * rb_snap_floor check above once our own ring lets go of it. */
+             if (urgent) {
++                uint32_t span = rnet_rb_get_tip_runway(d->rb) + 2u;
+                 if (d->urgent_tick != t + 1u) {
+                     d->urgent_tick = t + 1u;
+                     d->urgent_tries = 0u;
++                    d->urgent_first_sim = d->sim;
+                 }
+-                if (++d->urgent_tries > RB_URGENT_TRIES) {
++                d->urgent_next_sim = d->sim + 2u;
++                if (++d->urgent_tries > RB_URGENT_TRIES &&
++                    d->sim - d->urgent_first_sim >= span) {
+                     rb_log(d, "RB correction LOST tick=%u slot=%d — %u urgent "
+-                              "retries refused: the peers' snapshots no longer "
+-                              "reach it. This peer ran that tick on input its "
+-                              "owner never sent; unless the guest ignored that "
++                              "retries refused over %u ticks: the peers' snapshots "
++                              "no longer reach it. This peer ran that tick on input "
++                              "its owner never sent; unless the guest ignored that "
+                               "input, the peers now differ.\n",
+-                           (unsigned)t, oslot, (unsigned)RB_URGENT_TRIES);
++                           (unsigned)t, oslot, (unsigned)(d->urgent_tries - 1u),
++                           (unsigned)(d->sim - d->urgent_first_sim));
+                     rb_owed_clear_span(d, t, t);
+                     return;
+                 }
+@@ -3846,6 +3987,11 @@
+            (unsigned)(d->peer_quiesce_ack_mask & expect), (unsigned)expect,
+            (unsigned)d->n_follow_deferred, (unsigned)d->n_follow_at_tip,
+            (unsigned)d->n_post_resent, (unsigned)d->n_begin_resent);
++    rb_log(d, "RB quiesce counts (0009): follows that waited for a predicted row "
++              "before their load tick: %u, refused on it: %u; replayed rows written "
++              "back to the input history: %u\n",
++           (unsigned)d->n_follow_wait_predicted, (unsigned)d->n_follow_refused_predicted,
++           (unsigned)d->n_replay_promoted);
+ }
+ 
+ void rnet_rb_driver_request_quiesce(RNetRbDriver *d)

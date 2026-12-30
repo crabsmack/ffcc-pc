@@ -1,0 +1,194 @@
+ffcc-pc patch 0027: the confirmed watermark is what this party has confirmed: a linger on pump_wire folds the
+commits it reads, and no tick past the party's own sim; the commit-hold plant
+
+Why (ffcc-pc; 2026-12-17): the spectator failed about 1 repeat in 3: it ran every
+tick, each digest equal to the players' (its TL and TLU lines, 7,535 of them, no gaps), and still ended "confirmed
+through 7524 of 7534" while the players confirmed 7533 (the soak at 7fb8df0, p6-f12-r3; 7523 and 7525 at d3d527c;
+7523 at 125cb15). The confirmed watermark (the engine's resolved_through) moves from the chains at each tick's
+finish_frame and in end_pump. A seat at the common end lingers on end_pump; an observer (and a seat leaving alone) on
+pump_wire, which reads the peers' FRAME_COMMITs into their chains (rb_drain_wire) but never moved the watermark, so it
+stayed where the party's last finish_frame left it: one commit trip behind its tip (5 to 11 ticks on R10's 60 ms link).
+
+What:
+- rnet_rb_driver_fold_commits(d) moves the watermark to the chains (as finish_frame does) and returns
+  confirmed_through; the host calls it at each pump of such a linger. Not done inside pump_wire itself: a seat in a wait
+  during play (the card barrier, a lockstep hold, the stop's hold) reads BEGINs against the watermark there, and its
+  next finish_frame folds anyway.
+- confirmed_through never passes the party's own sim - 1. The frontier adopts a peer's RB_RESOLVED as it is
+  (rb_drain_wire), so a party behind the others could report a tick it had not run: found with the plant below, an
+  observer held at its start read "confirmed=3172" at its tick 15, and another flushed its timeline past ticks 13 and
+  14 before running them.
+- The validation plant COMMIT_HOLD_MS=N (env, 0 = off): every peer commit read but tick 0's (the boot digest gate's) is
+  held N ms before it enters the chain (rb_commit_in / rb_commit_release; a full 4,096-entry hold lets its oldest in
+  early, counted), as a slow relay would deliver them: an observer's watermark then trails its tip by N ms more, so
+  without the fold it ends that much short on every run. rnet_rb_driver_commits_held: what the hold still holds, and
+  its overflow.
+
+diff --git a/include/recomp_net/rb_driver.h b/include/recomp_net/rb_driver.h
+index 53c7218..fbfe7b1 100644
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -342,6 +342,14 @@ void rnet_rb_driver_end_pump(RNetRbDriver *d);
+  * poll_admit reads it (nothing admitted), so the session's episode-control queues never fill behind the host's
+  * back. A no-op until the driver has started, while the session isn't running, and during a replay. */
+ void rnet_rb_driver_pump_wire(RNetRbDriver *d);
++/* ffcc-pc patch 0027: the confirmed watermark from the commits read so far. The watermark moves at each tick's
++ * finish_frame and in end_pump; pump_wire reads the peers' commits into their chains but moves nothing, so a party that
++ * lingers on pump_wire (an observer at its end; a seat leaving alone) kept the watermark of its last tick however many
++ * commits came after it. A host that pumps after its last tick calls this at each pump; it returns confirmed_through.
++ * A no-op during a replay or roll-forward. commits_held: the commits the validation plant COMMIT_HOLD_MS still holds
++ * (overflow: those a full hold let in early). */
++uint32_t rnet_rb_driver_fold_commits(RNetRbDriver *d);
++uint32_t rnet_rb_driver_commits_held(const RNetRbDriver *d, uint32_t *overflow);
+ int rnet_rb_driver_peer_ended(const RNetRbDriver *d, int slot, uint32_t *last);
+ int rnet_rb_driver_peer_committed(const RNetRbDriver *d, int slot, uint32_t *tick);
+ /* ffcc-pc patch 0020: 1 and the tick seat `slot` has confirmed through, once its END marker carried it (each
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index a8694fc..e0f5e2c 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -468,6 +468,14 @@ struct RNetRbDriver {
+     uint32_t end_answer_tick, end_answer_ms;   /* the last request answered at the end */
+     uint32_t peer_commit_seen;      /* bit i = a commit of seat i is in */
+     uint32_t peer_commit_max[RB_MAX_SLOTS];
++    /* ffcc-pc patch 0027: the validation plant COMMIT_HOLD_MS=N (0: off): every peer commit this driver reads is
++     * held N ms before it goes into its chain, as a slow relay would deliver it (validation only) */
++#define RB_COMMIT_HOLD 4096
++    int      commit_hold_ms;
++    uint32_t hold_tick[RB_COMMIT_HOLD], hold_hash[RB_COMMIT_HOLD], hold_at[RB_COMMIT_HOLD];
++    uint8_t  hold_slot[RB_COMMIT_HOLD];
++    int      hold_head, hold_count;
++    uint32_t hold_overflow;
+ 
+     int      rollback_flag;      /* the scheduler bridge's live "rollback" */
+ };
+@@ -1925,6 +1933,10 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+     if (d->drop_commit_tick >= 0)
+         rb_log_raw(d, "rbe: DROP_COMMIT -- tick %d's FRAME_COMMIT not sent unless asked "
+                       "(validation only)\n", d->drop_commit_tick);
++    d->commit_hold_ms = rb_env_int(d, "COMMIT_HOLD_MS", 0, 0, 60000);   /* patch 0027 */
++    if (d->commit_hold_ms)
++        rb_log_raw(d, "rbe: COMMIT_HOLD_MS -- every peer FRAME_COMMIT read is held %d ms before it enters the "
++                      "chain (validation only)\n", d->commit_hold_ms);
+     if (!d->boot_commit_request)
+         rb_log_raw(d, "rbe: BOOT_COMMIT_REQUEST=0 -- two seats never ask for a lost commit "
+                       "(upstream; validation only)\n");
+@@ -3564,6 +3576,52 @@ static void rb_note_peer_commit(RNetRbDriver *d, int slot, uint32_t tick)
+     d->peer_commit_seen |= 1u << slot;
+ }
+ 
++/* ffcc-pc patch 0027: a peer's commit into its chain, or, under the plant COMMIT_HOLD_MS, into the hold until it has
++ * waited that long (rb_commit_release; a full hold releases its oldest first, counted) */
++static void rb_commit_note(RNetRbDriver *d, int slot, uint32_t tick, uint32_t hash)
++{
++    if (slot < 0 || slot >= RB_MAX_SLOTS)
++        return;
++    rnet_hc_note_peer(&d->hc[slot], tick, hash);
++    rb_note_peer_commit(d, slot, tick);   /* ffcc-pc patch 0017 */
++}
++
++static void rb_commit_release(RNetRbDriver *d, int all)
++{
++    uint32_t now = rb_now(d);
++    while (d->hold_count > 0) {
++        int i = (d->hold_head - d->hold_count + RB_COMMIT_HOLD) % RB_COMMIT_HOLD;
++        if (!all && (uint32_t)(now - d->hold_at[i]) < (uint32_t)d->commit_hold_ms)
++            break;
++        d->hold_count--;
++        rb_commit_note(d, d->hold_slot[i], d->hold_tick[i], d->hold_hash[i]);
++    }
++}
++
++static void rb_commit_in(RNetRbDriver *d, int slot, uint32_t tick, uint32_t hash)
++{
++    /* tick 0's commit is the boot digest gate's, never held: held, it kept an observer at tick 0 for 360 ms while the
++     * seats ran on, and one such observer then waited for ever on a row it had missed */
++    if (d->commit_hold_ms <= 0 || tick == 0u) {
++        rb_commit_note(d, slot, tick, hash);
++        return;
++    }
++    if (d->hold_count >= RB_COMMIT_HOLD) {
++        d->hold_overflow++;
++        {
++            int i = (d->hold_head - d->hold_count + RB_COMMIT_HOLD) % RB_COMMIT_HOLD;
++            d->hold_count--;
++            rb_commit_note(d, d->hold_slot[i], d->hold_tick[i], d->hold_hash[i]);
++        }
++    }
++    d->hold_tick[d->hold_head] = tick;
++    d->hold_hash[d->hold_head] = hash;
++    d->hold_slot[d->hold_head] = (uint8_t)slot;
++    d->hold_at[d->hold_head] = rb_now(d);
++    d->hold_head = (d->hold_head + 1) % RB_COMMIT_HOLD;
++    d->hold_count++;
++}
++
+ static void rb_note_peer_end(RNetRbDriver *d, int from, uint32_t last, uint32_t sim, uint32_t confirmed1)
+ {
+     uint32_t bit;
+@@ -4032,11 +4090,10 @@ static void rb_drain_wire(RNetRbDriver *d)
+      * that peer whatever the header says, exactly as before. */
+     while (rnet_session_take_rb_frame_commit(s, &a, &b)) {
+         uint32_t bit = rb_from_bit(d, rnet_session_rb_last_take_from(s));
+-        if (bit) {
+-            rnet_hc_note_peer(&d->hc[rb_bit_slot(bit)], a, b);
+-            rb_note_peer_commit(d, rb_bit_slot(bit), a);   /* ffcc-pc patch 0017 */
+-        }
++        if (bit)
++            rb_commit_in(d, rb_bit_slot(bit), a, b);   /* ffcc-pc patch 0027: the hold plant, else noted now */
+     }
++    rb_commit_release(d, 0);
+ }
+ 
+ /* ── episode pump ────────────────────────────────────────────────────── */
+@@ -5207,6 +5264,22 @@ void rnet_rb_driver_pump_wire(RNetRbDriver *d)
+     rb_request_missing_frame_commits(d);
+ }
+ 
++/* ffcc-pc patch 0027 (rb_driver.h) */
++uint32_t rnet_rb_driver_fold_commits(RNetRbDriver *d)
++{
++    if (!d || !d->started || !d->rb || d->rollfwd || d->stage == kRbReplaying)
++        return d ? rnet_rb_driver_confirmed_through(d) : 0u;
++    rnet_rb_set_peer_convergence(d->rb, rb_hc_resolved(d));
++    return rnet_rb_driver_confirmed_through(d);
++}
++
++uint32_t rnet_rb_driver_commits_held(const RNetRbDriver *d, uint32_t *overflow)
++{
++    if (overflow)
++        *overflow = d ? d->hold_overflow : 0u;
++    return d ? (uint32_t)d->hold_count : 0u;
++}
++
+ void rnet_rb_driver_end_pump(RNetRbDriver *d)
+ {
+     RNetSession *s;
+@@ -5230,11 +5303,10 @@ void rnet_rb_driver_end_pump(RNetRbDriver *d)
+     }
+     while (rnet_session_take_rb_frame_commit(s, &a, &b)) {
+         uint32_t bit = rb_from_bit(d, rnet_session_rb_last_take_from(s));
+-        if (bit) {
+-            rnet_hc_note_peer(&d->hc[rb_bit_slot(bit)], a, b);
+-            rb_note_peer_commit(d, rb_bit_slot(bit), a);
+-        }
++        if (bit)
++            rb_commit_in(d, rb_bit_slot(bit), a, b);   /* ffcc-pc patch 0027 */
+     }
++    rb_commit_release(d, 0);
+     if (d->rb)
+         rnet_rb_set_peer_convergence(d->rb, rb_hc_resolved(d));
+     /* A commit of a peer's that was lost: ask for it, once the peer is past
+@@ -5336,6 +5408,12 @@ uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d)
+     if (!d || !d->rb)
+         return 0u;
+     through = rnet_rb_resolved_through(d->rb);
++    /* ffcc-pc patch 0027: never past a tick this peer has not run. The frontier takes a peer's RB_RESOLVED as
++     * it is (rb_drain_wire), so a party behind the others adopted a tick it had not reached: measured, an observer
++     * held at its tick 15 read "confirmed=3172", and one held 360 ms at its boot flushed its timeline past ticks 13
++     * and 14 before running them (two gaps, R10's timeline not contiguous). */
++    if (through >= d->sim)
++        through = d->sim ? d->sim - 1u : 0u;
+     /* ffcc-pc: the shared frontier can pass a tick whose
+      * correction this peer still owes (deferred by the abort cooldown, retried
+      * later), and an open episode re-runs ticks from its load tick: neither is

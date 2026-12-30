@@ -1,0 +1,50 @@
+ffcc-pc patch 0058: a count of EFB-to-texture copies and their destinations
+
+Why: the screens. A rollback's quiet replayed field records no draws (patch 0029), so an
+EFB-to-texture copy it makes copies an EFB without that field's picture; a texture the game copies from the
+frame (a menu's background, a reflection) then carries that into later frames. The port draws a replayed
+field whose earlier run made the last copy into some texture before the replay ends, and needs to know
+which fields copied into which textures.
+
+What: aurora_gx_tex_copies() (include/aurora/resim.h): the number of copy_tex calls since start, in
+resimulation mode or not; aurora_gx_tex_copy_dest(n): the destination (the game's texture address) of copy
+number n while it is among the last 64. Nothing else changes.
+
+
+
+diff --git a/include/aurora/resim.h b/include/aurora/resim.h
+--- a/include/aurora/resim.h
++++ b/include/aurora/resim.h
+@@ -11,6 +11,10 @@
+ #endif
+ void aurora_gx_set_resim(bool on);
+ bool aurora_gx_resim(void);
++/* ffcc-pc patch 0058: EFB-to-texture copies since start (GXCopyTex's trigger), every mode, and the
++ * destination of copy n (0-based) while it is among the last 64 (else NULL) */
++unsigned long long aurora_gx_tex_copies(void);
++const void* aurora_gx_tex_copy_dest(unsigned long long n);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -30,8 +30,18 @@
+ }
+ } // namespace
+
++// ffcc-pc patch 0058 (aurora/resim.h)
++static unsigned long long g_tex_copies = 0;
++static const void* g_tex_copy_dest[64] = {};
++extern "C" unsigned long long aurora_gx_tex_copies(void) { return g_tex_copies; }
++extern "C" const void* aurora_gx_tex_copy_dest(unsigned long long n) {
++  return (n < g_tex_copies && g_tex_copies - n <= 64) ? g_tex_copy_dest[n % 64] : nullptr;
++}
++
+ namespace aurora::gx {
+ void copy_tex(const void* dest, GXBool clear) noexcept {
++  g_tex_copy_dest[g_tex_copies % 64] = dest;
++  ++g_tex_copies;
+   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
+   const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+   const auto texCopyFmt = g_gxState.texCopyFmt;

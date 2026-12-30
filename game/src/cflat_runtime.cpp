@@ -1,0 +1,2170 @@
+#include "ffcc/cflat_runtime.h"
+#include "ffcc/chunkfile.h"
+#include "ffcc/memory.h"
+#include "ffcc/stopwatch.h"
+#include "ffcc/system.h"
+#include <math.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/string.h>
+#if TARGET_PC
+// .cft bytecode stays big-endian in memory (CODE is copied raw, :304); every operand is the
+// u32 at code + 1 (unaligned), fetched big-endian here. Headers, VAL, VTBL and INFO go through
+// CChunkFile's typed reads (big-endian, chunkfile.cpp); the string blobs are bytes.
+#include "../../port/dm/gc_ptr.h"
+#include "../../port/runtime/cft_code.h"
+static inline u32 cflt_arg(const u8* code) { return cft_operand(code); }
+extern "C" void port_vm_syscall_log(int cls, int kind, int index, int ret, int result, const char* name);
+// the system indices reserved for mod plugins' builtins (port/mods/ffcc_mod.h
+// FFCC_MOD_BUILTIN_BASE/COUNT), dispatched to the port's loader (port/p7/plugins.cpp)
+extern "C" int port_mod_builtin(int index, const int* args, int argc, int* value);
+static const int kModBuiltinBase = -16384, kModBuiltinCount = 256;
+extern "C" int port_vm_fop_on(void);
+extern "C" void port_vm_calc_log(int cls, unsigned int code_pos, int op, unsigned int lhs, unsigned int rhs,
+                                 unsigned int result);
+static struct CflatFormatsSwapped {
+	CflatFormatsSwapped() { port_dm_format_swapped(".cft"); }
+} s_cflatFormatsSwapped;
+// port/p7/seats_vm.cpp: with max_players 8, an indexed element 4-7 of a script's array of 4
+// or of wmBackupParams (sys -0x47) reaches players 5-8's side words; with 4 nothing here is taken.
+extern "C" int port_max_players(void);
+extern "C" u32* port_cflat_seat_global(const void* defs, int count, u32* vars, int index, int elem);
+extern "C" void port_cflat_seats_loaded(const void* defs, int count);
+extern "C" void port_cflat_seats_reset(void);
+extern "C" void port_cflat_seats_clear_persistent(const void* defs, int count);
+extern "C" s32* port_wm_backup_seat(int seat);
+static const int kPortSysSeat0 = -0x20000;   // sysref -0x47 + 4..7 -> kPortSysSeat0 - 0..3 (cflat_r2system.cpp)
+static inline bool cflt_seat(int elem) { return elem >= 4 && elem < 8 && port_max_players() > 4; }
+#endif /* TARGET_PC */
+
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+CFlatRuntime::CFlatRuntime()
+{
+	const u32 clearBit = 0;
+
+	m_0x970 = clearBit;
+	m_0x1298 = 1;
+
+	clear();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80069a2c
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CFlatRuntime::~CFlatRuntime()
+{
+	Destroy();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800699A4
+ * PAL Size: 136b
+ * EN Address: 0x8006930C
+ * EN Size: 136b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::Init()
+{
+	m_permanentVarValues =
+	    new (getStage(), "cflat_runtime.cpp", 0x2A) unsigned int[0xC00];
+	m_stackStorage =
+	    new (getStage(), "cflat_runtime.cpp", 0x2B) u32[0x5220];
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006996C
+ * PAL Size: 56b
+ * EN Address: 0x800692D4
+ * EN Size: 56b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::Quit()
+{
+	delete[] m_permanentVarValues;
+	delete[] m_stackStorage;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800697CC
+ * PAL Size: 416b
+ * EN Address: 0x800752DC
+ * EN Size: 336b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::Destroy()
+{
+	AfterFrame(1);
+
+	if (m_permanentVarDefs != 0) {
+		delete[] m_permanentVarDefs;
+	}
+
+	for (int i = 0; i < m_funcCount; i++) {
+		delete[] m_funcs[i].m_code;
+		delete[] m_funcs[i].m_debugCode;
+	}
+
+	if (m_funcs != 0) {
+		delete[] m_funcs;
+	}
+
+	if (m_classes != 0) {
+		delete[] m_classes;
+	}
+
+	if (m_strBlob != 0) {
+		delete[] m_strBlob;
+	}
+
+	if (m_strOffsets != 0) {
+		delete[] m_strOffsets;
+	}
+
+	if (m_fstrBlob != 0) {
+		delete[] m_fstrBlob;
+	}
+
+	if (m_fstrOffsets != 0) {
+		delete[] m_fstrOffsets;
+	}
+
+	if (m_vstrBlob != 0) {
+		delete[] m_vstrBlob;
+	}
+
+	if (m_vstrOffsets != 0) {
+		delete[] m_vstrOffsets;
+	}
+
+	clear();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80069608
+ * PAL Size: 452b
+ * EN Address: 0x8007542C
+ * EN Size: 396b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::clear()
+{
+
+	m_permanentVarDefs = 0;
+	m_funcs = 0;
+	m_funcCount = 0;
+	m_classes = 0;
+	m_classCount = 0;
+	m_strOffsets = 0;
+	m_strBlob = 0;
+	m_strCount = 0;
+	m_fstrOffsets = 0;
+	m_fstrBlob = 0;
+	m_fstrCount = 0;
+	m_vstrOffsets = 0;
+	m_vstrBlob = 0;
+	m_vstrCount = 0;
+
+	m_currentCodeIndex.m_codeFunc = -1;
+	m_previousCodeIndex.m_codeFunc = -1;
+
+	m_objectSentinel.m_previous = &m_objectSentinel;
+	m_objectSentinel.m_next = &m_objectSentinel;
+	m_objectSentinel.m_0x32 = 0x10;
+
+	m_stackBlocks.m_previous = &m_stackBlocks;
+	m_stackBlocks.m_next = &m_stackBlocks;
+	m_stackBlocks.m_offset = 0x5220;
+	m_stackBlocks.m_size = 0;
+	m_freeStackBlocks.m_next = &m_stackBlockPool[0];
+	m_freeStackBlocks.m_previous = &m_stackBlockPool[143];
+
+	for (int idx = 0; idx < 144; idx++) {
+		m_stackBlockPool[idx].m_previous = (idx == 0) ? &m_freeStackBlocks : &m_stackBlockPool[idx - 1];
+		m_stackBlockPool[idx].m_next = (idx == 143) ? &m_freeStackBlocks : &m_stackBlockPool[idx + 1];
+	}
+
+	ResetPerformance();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80068DF8
+ * PAL Size: 2052b
+ * EN Address: 0x80068760
+ * EN Size: 2052b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::Create(void* filePtr)
+{
+	CChunkFile::CChunk chunk;
+
+	Destroy();
+
+	CChunkFile chunkFile(filePtr);
+	while (chunkFile.GetNextChunk(chunk)) {
+		if (chunk.m_id != 'CFLT') {
+			continue;
+		}
+
+		chunkFile.PushChunk();
+		while (chunkFile.GetNextChunk(chunk)) {
+			switch (chunk.m_id) {
+			case 'NAME':
+				strcpy(m_name, chunkFile.GetString());
+				break;
+
+			case 'VAL ': {
+				m_permanentVarCount = chunk.m_arg0;
+				m_permanentVarDefs =
+				    new (getStage(), "cflat_runtime.cpp", 0x96)
+				        CVal[m_permanentVarCount];
+
+				createVal(chunkFile, m_permanentVarCount, m_permanentVarDefs);
+				break;
+			}
+
+			case 'CLAS': {
+				m_classCount = chunk.m_arg0;
+
+				m_classes =
+				    new (getStage(), "cflat_runtime.cpp", 0x9E)
+				        CClass[m_classCount];
+
+				int classIndex = 0;
+				chunkFile.PushChunk();
+				while (chunkFile.GetNextChunk(chunk)) {
+					CClass* classBase = &m_classes[classIndex];
+					classBase->m_index = classIndex;
+					switch (chunk.m_id) {
+					case 'BLCK': {
+						chunkFile.PushChunk();
+						while (chunkFile.GetNextChunk(chunk)) {
+							switch (chunk.m_id) {
+							case 'NAME':
+								strcpy(classBase->m_name, chunkFile.GetString());
+								break;
+							case 'INFO':
+								classBase->m_variableCount = chunkFile.Get4();
+								break;
+							case 'VTBL':
+								for (int i = 0; i < 0x80; i++) {
+									classBase->m_functionTable[i] = chunkFile.Get4();
+								}
+								break;
+							case 'VAL ':
+								classBase->m_localCount = chunk.m_arg0;
+								break;
+							default:
+								break;
+							}
+						}
+						chunkFile.PopChunk();
+
+						classIndex++;
+						break;
+					}
+					}
+				}
+				chunkFile.PopChunk();
+				break;
+			}
+
+			case 'FUNC': {
+				m_funcCount = chunk.m_arg0;
+				m_funcs =
+				    new (getStage(), "cflat_runtime.cpp", 0xD9)
+				        CFunc[m_funcCount];
+
+				int funcIndex = 0;
+				chunkFile.PushChunk();
+				while (chunkFile.GetNextChunk(chunk)) {
+					CFunc* funcBase = &m_funcs[funcIndex];
+					funcBase->m_index = funcIndex;
+					switch (chunk.m_id) {
+					case 'BLCK': {
+						chunkFile.PushChunk();
+						while (chunkFile.GetNextChunk(chunk)) {
+							switch (chunk.m_id) {
+							case 'NAME':
+								strcpy(funcBase->m_name, chunkFile.GetString());
+								break;
+							case 'INFO':
+								funcBase->m_argCount = chunkFile.Get4();
+								funcBase->m_systemKind = chunkFile.Get4();
+								funcBase->m_systemIndex = chunkFile.Get4();
+								funcBase->m_reqFlagIndex = chunkFile.Get4();
+								funcBase->m_useCallerArgs = chunkFile.Get4();
+								break;
+							case 'VAL ':
+								funcBase->m_localCount = chunk.m_arg0;
+								break;
+							case 'RET ':
+								funcBase->m_returnType = chunkFile.Get1();
+								funcBase->m_returnFlags = chunkFile.Get1();
+								funcBase->m_returnValue = chunkFile.Get2();
+								break;
+							case 'CODE':
+								funcBase->m_codeSize = chunk.m_size;
+								funcBase->m_debugCode = 0;
+								funcBase->m_debugCodeSize = 0;
+								if (funcBase->m_codeSize != 0) {
+									funcBase->m_code = reinterpret_cast<u8*>(
+									    new (getStage(), "cflat_runtime.cpp", 0x109)
+									        u8[chunk.m_size]);
+									memcpy(funcBase->m_code, chunkFile.GetAddress(), chunk.m_size);
+								} else {
+									funcBase->m_code = 0;
+								}
+								break;
+							default:
+								break;
+							}
+						}
+						chunkFile.PopChunk();
+
+						funcIndex++;
+						break;
+					}
+					}
+				}
+				chunkFile.PopChunk();
+				break;
+			}
+
+			case 'STR ': {
+				m_strCount = chunk.m_arg0;
+				m_strOffsets =
+				    new (getStage(), "cflat_runtime.cpp", 0x121)
+				        u16[m_strCount];
+				m_strBlob =
+				    new (getStage(), "cflat_runtime.cpp", 0x122)
+				        char[chunk.m_size];
+
+				memcpy(m_strBlob, chunkFile.GetAddress(), chunk.m_size);
+				u8* const base = chunkFile.GetAddress();
+				int i = 0;
+				int offset = 0;
+				for (; i < m_strCount; i++) {
+					*reinterpret_cast<short*>(reinterpret_cast<u8*>(m_strOffsets) + offset) =
+					    chunkFile.GetAddress() - base;
+					chunkFile.GetString();
+					offset += 2;
+				}
+				break;
+			}
+
+			case 'FSTR': {
+				m_fstrCount = chunk.m_arg0;
+				m_fstrOffsets =
+				    new (getStage(), "cflat_runtime.cpp", 0x12F)
+				        u16[m_fstrCount];
+				m_fstrBlob =
+				    new (getStage(), "cflat_runtime.cpp", 0x130)
+				        char[chunk.m_size];
+
+				memcpy(m_fstrBlob, chunkFile.GetAddress(), chunk.m_size);
+				u8* const base = chunkFile.GetAddress();
+				int i = 0;
+				int offset = 0;
+				for (; i < m_fstrCount; i++) {
+					*reinterpret_cast<short*>(reinterpret_cast<u8*>(m_fstrOffsets) + offset) =
+					    chunkFile.GetAddress() - base;
+					chunkFile.GetString();
+					offset += 2;
+				}
+				break;
+			}
+
+			case 'VSTR': {
+				m_vstrCount = chunk.m_arg0;
+				m_vstrOffsets =
+				    new (getStage(), "cflat_runtime.cpp", 0x13D)
+				        u16[m_vstrCount];
+				m_vstrBlob =
+				    new (getStage(), "cflat_runtime.cpp", 0x13E)
+				        char[chunk.m_size];
+
+				memcpy(m_vstrBlob, chunkFile.GetAddress(), chunk.m_size);
+				u8* const base = chunkFile.GetAddress();
+				int i = 0;
+				int offset = 0;
+				for (; i < m_vstrCount; i++) {
+					*reinterpret_cast<short*>(reinterpret_cast<u8*>(m_vstrOffsets) + offset) =
+					    chunkFile.GetAddress() - base;
+					chunkFile.GetString();
+					offset += 2;
+				}
+				break;
+			}
+
+			default:
+				break;
+			}
+		}
+		chunkFile.PopChunk();
+	}
+
+	createObject(-1);
+	m_0x970 = 1;
+	m_0x974 = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80068c04
+ * PAL Size: 500b
+ * EN Address: 0x80075E14
+ * EN Size: 660b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::CreateDebug(void* filePtr, int debugChunkIndex)
+{
+	CChunkFile chunkFile(filePtr);
+	CChunkFile::CChunk chunk;
+
+	while (chunkFile.GetNextChunk(chunk)) {
+		if (chunk.m_id != 'CFLT') {
+			continue;
+		}
+
+		chunkFile.PushChunk();
+
+		while (chunkFile.GetNextChunk(chunk)) {
+			switch (chunk.m_id) {
+			case 'NAME':
+				break;
+
+			case 'FUNC': {
+				chunkFile.PushChunk();
+
+				while (chunkFile.GetNextChunk(chunk)) {
+					CFunc* funcBase = &m_funcs[debugChunkIndex];
+					switch (chunk.m_id) {
+					case 'BLCK':
+						chunkFile.PushChunk();
+
+						while (chunkFile.GetNextChunk(chunk)) {
+							switch (chunk.m_id) {
+							case 'NAME':
+								break;
+
+							case 'CODE':
+								if (funcBase->m_codeSize != 0) {
+									funcBase->m_debugCodeSize = chunk.m_size >> 3;
+									funcBase->m_debugCode =
+									    new (getDebugStage(), "cflat_runtime.cpp", 0x181)
+									        u8[funcBase->m_debugCodeSize << 3];
+									memcpy(funcBase->m_debugCode, chunkFile.GetAddress(), chunk.m_size);
+								} else {
+									funcBase->m_debugCode = 0;
+									funcBase->m_debugCodeSize = 0;
+								}
+								break;
+							}
+						}
+
+						chunkFile.PopChunk();
+						debugChunkIndex++;
+						break;
+					}
+				}
+
+				chunkFile.PopChunk();
+				break;
+			}
+			}
+		}
+
+		chunkFile.PopChunk();
+	}
+
+	int result = -1;
+	if (debugChunkIndex < m_funcCount) {
+		result = debugChunkIndex;
+	}
+	return result;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::createVal(CChunkFile& chunkFile, int count, CFlatRuntime::CVal* val)
+{
+	for (int i = 0; i < count; i++, val++) {
+		val->m_type = chunkFile.Get1();
+		val->m_flags = chunkFile.Get1();
+		val->m_value = chunkFile.Get2();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80068910
+ * PAL Size: 756b
+ * EN Address: 0x80076140
+ * EN Size: 344b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::Frame(int mode, int unused)
+{
+	int hasParticle = 0;
+	CObject* object = m_objectSentinel.m_next;
+
+	while (object != &m_objectSentinel) {
+processObject:
+		if ((object->m_flagBits.m_deleteFlag == 0) && (mode != 0)) {
+			object->m_flagBits.m_activeFlag = 0;
+			if (objectFrame(object) != 0) {
+				if (object->m_0x34 != 0) {
+					object->m_sp--;
+					const int scriptIndex = getTopBit(object->m_0x34);
+
+					reqFinished(scriptIndex, object);
+
+					object->m_0x34 = static_cast<s16>(object->m_0x34 & ~(1U << scriptIndex));
+
+					if (getTopBit(object->m_0x34) >= 0) {
+						goto processObject;
+					}
+				}
+
+				object->m_flagBits.m_deleteFlag = 1;
+				if (object->m_particleId == 1) {
+					hasParticle = 1;
+				}
+			}
+		}
+
+		CObject* const next = object->m_next;
+
+		if (object->m_flagBits.m_deleteFlag != 0) {
+			deleteObject(object);
+		}
+
+		object = next;
+	}
+
+	return hasParticle;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80068824
+ * PAL Size: 236b
+ * EN Address: 0x80076298
+ * EN Size: 136b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::AfterFrame(int mode)
+{
+	CObject* object = m_objectSentinel.m_next;
+
+	while (object != &m_objectSentinel) {
+		CObject* const next = object->m_next;
+
+		if ((mode != 0) || (object->m_flagBits.m_deleteFlag != 0)) {
+			deleteObject(object);
+		}
+
+		object = next;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006879c
+ * PAL Size: 136b
+ * EN Address: 0x80076320
+ * EN Size: 256b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::deleteObject(CFlatRuntime::CObject* object)
+{
+	object->m_previous->m_next = object->m_next;
+	object->m_next->m_previous = object->m_previous;
+
+	object->m_freeListNode->m_previous->m_next = object->m_freeListNode->m_next;
+	object->m_freeListNode->m_next->m_previous = object->m_freeListNode->m_previous;
+
+	object->m_freeListNode->m_next = m_freeStackBlocks.m_next;
+	m_freeStackBlocks.m_next = object->m_freeListNode;
+
+	object->m_flagBits.m_constructFlag = 0;
+
+	onDeleteObject(object);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800684C8
+ * PAL Size: 724b
+ * EN Address: 0x80067E30
+ * EN Size: 724b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CFlatRuntime::CObject* CFlatRuntime::createObject(int classIndex)
+{
+	CClass* classBase;
+	if (classIndex == -1) {
+		classBase = 0;
+	} else {
+		classBase = &m_classes[classIndex];
+	}
+
+	const int varCount = (classBase != 0) ? classBase->m_variableCount : 0;
+
+	CObject* object = getFreeObject(varCount);
+
+	object->m_previous = m_objectSentinel.m_previous;
+	object->m_next = &m_objectSentinel;
+	m_objectSentinel.m_previous->m_next = object;
+	m_objectSentinel.m_previous = object;
+
+	const u32 clearBit = 0;
+	const u32 setBit = 1;
+
+	object->m_flagBits.m_deleteFlag = clearBit;
+	object->m_flagBits.m_callFlag = clearBit;
+	object->m_flagBits.m_constructFlag = setBit;
+	object->m_0x34 = 0;
+	object->m_0x32 = 0xF;
+	object->m_waitCounter = 0;
+	object->m_requestPending = 0;
+	object->m_classIndex = static_cast<s16>(classIndex);
+	object->m_activeClassIndex = object->m_classIndex;
+	object->m_flagBits.m_activeFlag = setBit;
+
+	const int classLocalCount = (classIndex == -1) ? 0 : classBase->m_localCount;
+
+	int requiredWords = classLocalCount + 0x60;
+	CStackBlock* scanNode = m_stackBlocks.m_next;
+	int noScan = (scanNode == &m_stackBlocks);
+	for (;;) {
+		if (noScan != 0 ||
+		    scanNode->m_offset + scanNode->m_size + requiredWords <= scanNode->m_next->m_offset) {
+			CStackBlock* const freeNode = m_freeStackBlocks.m_next;
+			m_freeStackBlocks.m_next = freeNode->m_next;
+			freeNode->m_previous = scanNode;
+			freeNode->m_next = scanNode->m_next;
+			freeNode->m_next->m_previous = freeNode;
+			scanNode->m_next = freeNode;
+
+			const int scanOffset = scanNode->m_size;
+			const int baseWords = (noScan != 0) ? 0 : scanNode->m_offset;
+			freeNode->m_offset = scanOffset + baseWords;
+			freeNode->m_size = requiredWords;
+
+			object->m_freeListNode = freeNode;
+			object->m_id = reinterpret_cast<u32>(m_stackStorage + freeNode->m_offset);
+			break;
+		}
+		scanNode = scanNode->m_next;
+	}
+
+	unsigned int* varBase = 0;
+	if (classIndex == -1) {
+		varBase = m_permanentVarValues;
+	} else {
+		varBase = reinterpret_cast<unsigned int*>(object->m_id);
+	}
+	object->m_thisBase = varBase;
+
+	if (classIndex == -1) {
+		varBase = reinterpret_cast<unsigned int*>(object->m_id);
+	} else {
+		varBase = object->m_thisBase + classBase->m_localCount;
+	}
+	object->m_sp = varBase;
+	object->m_localBase = 0;
+	object->m_engineObject = object;
+	object->m_codeIndex.m_codeFunc = -1;
+	object->m_argCount = 0;
+
+	const int allowKeep = (classIndex == -1) ? static_cast<u8>(m_0x970 == 0) : 1;
+
+	initVal((classIndex == -1) ? m_permanentVarCount : classBase->m_localCount,
+	        (classIndex == -1) ? m_permanentVarDefs : 0,
+	        reinterpret_cast<CStack*>(object->m_thisBase), allowKeep);
+#if TARGET_PC
+	if (classIndex == -1) {   // players 5-8's words of the globals follow the same clear
+		if (allowKeep) {
+			port_cflat_seats_reset();
+		} else {
+			port_cflat_seats_loaded(m_permanentVarDefs, m_permanentVarCount);
+		}
+	}
+#endif /* TARGET_PC */
+
+	if (classIndex == -1) {
+		request(object, 1, 0, 0, 0);
+	}
+
+	onNewObject(object);
+
+	return object;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 152b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CFlatRuntime::getTopBit(unsigned int value)
+{
+	for (int bit = 31; bit >= 0; bit--) {
+		if ((value & 0x80000000) != 0) {
+			return bit;
+		}
+		value <<= 1;
+	}
+	return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 140b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CFlatRuntime::CFunc* CFlatRuntime::searchFunc(int classIndex, int systemKind, int systemIndex)
+{
+	if ((classIndex >= 0)
+	    && (((systemKind == 2) || (systemKind == 3)) && (systemIndex >= 0))) {
+		const s32* functionTable = m_classes[classIndex].m_functionTable;
+		const int funcIndex = functionTable[systemIndex];
+		if (funcIndex >= 0) {
+			return m_funcs + funcIndex;
+		}
+	} else {
+		const int funcCount = m_funcCount;
+		CFunc* func = m_funcs;
+
+		for (int i = 0; i < funcCount; i++, func++) {
+			if (func->m_systemKind != systemKind) {
+				continue;
+			}
+			if (func->m_systemIndex != systemIndex) {
+				continue;
+			}
+			return func;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800680b4
+ * PAL Size: 1044b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::SystemCall(CFlatRuntime::CObject* objectParam, int systemKind, int systemIndex, int argCount,
+                              CFlatRuntime::CStack* args, CFlatRuntime::CStack* outArg)
+{
+	if (objectParam == 0) {
+		objectParam = reinterpret_cast<CObject*>(intToClass(1));
+	}
+
+	CObject* const object = reinterpret_cast<CObject*>(objectParam->m_engineObject);
+	CFunc* func;
+
+	if (object->m_flagBits.m_deleteFlag != 0) {
+		return 1;
+	}
+
+	func = searchFunc(object->m_activeClassIndex, systemKind, systemIndex);
+
+	if ((func == 0) || (func->m_codeSize == 0)) {
+		return 0;
+	}
+
+	int i;
+	for (i = 0; i < argCount; i++) {
+		reinterpret_cast<CStack*>(object->m_sp)[i] = args[i];
+	}
+	object->m_sp += i;
+
+	callSetup(object, func, 1);
+
+	objectFrame(object);
+
+	int result = pop(object).m_int;
+	if (outArg != 0) {
+		outArg->m_int = result;
+	}
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80067c3c
+ * PAL Size: 1144b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::request(CFlatRuntime::CObject* object, int systemKind, int systemIndex, int argCount,
+                          CFlatRuntime::CStack* args)
+{
+	CObject* const engineObject = reinterpret_cast<CObject*>(object->m_engineObject);
+
+	if (engineObject->m_flagBits.m_deleteFlag != 0) {
+		return 1;
+	}
+
+	CFunc* const func = searchFunc(engineObject->m_activeClassIndex, systemKind, systemIndex);
+
+	if (func == 0) {
+		return 0;
+	}
+
+	const int reqFlagIndex = func->m_reqFlagIndex;
+	if (reqFlagIndex >= 0) {
+		if (reqFlagIndex <= getTopBit(engineObject->m_0x34)) {
+			return 0;
+		}
+		engineObject->m_0x34 |= 1 << reqFlagIndex;
+	}
+
+	int i;
+	for (i = 0; i < argCount; i++) {
+		reinterpret_cast<CStack*>(engineObject->m_sp)[i] = args[i];
+	}
+	engineObject->m_sp += i;
+
+	callSetup(engineObject, func, 1);
+
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 452b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::callSetup(CFlatRuntime::CObject* object, CFlatRuntime::CFunc* func, int callFlag)
+{
+	CCodeIndex prevCodePos = object->m_codeIndex;
+	unsigned int* const prevLocalBase = object->m_localBase;
+	const int prevCallFlag = object->m_flagBits.m_callFlag;
+	const int prevWaitCounter = object->m_waitCounter;
+	const int prevRequestPending = object->m_requestPending;
+	const int prevArgCount = object->m_argCount;
+
+	if (func->m_useCallerArgs != 0) {
+		object->m_argCount = static_cast<s16>(pop(object).m_int);
+		object->m_localBase = object->m_sp - object->m_argCount;
+		object->m_sp = object->m_localBase + object->m_argCount;
+	} else {
+		object->m_localBase = object->m_sp - func->m_argCount;
+		object->m_sp = object->m_localBase + func->m_localCount;
+	}
+
+	object->m_codeIndex.m_codeFunc = static_cast<s16>(func->m_index);
+	object->m_codeIndex.m_codeOffset = 0;
+
+	object->m_flagBits.m_callFlag = callFlag;
+	object->m_waitCounter = 0;
+	object->m_requestPending = 0;
+
+	push(object, reinterpret_cast<int>(prevLocalBase));
+	push(object, *reinterpret_cast<int*>(&prevCodePos));
+	push(object, prevCallFlag);
+	push(object, prevArgCount | ((prevWaitCounter << 16) | (prevRequestPending << 15)));
+
+	int clearCount = func->m_localCount - func->m_argCount;
+	if (clearCount != 0) {
+		initVal(func->m_localCount - func->m_argCount, 0, reinterpret_cast<CStack*>(object->m_localBase + func->m_argCount), 1);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::callCleanup(CFlatRuntime::CObject* object)
+{
+	CStack returnValue;
+	CStack previousCodePos;
+
+	returnValue.m_word = pop(object).m_word;
+	int packedFlags = pop(object).m_int;
+	int previousCallFlag = pop(object).m_int;
+	previousCodePos.m_word = pop(object).m_word;
+	unsigned int* previousLocalBase = reinterpret_cast<unsigned int*>(pop(object).m_word);
+	int waitCounter = packedFlags >> 16;
+	int requestPending = (packedFlags >> 15) & 1;
+	int argCount = static_cast<s16>(packedFlags & 0xFFFF);
+
+	object->m_sp = object->m_localBase;
+	push(object, &returnValue, 0);
+	object->m_localBase = previousLocalBase;
+	object->m_codeIndex = previousCodePos.m_codeIndex;
+	object->m_flagBits.m_callFlag = static_cast<s8>(previousCallFlag);
+	object->m_waitCounter = waitCounter;
+	object->m_requestPending = requestPending;
+	object->m_argCount = argCount;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80067BF8
+ * PAL Size: 68b
+ * EN Address: 0x80067560
+ * EN Size: 68b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::ClearParmanent()
+{
+	int varIndex = 0;
+
+	while (varIndex < m_permanentVarCount) {
+		if ((m_permanentVarDefs[varIndex].m_flags & 0x20) != 0) {
+			m_permanentVarValues[varIndex] = 0;
+		}
+		varIndex += 1;
+	}
+#if TARGET_PC
+	port_cflat_seats_clear_persistent(m_permanentVarDefs, m_permanentVarCount);   // players 5-8's too
+#endif /* TARGET_PC */
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::initVal(int count, CFlatRuntime::CVal* vals, CFlatRuntime::CStack* stack, int clearAll)
+{
+	for (int i = 0; i < count; i++, vals++, stack++) {
+		if ((clearAll != 0) || ((vals->m_flags & 0x20) == 0)) {
+			stack->m_word = 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80067be0
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::push(CFlatRuntime::CObject* object, int value)
+{
+	*object->m_sp = static_cast<u32>(value);
+	object->m_sp++;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 28b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::push(CFlatRuntime::CObject* object, CFlatRuntime::CStack* value, int)
+{
+	*object->m_sp = value->m_int;
+	object->m_sp++;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::pushAddress(CFlatRuntime::CObject* object, CFlatRuntime::CStack* value)
+{
+	*object->m_sp = reinterpret_cast<u32>(value);
+	object->m_sp++;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CFlatRuntime::CStack CFlatRuntime::pop(CFlatRuntime::CObject* object)
+{
+	object->m_sp--;
+	return *reinterpret_cast<CStack*>(object->m_sp);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime::PrintCodeInfo()
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime::checkWB(void*)
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800679DC
+ * PAL Size: 516b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::calc(CFlatRuntime::CObject* object, int op)
+{
+	CStack lhsFloat;
+	CStack rhsFloat;
+	CStack result;
+	CStack rhs;
+	CStack lhs;
+
+	object->m_sp--;
+	rhs.m_word = *object->m_sp;
+	rhsFloat.m_word = rhs.m_word;
+
+	if ((op == 0x20) || (op == 0x23) || (op == 0x25) || (op == 0x2B)) {
+		switch (op) {
+		case 0x20:
+			result.m_int = -rhsFloat.m_int;
+			break;
+		case 0x23:
+			result.m_word = static_cast<u32>((__cntlzw(rhsFloat.m_word) >> 5) & 0xFF);
+			break;
+		case 0x25:
+			result.m_word = ~rhsFloat.m_word;
+			break;
+		case 0x2B:
+			result.m_float = -rhsFloat.m_float;
+			break;
+		}
+	} else {
+		object->m_sp--;
+		lhs.m_word = *object->m_sp;
+		lhsFloat.m_word = lhs.m_word;
+
+		switch (op) {
+		case 0x19:
+			result.m_int = lhs.m_int + rhs.m_int;
+			break;
+		case 0x1A:
+			result.m_int = lhs.m_int - rhs.m_int;
+			break;
+		case 0x1B:
+			result.m_int = lhs.m_int * rhs.m_int;
+			break;
+		case 0x1C:
+			result.m_int = lhs.m_int / rhs.m_int;
+			break;
+		case 0x1D:
+		{
+			int quotient = lhs.m_int / rhs.m_int;
+			result.m_int = lhs.m_int - (quotient * rhs.m_int);
+			break;
+		}
+		case 0x1E:
+			result.m_word = lhs.m_word | rhs.m_word;
+			break;
+		case 0x1F:
+			result.m_word = lhs.m_word & rhs.m_word;
+			break;
+		case 0x21:
+			result.m_int = lhs.m_int >> rhs.m_word;
+			break;
+		case 0x22:
+			result.m_int = lhs.m_int << rhs.m_int;
+			break;
+		case 0x24:
+			result.m_word = lhs.m_word ^ rhs.m_word;
+			break;
+		case 0x26:
+			result.m_float = lhsFloat.m_float + rhsFloat.m_float;
+			break;
+		case 0x27:
+			result.m_float = lhsFloat.m_float - rhsFloat.m_float;
+			break;
+		case 0x28:
+			result.m_float = lhsFloat.m_float * rhsFloat.m_float;
+			break;
+		case 0x29:
+			result.m_float = lhsFloat.m_float / rhsFloat.m_float;
+			break;
+		case 0x2A:
+			result.m_float = static_cast<float>(fmod(static_cast<double>(lhsFloat.m_float), static_cast<double>(rhsFloat.m_float)));
+			break;
+		}
+	}
+
+	*object->m_sp = result.m_word;
+	object->m_sp++;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime::systemVal(CFlatRuntime::CObject*, int, int)
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 188b
+ * EN Address: 0x80077844
+ * EN Size: 192b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CFlatRuntime::setSystemVal(CFlatRuntime::CObject* object, int mode)
+{
+	unsigned int* top = --object->m_sp;
+	CStack* value = reinterpret_cast<CStack*>(top);
+	const u32 systemValue = top[-1];
+	const int valIndex = static_cast<int>(systemValue) >> 13;
+	if (((systemValue >> 12) & 1) != 0) {
+		CObject* classObject = reinterpret_cast<CObject*>(intToClass(systemValue & 0xFFF));
+		onSetClassSystemVal(valIndex, classObject, value, mode);
+	} else {
+		onSetSystemVal(valIndex, value, mode);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800663fc
+ * PAL Size: 5600b
+ * EN Address: 0x80077904
+ * EN Size: 6516b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::objectFrame(CFlatRuntime::CObject* object)
+{
+	CStopWatch watch("no name");
+	watch.Reset();
+	watch.Start();
+
+	int watchdog = 100000;
+	u8* code;
+	int systemResult;
+	CStack returnValue;
+
+	if (object->m_waitCounter != 0) {
+		goto callSystemFunction;
+	}
+
+	code = toCode(object->m_codeIndex);
+
+	while (true) {
+		m_previousCodePos = m_currentCodePos;
+		m_currentCodePos = object->m_codePos;
+
+		switch (code[0]) {
+		case 0: {
+#if TARGET_PC
+			const u32 arg = cflt_arg(code);
+#else
+			const u32 arg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+			const int index = static_cast<int>(arg) >> 8;
+			unsigned int* value = 0;
+			if ((arg & 1) != 0) {
+				if (index < 0) {
+					value = reinterpret_cast<unsigned int*>(
+					    (arg & 0x10) != 0 ? onClassSystemVal(object, index) : onSystemVal(object, index));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						value = object->m_thisBase + index;
+					} else {
+						value = m_permanentVarValues + index;
+					}
+				} else {
+					value = object->m_localBase + index;
+				}
+				*object->m_sp = *value;
+				object->m_sp++;
+			} else if ((arg & 2) != 0) {
+				if (index < 0) {
+					CStack offset;
+					object->m_sp--;
+					offset.m_word = *object->m_sp;
+#if TARGET_PC
+					if (index == -0x47 && (arg & 0x10) == 0 && cflt_seat(offset.m_int)) {
+						value = reinterpret_cast<unsigned int*>(port_wm_backup_seat(offset.m_int));
+					} else
+#endif /* TARGET_PC */
+					value = reinterpret_cast<unsigned int*>((arg & 0x10) != 0
+					                                            ? onClassSystemVal(object, index + offset.m_int)
+					                                            : onSystemVal(object, index + offset.m_int));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						CStack offset;
+						object->m_sp--;
+						offset.m_word = *object->m_sp;
+						value = object->m_thisBase + (index + offset.m_int);
+					} else {
+						CStack offset;
+						object->m_sp--;
+						offset.m_word = *object->m_sp;
+#if TARGET_PC
+						value = cflt_seat(offset.m_int)
+						            ? port_cflat_seat_global(m_permanentVarDefs, m_permanentVarCount, m_permanentVarValues,
+						                                     index, offset.m_int)
+						            : m_permanentVarValues + (index + offset.m_int);
+#else
+						value = m_permanentVarValues + (index + offset.m_int);
+#endif /* TARGET_PC */
+					}
+				} else {
+					CStack offset;
+					object->m_sp--;
+					offset.m_word = *object->m_sp;
+					value = object->m_localBase + (index + offset.m_int);
+				}
+				*object->m_sp = *value;
+				object->m_sp++;
+			} else if ((arg & 4) != 0) {
+				CStack offset;
+				if (index < 0) {
+					value = reinterpret_cast<unsigned int*>(
+					    (arg & 0x10) != 0 ? onClassSystemVal(object, index) : onSystemVal(object, index));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						value = object->m_thisBase + index;
+					} else {
+						value = m_permanentVarValues + index;
+					}
+				} else {
+					value = object->m_localBase + index;
+				}
+				object->m_sp--;
+				offset.m_word = *object->m_sp;
+				*object->m_sp = *reinterpret_cast<unsigned int*>(*value + (offset.m_int * 4));
+				object->m_sp++;
+			}
+			break;
+		}
+		case 1: {
+#if TARGET_PC
+			const u32 arg = cflt_arg(code);
+#else
+			const u32 arg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+			const int index = static_cast<int>(arg) >> 8;
+			unsigned int* value = 0;
+			if ((arg & 1) != 0) {
+				if (index < 0) {
+					value = reinterpret_cast<unsigned int*>(
+					    (arg & 0x10) != 0 ? onClassSystemVal(object, index) : onSystemVal(object, index));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						value = object->m_thisBase + index;
+					} else {
+						value = m_permanentVarValues + index;
+					}
+				} else {
+					value = object->m_localBase + index;
+				}
+				*object->m_sp = reinterpret_cast<u32>(value);
+				object->m_sp++;
+			} else if ((arg & 2) != 0) {
+				if (index < 0) {
+					CStack offset;
+					object->m_sp--;
+					offset.m_word = *object->m_sp;
+#if TARGET_PC
+					if (index == -0x47 && (arg & 0x10) == 0 && cflt_seat(offset.m_int)) {
+						value = reinterpret_cast<unsigned int*>(port_wm_backup_seat(offset.m_int));
+					} else
+#endif /* TARGET_PC */
+					value = reinterpret_cast<unsigned int*>((arg & 0x10) != 0
+					                                            ? onClassSystemVal(object, index + offset.m_int)
+					                                            : onSystemVal(object, index + offset.m_int));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						CStack offset;
+						object->m_sp--;
+						offset.m_word = *object->m_sp;
+						value = object->m_thisBase + (index + offset.m_int);
+					} else {
+						CStack offset;
+						object->m_sp--;
+						offset.m_word = *object->m_sp;
+#if TARGET_PC
+						value = cflt_seat(offset.m_int)
+						            ? port_cflat_seat_global(m_permanentVarDefs, m_permanentVarCount, m_permanentVarValues,
+						                                     index, offset.m_int)
+						            : m_permanentVarValues + (index + offset.m_int);
+#else
+						value = m_permanentVarValues + (index + offset.m_int);
+#endif /* TARGET_PC */
+					}
+				} else {
+					CStack offset;
+					object->m_sp--;
+					offset.m_word = *object->m_sp;
+					value = object->m_localBase + (index + offset.m_int);
+				}
+				*object->m_sp = reinterpret_cast<u32>(value);
+				object->m_sp++;
+			} else if ((arg & 4) != 0) {
+				CStack offset;
+				if (index < 0) {
+					value = reinterpret_cast<unsigned int*>(
+					    (arg & 0x10) != 0 ? onClassSystemVal(object, index) : onSystemVal(object, index));
+				} else if ((arg & 8) != 0) {
+					if ((arg & 0x10) != 0) {
+						value = object->m_thisBase + index;
+					} else {
+						value = m_permanentVarValues + index;
+					}
+				} else {
+					value = object->m_localBase + index;
+				}
+				object->m_sp--;
+				offset.m_word = *object->m_sp;
+				*object->m_sp = *value + (offset.m_int * 4);
+				object->m_sp++;
+			}
+			break;
+		}
+		case 2: {
+#if TARGET_PC
+			const u32 arg = cflt_arg(code);
+#else
+			const u32 arg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+			u32 classId;
+			const int index = static_cast<int>(arg) >> 8;
+			if (object->m_engineObject != 0) {
+				classId = reinterpret_cast<CObject*>(object->m_engineObject)->m_particleId;
+			} else {
+				classId = 1;
+			}
+			if ((arg & 1) != 0) {
+				*object->m_sp = ((static_cast<u32>(index) << 13) | (classId & 0xFFF))
+				              | ((arg >> 4 & 1) != 0 ? 0x1000 : 0);
+				object->m_sp++;
+			} else if ((arg & 2) != 0) {
+				CStack offset;
+				object->m_sp--;
+				offset.m_word = *object->m_sp;
+#if TARGET_PC
+				int sysIndex = index + offset.m_int;
+				if (index == -0x47 && (arg & 0x10) == 0 && cflt_seat(offset.m_int)) {
+					sysIndex = kPortSysSeat0 - (offset.m_int - 4);
+				}
+				*object->m_sp = ((arg >> 4 & 1) != 0 ? 0x1000 : 0) | ((classId & 0xFFF) | sysIndex * 0x2000);
+#else
+				*object->m_sp = ((arg >> 4 & 1) != 0 ? 0x1000 : 0) | ((classId & 0xFFF) | (index + offset.m_int) * 0x2000);
+#endif /* TARGET_PC */
+				object->m_sp++;
+			}
+			break;
+		}
+		case 0x3F:
+			*object->m_sp = 0;
+			object->m_sp++;
+			break;
+		case 3:
+#if TARGET_PC
+			*object->m_sp = cflt_arg(code);
+#else
+			*object->m_sp = *reinterpret_cast<unsigned int*>(code + 1);
+#endif /* TARGET_PC */
+			object->m_sp++;
+			break;
+		case 4:
+#if TARGET_PC
+			*object->m_sp = cflt_arg(code);
+#else
+			*object->m_sp = *reinterpret_cast<unsigned int*>(code + 1);
+#endif /* TARGET_PC */
+			object->m_sp++;
+			break;
+		case 5:
+#if TARGET_PC
+			*object->m_sp = cflt_arg(code);
+#else
+			*object->m_sp = *reinterpret_cast<unsigned int*>(code + 1);
+#endif /* TARGET_PC */
+			object->m_sp++;
+			break;
+		case 6: {
+#if TARGET_PC
+			const u32 arg = cflt_arg(code);
+#else
+			const u32 arg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+			if ((static_cast<int>(arg) >> 16) == 0) {
+				object->m_sp += 2;
+			} else {
+				unsigned int* frameBase = object->m_sp + (-3 - static_cast<int>(arg & 0xFFFF));
+				u8* classData = reinterpret_cast<u8*>(intToClass(static_cast<int>(*frameBase)));
+				frameBase[1] = reinterpret_cast<u32>(object->m_thisBase);
+				u32 classIndex = 0xFFFF;
+				if (object->m_classIndex >= 0) {
+					classIndex = static_cast<u32>(object->m_classIndex);
+				}
+#if TARGET_PC
+				// the original reads GameCube offsets of the class objects: 0x30 (m_particleId),
+				// 0 (m_id, the instance's variable block) and 0x14 (m_classIndex) of a CObject. On x64
+				// a CObject has its vtable pointer at 0 and 8-byte pointers (offset 0 read the vtable:
+				// thisBase in .rdata, the row-5 crash), so the fields are read by name. intToClass's
+				// default is the runtime itself, not a CObject: the GameCube read its vtable pointer
+				// and the high halves of m_classCount (0x14) and m_fstrCount (0x30) there.
+				CObject* const engineCls = object->m_engineObject == static_cast<void*>(this)
+				                               ? 0 : static_cast<CObject*>(object->m_engineObject);
+				CObject* const cls = classData == reinterpret_cast<u8*>(this) ? 0 : reinterpret_cast<CObject*>(classData);
+				frameBase[2] = (static_cast<u32>(static_cast<u16>(engineCls ? engineCls->m_particleId
+				                                                            : static_cast<s16>(m_fstrCount >> 16))) << 16)
+				               | classIndex;
+				object->m_thisBase = cls ? GCPtrFrom<unsigned int>(cls->m_id) : 0;
+				object->m_classIndex = cls ? cls->m_classIndex : static_cast<s16>(m_classCount >> 16);
+#else
+				frameBase[2] = (static_cast<u32>(*reinterpret_cast<s16*>(reinterpret_cast<u8*>(object->m_engineObject) + 0x30)) << 16)
+				               | classIndex;
+				object->m_thisBase = reinterpret_cast<unsigned int*>(*reinterpret_cast<unsigned int*>(classData));
+				object->m_classIndex = *reinterpret_cast<s16*>(classData + 0x14);
+#endif /* TARGET_PC */
+				object->m_engineObject = classData;
+			}
+			break;
+		}
+		case 7: {
+			CCodeIndex* const view = &object->m_codeIndex;
+#if TARGET_PC
+			const int delta = static_cast<int>(cflt_arg(code) & 0x00FFFFFF) - view->m_codeOffset;
+#else
+			const int delta = static_cast<int>(*reinterpret_cast<u32*>(code + 1) & 0x00FFFFFF) - view->m_codeOffset;
+#endif /* TARGET_PC */
+			code += delta;
+			object->m_codeIndex.m_codeOffset = object->m_codeIndex.m_codeOffset + delta;
+			continue;
+		}
+		case 9: {
+			CStack cond = pop(object);
+			if (cond.m_int != 0) {
+#if TARGET_PC
+				const u32 jumpArg = cflt_arg(code);
+#else
+				const u32 jumpArg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+				if ((static_cast<int>(jumpArg) >> 24) != 0) {
+					*object->m_sp = 1;
+					object->m_sp++;
+				}
+				CCodeIndex* const view = &object->m_codeIndex;
+				const int delta = static_cast<int>(jumpArg & 0x00FFFFFF) - view->m_codeOffset;
+				code += delta;
+				object->m_codeIndex.m_codeOffset = object->m_codeIndex.m_codeOffset + delta;
+				continue;
+			}
+			break;
+		}
+		case 8: {
+			CStack cond = pop(object);
+			if (cond.m_int == 0) {
+#if TARGET_PC
+				const u32 jumpArg = cflt_arg(code);
+#else
+				const u32 jumpArg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+				if ((static_cast<int>(jumpArg) >> 24) != 0) {
+					*object->m_sp = 0;
+					object->m_sp++;
+				}
+				CCodeIndex* const view = &object->m_codeIndex;
+				const int delta = static_cast<int>(jumpArg & 0x00FFFFFF) - view->m_codeOffset;
+				code += delta;
+				object->m_codeIndex.m_codeOffset = object->m_codeIndex.m_codeOffset + delta;
+				continue;
+			}
+			break;
+		}
+		case 0x0A: {
+#if TARGET_PC
+			const u32 arg = cflt_arg(code);
+#else
+			const u32 arg = *reinterpret_cast<u32*>(code + 1);
+#endif /* TARGET_PC */
+			CFunc* func = m_funcs + (arg & 0xFFFF);
+
+			if ((static_cast<int>(arg) >> 16) >= 0) {
+				const int funcIndex = m_classes[object->m_classIndex].m_functionTable[func->m_systemIndex];
+				if (funcIndex < 0) {
+					continue;
+				}
+				func = m_funcs + funcIndex;
+			}
+
+			callSetup(object, func, 0);
+
+			if (((func->m_systemKind != 1) && (func->m_systemKind != 2)) || (func->m_systemIndex >= 0)) {
+				goto recomputeCode;
+			}
+		}
+		callSystemFunction: {
+			const int funcIndex = object->m_codeIndex.m_codeFunc;
+			CFunc* func = m_funcs + funcIndex;
+			const int ret = systemFunc(object, func->m_systemKind, func->m_systemIndex, systemResult);
+#if TARGET_PC
+			port_vm_syscall_log(object->m_classIndex, func->m_systemKind, func->m_systemIndex, ret, systemResult,
+			                    func->m_name);   // FFCC_VM_LOG (port/runtime/game_rows.cpp)
+#endif /* TARGET_PC */
+
+			if (ret != 0) {
+				if (systemResult == 0) {
+					goto returnFromCall;
+				}
+				if (systemResult == 2) {
+					goto suspend;
+				}
+				goto addWait;
+			} else {
+				*object->m_sp = 0;
+				object->m_sp++;
+			}
+			goto returnFromCall;
+		}
+		recomputeCode:
+			code = toCode(object->m_codeIndex);
+			continue;
+		case 0x0B: {
+#if TARGET_PC
+			CObject* newObject = createObject(static_cast<int>(cflt_arg(code)));
+#else
+			CObject* newObject = createObject(*reinterpret_cast<int*>(code + 1));
+#endif /* TARGET_PC */
+			const s32* functionTable = m_classes[newObject->m_activeClassIndex].m_functionTable;
+			const int funcIndex = functionTable[0];
+			FFCC_ASSERT(0 <= funcIndex && funcIndex < m_funcCount);
+			CFunc* func = m_funcs + funcIndex;
+
+			for (int i = 0; i < func->m_argCount; i++) {
+				newObject->m_sp[i] = object->m_sp[i - func->m_argCount];
+			}
+			newObject->m_sp += func->m_argCount;
+
+			callSetup(newObject, func, 1);
+
+			objectFrame(newObject);
+			--newObject->m_sp;
+			object->m_sp -= func->m_argCount;
+			*object->m_sp = static_cast<int>(newObject->m_particleId);
+			object->m_sp++;
+			request(newObject, 2, 3, 0, 0);
+			request(newObject, 2, 2, 0, 0);
+			newObject->onNewFinished();
+			break;
+		}
+		case 0x0C:
+			--object->m_sp;
+			break;
+		case 0x0D: {
+			unsigned int* sp = --object->m_sp;
+			unsigned int* value = reinterpret_cast<unsigned int*>(sp[-1]);
+			sp[-1] = *value;
+			*value = sp[0];
+			break;
+		}
+		case 0x0E: {
+			unsigned int* sp = object->m_sp;
+			unsigned int* top = --object->m_sp;
+			unsigned int* value = reinterpret_cast<unsigned int*>(sp[-2]);
+			sp[-2] = *value;
+			*value = *value + *top;
+			break;
+		}
+		case 0x0F: {
+			unsigned int* sp = --object->m_sp;
+			unsigned int* value = reinterpret_cast<unsigned int*>(sp[-1]);
+			sp[-1] = *value;
+			*value = *value - sp[0];
+			break;
+		}
+		case 0x10: {
+			unsigned int* sp = --object->m_sp;
+			float* value = reinterpret_cast<float*>(sp[-1]);
+			*reinterpret_cast<float*>(sp - 1) = *value;
+			*value = *reinterpret_cast<float*>(sp);
+			break;
+		}
+		case 0x11: {
+			unsigned int* sp = --object->m_sp;
+			float* value = reinterpret_cast<float*>(sp[-1]);
+			*reinterpret_cast<float*>(sp - 1) = *value;
+			*value = *value + *reinterpret_cast<float*>(sp);
+			break;
+		}
+		case 0x12: {
+			unsigned int* sp = --object->m_sp;
+			float* value = reinterpret_cast<float*>(sp[-1]);
+			*reinterpret_cast<float*>(sp - 1) = *value;
+			*value = *value - *reinterpret_cast<float*>(sp);
+			break;
+		}
+		case 0x13:
+		case 0x16:
+			setSystemVal(object, 0);
+			break;
+		case 0x14:
+		case 0x17:
+			setSystemVal(object, 1);
+			break;
+		case 0x15:
+		case 0x18:
+			setSystemVal(object, -1);
+			break;
+		case 0x19:
+		case 0x1A:
+		case 0x1B:
+		case 0x1C:
+		case 0x1D:
+		case 0x1E:
+		case 0x1F:
+		case 0x20:
+		case 0x21:
+		case 0x22:
+		case 0x23:
+		case 0x24:
+		case 0x25:
+		case 0x26:
+		case 0x27:
+		case 0x28:
+		case 0x29:
+		case 0x2A:
+		case 0x2B:
+#if TARGET_PC
+			if (port_vm_fop_on()) {   // FFCC_VM_FOP (port/runtime/game_rows.cpp)
+				const unsigned int fop_lhs = object->m_sp[-2];
+				const unsigned int fop_rhs = object->m_sp[-1];
+				calc(object, code[0]);
+				port_vm_calc_log(object->m_classIndex, object->m_codePos, code[0], fop_lhs, fop_rhs, object->m_sp[-1]);
+				break;
+			}
+#endif /* TARGET_PC */
+			calc(object, code[0]);
+			break;
+		case 0x2C: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] == *top;
+			break;
+		}
+		case 0x2D: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] != sp[-1];
+			break;
+		}
+		case 0x2E: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] < sp[-1];
+			break;
+		}
+		case 0x2F: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] <= sp[-1];
+			break;
+		}
+		case 0x30: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] > sp[-1];
+			break;
+		}
+		case 0x31: {
+			int* sp = reinterpret_cast<int*>(object->m_sp);
+			int* top = reinterpret_cast<int*>(--object->m_sp);
+			top[-1] = sp[-2] >= sp[-1];
+			break;
+		}
+		case 0x32: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] == sp[-1]));
+			break;
+		}
+		case 0x33: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] != sp[-1]));
+			break;
+		}
+		case 0x34: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] < sp[-1]));
+			break;
+		}
+		case 0x35: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] <= sp[-1]));
+			break;
+		}
+		case 0x36: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] > sp[-1]));
+			break;
+		}
+		case 0x37: {
+			float* sp = reinterpret_cast<float*>(object->m_sp);
+			float* top = reinterpret_cast<float*>(--object->m_sp);
+			top[-1] = static_cast<float>(static_cast<unsigned int>(sp[-2] >= sp[-1]));
+			break;
+		}
+		case 0x39: {
+			--object->m_sp;
+			returnValue.m_word = *object->m_sp;
+			--object->m_sp;
+			const u32 classWord = *object->m_sp;
+			CObject* target = reinterpret_cast<CObject*>(intToClass(classWord >> 16));
+			object->m_engineObject = target;
+			object->m_classIndex = static_cast<s16>(classWord);
+			--object->m_sp;
+			object->m_thisBase = reinterpret_cast<unsigned int*>(*object->m_sp);
+			--object->m_sp;
+			*reinterpret_cast<int*>(object->m_sp) = returnValue.m_int;
+			object->m_sp++;
+			break;
+		}
+		case 0x3A:
+			*object->m_sp = object->m_sp[-1];
+			object->m_sp++;
+			break;
+		case 0x3C:
+		returnFromCall: {
+			const int oldCallFlag = object->m_flagBits.m_callFlag;
+
+			callCleanup(object);
+
+			if (object->m_flagBits.m_deleteFlag != 0) {
+				return 0;
+			}
+			if (oldCallFlag != 0) {
+				return 1;
+			}
+
+			code = toCode(object->m_codeIndex);
+			break;
+		}
+		case 0x3D:
+			object->m_sp[-1] = static_cast<int>(*reinterpret_cast<float*>(object->m_sp - 1));
+			break;
+		case 0x3E:
+			*reinterpret_cast<float*>(object->m_sp - 1) = static_cast<float>(*reinterpret_cast<int*>(object->m_sp - 1));
+			break;
+		default:
+			break;
+		}
+
+		const int step = (code[0] < 0x0C) ? 5 : 1;
+		code += step;
+		--watchdog;
+		object->m_codeIndex.m_codeOffset = object->m_codeIndex.m_codeOffset + step;
+	}
+
+addWait:
+	if (object->m_waitCounter < 0x708) {
+		object->m_waitCounter++;
+	}
+suspend:
+	watch.Stop();
+	m_performance.m_totalTime += watch.Get();
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CFlatRuntime::CFunc* CFlatRuntime::toFunc(CFlatRuntime::CCodeIndex& codeIndex)
+{
+	return &m_funcs[codeIndex.m_codeFunc];
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline u8* CFlatRuntime::toCode(CFlatRuntime::CCodeIndex& codeIndex)
+{
+	return toFunc(codeIndex)->m_code + codeIndex.m_codeOffset;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80065d1c
+ * PAL Size: 1760b
+ * EN Address: 0x8007940C
+ * EN Size: 2188b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime::systemFunc(CFlatRuntime::CObject* object, int systemKind, int systemIndex, int& result)
+{
+	int ret = 1;
+	result = 1;
+
+	if (systemKind == 1) {
+		switch (systemIndex) {
+		case -1:
+			if (static_cast<int>(*object->m_localBase) <= object->m_waitCounter) {
+				*object->m_sp = 0;
+				object->m_sp++;
+				result = 0;
+			}
+			break;
+		case -2:
+			if (m_0x1298 != 0) {
+#if TARGET_PC
+				char* format = m_strBlob + m_strOffsets[gc_idx(*object->m_localBase)];
+#else
+				char* format = m_strBlob + m_strOffsets[*object->m_localBase];
+#endif /* TARGET_PC */
+
+				if (object->m_argCount == 1) {
+					System.Printf(format);
+					System.Printf("\n");
+				} else {
+					char spec[256];
+					char rendered[256];
+					char line[264];
+					line[0] = '\0';
+
+					for (int i = 0; i < object->m_argCount - 1; i++) {
+						while (true) {
+							char specChar;
+							int specLen = 0;
+							while (((specChar = *format) != '\0') && ((specLen == 0) || ((specLen != 0) && (specChar != '%')))) {
+								format++;
+								spec[specLen++] = specChar;
+							}
+							spec[specLen] = '\0';
+
+							if (spec[0] == '%') {
+								break;
+							}
+							strcat(line, spec);
+						}
+
+						const int argIndex = i + 1;
+						unsigned int* const arg = object->m_localBase + argIndex;
+						char* scan;
+						if (spec[0] == '%') {
+							scan = spec + 1;
+							int fmtIndex = 1;
+							int width = 0;
+							s32 started = static_cast<u32>(__cntlzw(static_cast<u32>(0x30 - spec[1]))) >> 5 & 0xFF;
+							for (; (*scan >= '0') && (*scan <= '9'); scan++) {
+								fmtIndex++;
+								width = width * 10 + (*scan - '0');
+							}
+
+							if (spec[fmtIndex] == 'b') {
+								char* out = rendered;
+								int value = *arg;
+								int outLen = 0;
+
+								for (int bit = 0; bit < width; bit++) {
+									const int cur = (value >> ((width - bit) - 1)) & 1;
+									if ((started == 0) && (cur != 0)) {
+										started = 1;
+									}
+									if (started != 0) {
+										*out++ = static_cast<char>(cur + '0');
+										outLen++;
+									}
+								}
+								rendered[outLen] = '\0';
+								strcat(rendered, &spec[fmtIndex + 1]);
+								goto renderedDone;
+							}
+						}
+						scan = spec + 1;
+						while (*scan != '\0') {
+							switch (*scan) {
+							case 'd':
+							case 'x':
+								sprintf(rendered, spec, *arg);
+								goto renderedDone;
+							case 'f':
+								sprintf(rendered, spec, static_cast<double>(*reinterpret_cast<float*>(arg)));
+								goto renderedDone;
+							case 's':
+								sprintf(rendered, spec, m_strBlob + m_strOffsets[*arg]);
+								goto renderedDone;
+							default:
+								scan++;
+								break;
+							}
+						}
+					renderedDone:
+
+						strcat(line, rendered);
+					}
+
+					System.Printf(line);
+					System.Printf("\n");
+				}
+			}
+
+			*object->m_sp = 0;
+			object->m_sp++;
+			result = 0;
+			break;
+		default: {
+#if TARGET_PC
+			// a mod plugin's builtin (the reserved range; the game's own scripts never use it):
+			// its value pushed as a system function's (onSystemFunc's push + result 0); no plugin, 0
+			if (systemIndex <= kModBuiltinBase && systemIndex > kModBuiltinBase - kModBuiltinCount) {
+				int value = 0;
+				port_mod_builtin(systemIndex, reinterpret_cast<const int*>(object->m_localBase),
+				                 m_funcs[object->m_codeIndex.m_codeFunc].m_argCount, &value);
+				push(object, value);
+				result = 0;
+				break;
+			}
+#endif /* TARGET_PC */
+			CStopWatch watch("no name");
+			watch.Reset();
+			watch.Start();
+			ret = onSystemFunc(object, systemKind, systemIndex, result);
+			watch.Stop();
+			m_performance.m_systemFuncTime[-systemIndex] += watch.Get();
+			m_performance.m_systemFuncCount[-systemIndex] += 1;
+			break;
+		}
+		}
+	} else {
+		switch (systemIndex) {
+		case -1: {
+			const int reqFlags = object->m_requestPending;
+			if (reqFlags != 0) {
+				*object->m_sp = 0;
+				object->m_sp++;
+				result = 0;
+				goto done;
+			}
+
+			const u32 requestIndex = object->m_localBase[0];
+			const int noPush = object->m_localBase[1];
+			object->m_waitCounter = 1;
+			object->m_requestPending = 1;
+
+			if (request(object, 2, requestIndex, object->m_argCount - 2,
+			            reinterpret_cast<CStack*>(object->m_localBase + 2)) != 0) {
+				if (object == reinterpret_cast<CObject*>(object->m_engineObject)) {
+					result = 2;
+					goto done;
+				}
+
+				*object->m_sp = 0;
+				object->m_sp++;
+				result = 0;
+				goto done;
+			}
+
+			object->m_requestPending = 0;
+
+			if (noPush != 0) {
+				goto done;
+			}
+
+			*object->m_sp = 0;
+			object->m_sp++;
+			result = 0;
+			goto done;
+		}
+		case -2: {
+			const u32 scriptGroup = *object->m_localBase;
+			CObject* const engineObject = reinterpret_cast<CObject*>(object->m_engineObject);
+
+			engineObject->m_next->m_previous = engineObject->m_previous;
+			engineObject->m_previous->m_next = engineObject->m_next;
+
+			CObject* const root = &m_objectSentinel;
+			CObject* begin = root->m_next;
+			CObject* it = begin;
+			do {
+				if (static_cast<int>(scriptGroup) < it->m_0x32) {
+					break;
+				}
+				it = it->m_next;
+			} while (it != begin);
+
+			it = it->m_previous;
+			engineObject->m_next = it;
+			engineObject->m_previous = it->m_previous;
+			it->m_previous->m_next = engineObject;
+			it->m_previous = engineObject;
+			engineObject->m_0x32 = static_cast<s16>(scriptGroup);
+
+			*object->m_sp = 0;
+			object->m_sp++;
+			result = 0;
+			goto done;
+		}
+		case -3: {
+			CObject* const engineObject = reinterpret_cast<CObject*>(object->m_engineObject);
+			if ((static_cast<u32>(__cntlzw(static_cast<u32>(reinterpret_cast<u8*>(engineObject) - reinterpret_cast<u8*>(object)))) >> 5) != 0) {
+				object->m_flagBits.m_deleteFlag = 1;
+			} else {
+				engineObject->m_previous->m_next = engineObject->m_next;
+				engineObject->m_next->m_previous = engineObject->m_previous;
+
+				engineObject->m_freeListNode->m_previous->m_next = engineObject->m_freeListNode->m_next;
+				engineObject->m_freeListNode->m_next->m_previous = engineObject->m_freeListNode->m_previous;
+
+				engineObject->m_freeListNode->m_next = m_freeStackBlocks.m_next;
+				m_freeStackBlocks.m_next = engineObject->m_freeListNode;
+				engineObject->m_flagBits.m_constructFlag = 0;
+
+				onDeleteObject(engineObject);
+			}
+
+			*object->m_sp = 0;
+			object->m_sp++;
+			result = 0;
+			goto done;
+		}
+		case -4:
+			SystemCall(object, 2, *object->m_localBase, object->m_argCount - 1,
+			    reinterpret_cast<CStack*>(object->m_localBase + 1), 0);
+			*object->m_sp = 0;
+			object->m_sp++;
+			result = 0;
+			goto done;
+		}
+
+		CStopWatch watch("no name");
+		watch.Reset();
+		watch.Start();
+		ret = onClassSystemFunc(object, systemKind, systemIndex, result);
+		watch.Stop();
+		m_performance.m_classSystemFuncTime[-systemIndex] += watch.Get();
+		m_performance.m_classSystemFuncCount[-systemIndex] += 1;
+	}
+
+done:
+	return ret;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80065cf0
+ * PAL Size: 44b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime::ResetPerformance()
+{
+	memset(&m_performance, 0, sizeof(m_performance));
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime::PrintPerformance()
+{
+	// TODO
+}

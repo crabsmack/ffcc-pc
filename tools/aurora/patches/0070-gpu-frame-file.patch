@@ -1,0 +1,76 @@
+ffcc-pc patch 0070: each frame's GPU time to a file, with a clock to place it by (the GPU half by clock state)
+
+Why: the performance check judges the GPU's time per frame against a baseline, but the same frame can cost a GPU 0.47 ms at
+full clocks and 2.4-3.1 ms when the driver drops it to P5, and the
+driver moves between the two inside one 100 s run, so a run's mean is comparable with nothing ("mixed"). The driver's own
+power management stays as
+players have it. Patch 0051's cumulative line every 600 frames can't say which frames ran in which state.
+
+What: with AURORA_GPU_FRAME_LOG=1 (patch 0051) and AURORA_GPU_FRAME_FILE=PATH, each timed frame's GPU time is written
+to PATH as "steady_ns,ms" (steady_clock when the timestamps were read back, a few frames after the frame ran), after
+a header "# steady_ns S system_ns Y" (the two clocks at one moment), so a reader puts each frame beside the GPU's
+clocks and P-state sampled meanwhile (nvidia-smi's timestamps are the system clock's). Unset: nothing written.
+
+
+
+diff --git a/lib/webgpu/gpu_prof.cpp b/lib/webgpu/gpu_prof.cpp
+--- a/lib/webgpu/gpu_prof.cpp
++++ b/lib/webgpu/gpu_prof.cpp
+@@ -471,6 +471,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
++#include <cstdio>
+ #include <cstdlib>
+ #include <vector>
+ 
+@@ -495,11 +497,25 @@
+ wgpu::Buffer g_resolve;
+ FrameSlot g_frameSlots[Ring];
+ std::vector<double> g_frameMs;
++// ffcc-pc patch 0070: AURORA_GPU_FRAME_FILE=PATH, every timed frame's GPU time, one line each
++// ("steady_ns,ms": steady_clock when it was read back, a few frames after it ran), after a header naming the
++// steady and system clocks at one moment ("# steady_ns S system_ns Y"): a reader puts each frame beside other
++// samples of the system clock (the GPU's clocks and P-state, sampled by nvidia-smi)
++FILE* g_file = nullptr;
++
++int64_t ns_of(std::chrono::nanoseconds d) { return static_cast<int64_t>(d.count()); }
+ 
+ void record(double ms) {
+   g_frameMs.push_back(ms);
++  if (g_file != nullptr) {
++    std::fprintf(g_file, "%lld,%.4f\n",
++                 static_cast<long long>(ns_of(std::chrono::steady_clock::now().time_since_epoch())), ms);
++  }
+   if (g_frameMs.size() % 600 != 0) {
+     return;
++  }
++  if (g_file != nullptr) {
++    std::fflush(g_file);
+   }
+   std::vector<double> v = g_frameMs;
+   std::sort(v.begin(), v.end());
+@@ -533,10 +549,22 @@
+     s.state = 0;
+   }
+   Log.warn("frame GPU timing on (AURORA_GPU_FRAME_LOG)");
++  if (const char* path = std::getenv("AURORA_GPU_FRAME_FILE"); path != nullptr && path[0] != '\0') {
++    g_file = std::fopen(path, "w");
++    if (g_file != nullptr) {
++      std::fprintf(g_file, "# steady_ns %lld system_ns %lld\n",
++                   static_cast<long long>(ns_of(std::chrono::steady_clock::now().time_since_epoch())),
++                   static_cast<long long>(ns_of(std::chrono::system_clock::now().time_since_epoch())));
++    }
++  }
+ }
+ 
+ void shutdown() {
+   g_on = false;
++  if (g_file != nullptr) {   // ffcc-pc patch 0070
++    std::fclose(g_file);
++    g_file = nullptr;
++  }
+   g_querySet = {};
+   g_resolve = {};
+   for (auto& s : g_frameSlots) {

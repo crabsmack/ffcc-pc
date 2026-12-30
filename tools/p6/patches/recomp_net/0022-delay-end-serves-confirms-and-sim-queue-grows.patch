@@ -1,0 +1,589 @@
+ffcc-pc patch 0022: a delay-sync seat at its end serves its last confirms; the link simulator's queue grows with the traffic
+
+Why (ffcc-pc, the soak at 61a7f58 2026-12-12): the 4p-60ms-2loss cell. Three seats
+ran their last tick (7535), sent their END markers and lingered; the fourth stalled at tick 7535, alive, its admission
+waiting. A delay-sync seat admits a tick only once it holds every seat's INPUT_CONFIRM for it, and confirms are re-sent
+only from try_admit (refresh_confirm_window): a seat that ran its last tick never calls it again, so a lost copy of one
+of its last confirms (2 % loss on each hop of the hub's relay) was never sent again. The lingering seats' watchdogs
+then killed them (exit 4) and the stalled seat was stopped by the harness. In the same cell every seat's link simulator
+overflowed its fixed 256-entry hold queue (one seat: 960,857 of 2.3 M datagrams delivered undelayed): every 3- and
+4-seat delay cell and some rollback cells ran a link that was not the configured one.
+
+What:
+- rnet_session_serve_end(s): re-sends this seat's published confirms over the window it ran (through sim_tick, the tick a
+  host ends inside, and the published ones a delay past it; back as
+  far as refresh_confirm_window reaches), each at most every 20 ms; a seat lingering at its end calls it every pump.
+- the plant: rnet_session_set_confirm_hold(s, from_wire): from that wire on this seat sends a tick's confirm only once it
+  has run the tick, so its last tick's goes out only from serve_end; rnet_session_confirm_held / end_served count; rnet_session_last_stall names the
+  admission's last stall.
+- the link simulator's hold queue: a min-heap on (due, arrival) holding each datagram's own bytes, 256 entries at first,
+  doubling up to RNET_SIM_QUEUE_MAX (default 65536; 256 is the old cap: the control); an overflow past the cap is
+  still delivered undelayed, logged the first time and every 1024th (it was every one: 960,857 lines), and counted;
+  rnet_link_sim_stats gives the process's totals (engaged, held, dropped, overflow, peak, cap) so a harness can judge
+  whether its link ran as configured.
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+index a0f64b1..6ce7ab0 100644
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -566,6 +566,39 @@ void rnet_session_set_observer_receivers(RNetSession *s, int on);
+ int rnet_session_send_rb_resolved(RNetSession *s, rnet_u32 resolved_through);
+ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through);
+ 
++/* ffcc-pc patch 0022: a delay-sync seat at its end keeps serving what only it can send.
++ *
++ * A seat admits a tick only once it holds every seat's INPUT_CONFIRM for it, and a seat re-sends its confirms only
++ * from try_admit (refresh_confirm_window). The seats that ran their last tick stop calling try_admit, so a seat whose
++ * copy of one of their last confirms was lost waited for it forever (measured in ffcc-pc's, 4 seats, 60 ms,
++ * 2 % loss: three seats at their end, the fourth stalled one tick short, every seat alive). serve_end re-sends this
++ * seat's published confirms over the window it ran (through sim_tick: a host ends inside its last tick, before it
++ * advances; and the published ones a delay past it), back as far as refresh_confirm_window
++ * reaches), each at most every 20 ms; call it at every pump while the seat lingers at its end. Its inputs are
++ * already re-sent by every pump (send_input_bundle). Returns the confirms sent by this call. */
++int rnet_session_serve_end(RNetSession *s);
++/* ... and the plant that makes that loss certain (a test's): from `from_wire` on, this seat sends its confirm for a
++ * tick only once it has run that tick (try_admit's sends; the others then run each tick after this seat, and play goes
++ * on), so its last tick's confirm is never sent in play: only serve_end sends it. 0xffffffff turns it off.
++ * confirm_held: the sends withheld; end_served: the confirms serve_end sent. */
++void rnet_session_set_confirm_hold(RNetSession *s, rnet_u32 from_wire);
++rnet_u32 rnet_session_confirm_held(const RNetSession *s);
++rnet_u32 rnet_session_end_served(const RNetSession *s);
++/* The admission's last stall reason (rnet_admit_stall_name names it). */
++RNetAdmitStall rnet_session_last_stall(const RNetSession *s);
++
++/* ffcc-pc patch 0022: the receive-side link simulator's totals (transport/rnet_netsim.c), for the process's session:
++ * engaged (RNET_SIM_LATENCY_MS or RNET_SIM_LOSS_PCT set), datagrams held, dropped (the loss asked), overflow (held
++ * past the queue's cap RNET_SIM_QUEUE_MAX and delivered undelayed: the run's link was NOT the configured one), the
++ * queue's peak and cap. Returns engaged. */
++typedef struct RNetLinkSimStats
++{
++    int engaged;
++    rnet_u64 held, dropped, overflow;
++    rnet_u32 peak, max, latency_ms, loss_pct;
++} RNetLinkSimStats;
++int rnet_link_sim_stats(RNetLinkSimStats *out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+index 98f2952..62db99d 100644
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -297,6 +297,11 @@ struct RNetSession
+     rnet_u32 observers_seen;   /* every observer that sent READY to the authority */
+     int observer_receivers;    /* the authority's state transfers expect the observers seen too */
+     int rb_ctrl_cap;           /* the episode-control queues' capacity (RNET_RB_CTRL_QUEUE, or the env's lower) */
++    /* ffcc-pc patch 0022: the end's confirms (serve_end) and the plant that withholds them in play */
++    rnet_u32 confirm_hold_from;   /* 0xffffffff: off */
++    rnet_u32 confirm_held;
++    rnet_u32 end_served;
++    int serving_end;
+ 
+     /* Mod-set handshake. Latest-only by design: see the header. The ACK is
+      * latest-only PER SEAT: with more than two seats every guest answers the
+@@ -576,6 +581,13 @@ static void send_input_confirm_tick(RNetSession *s, rnet_u32 tick,
+     rnet_u64 now;
+ 
+     if (s == NULL) return;
++    /* ffcc-pc patch 0022's plant: from confirm_hold_from on, a confirm goes out only once this seat has run its tick
++     * (the play goes on, the others a tick behind); the last tick's then only from serve_end */
++    if (!s->serving_end && tick >= s->confirm_hold_from && tick >= s->sim_tick)
++    {
++        s->confirm_held++;
++        return;
++    }
+     len = rnet_proto_encode_input_confirm(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
+                                           s->input_epoch, tick, hash);
+     send_raw(s, buf, len);
+@@ -2516,6 +2528,7 @@ RNetSession *rnet_session_create(const RNetConfig *cfg, const RNetHostVTable *ho
+     /* ffcc-pc patch 0019: the episode-control queues' capacity; RNET_RB_CTRL_QUEUE_CAP=N (1..512) lowers it, the
+      * control that reproduces the old size (32) */
+     s->rb_ctrl_cap = RNET_RB_CTRL_QUEUE;
++    s->confirm_hold_from = 0xffffffffu;   /* patch 0022: the plant off */
+     {
+         const char *cap = getenv("RNET_RB_CTRL_QUEUE_CAP");
+         if (cap != NULL && atoi(cap) >= 1 && atoi(cap) <= RNET_RB_CTRL_QUEUE)
+@@ -3284,6 +3297,68 @@ int rnet_session_try_admit(RNetSession *s, rnet_u32 sim_tick)
+ #endif
+ }
+ 
++int rnet_session_serve_end(RNetSession *s)
++{
++    rnet_u32 trail;
++    rnet_u32 lo;
++    rnet_u32 hi;
++    rnet_u32 w;
++    rnet_u64 now;
++    int sent = 0;
++
++    if (s == NULL || s->phase != RNET_PHASE_RUNNING)
++        return 0;
++    /* the same reach as refresh_confirm_window's trail, ending at the last tick this seat ran */
++    trail = (rnet_u32)s->delay + (rnet_u32)s->cfg.bundle_redundancy + 8u;
++    if (trail < 16u)
++        trail = 16u;
++    if (trail > (rnet_u32)RNET_HISTORY_LENGTH / 2u)
++        trail = (rnet_u32)RNET_HISTORY_LENGTH / 2u;
++    /* through sim_tick and the delay past it: a host ends inside its last tick's step, before it advances, so that
++     * tick is sim_tick itself (measured: serving to sim_tick - 1 left the last tick's confirm unsent); a wire not yet
++     * published (its inputs not all in) is skipped */
++    hi = s->sim_tick + (rnet_u32)s->delay;
++    lo = (s->sim_tick > trail) ? (s->sim_tick - trail) : 0u;
++    now = session_now(s);
++    s->serving_end = 1;
++    for (w = lo; w <= hi; ++w)
++    {
++        rnet_u32 index = w % RNET_HISTORY_LENGTH;
++        if (!s->published_valid[index] || s->published_tick[index] != w)
++            continue;
++        /* wall: a re-send's spacing at the end (a peer short of its last ticks gets each confirm every 20 ms), not a
++         * bound anything waits on */
++        if (s->confirm_last_sent_ms[index] != 0 && now - s->confirm_last_sent_ms[index] < 20ULL)
++            continue;
++        send_input_confirm_tick(s, w, s->published_hash[index]);
++        s->end_served++;
++        sent++;
++    }
++    s->serving_end = 0;
++    return sent;
++}
++
++void rnet_session_set_confirm_hold(RNetSession *s, rnet_u32 from_wire)
++{
++    if (s != NULL)
++        s->confirm_hold_from = from_wire;
++}
++
++rnet_u32 rnet_session_confirm_held(const RNetSession *s)
++{
++    return s != NULL ? s->confirm_held : 0u;
++}
++
++rnet_u32 rnet_session_end_served(const RNetSession *s)
++{
++    return s != NULL ? s->end_served : 0u;
++}
++
++RNetAdmitStall rnet_session_last_stall(const RNetSession *s)
++{
++    return s != NULL ? s->last_stall : RNET_ADMIT_OK;
++}
++
+ static void apply_pending_delay(RNetSession *s)
+ {
+     if (s == NULL || !s->delay_pending)
+diff --git a/src/transport/rnet_netsim.c b/src/transport/rnet_netsim.c
+index 4bdf081..e295bd8 100644
+--- a/src/transport/rnet_netsim.c
++++ b/src/transport/rnet_netsim.c
+@@ -1,14 +1,32 @@
+ #include "rnet_netsim.h"
+ 
+ #include "protocol/rnet_protocol.h"
++#include "recomp_net/session.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+-/* 60 Hz x ~4 packets/frame x 250 ms of hold is ~60 entries. 256 is ~4x that,
+- * and the whole table only exists when the simulator is engaged. */
++/* ffcc-pc patch 0022: the hold queue grows with the traffic it is asked to hold.
++ *
++ * It was a fixed table of 256 slots ("60 Hz x ~4 packets/frame x 250 ms of hold
++ * is ~60 entries"). Measured in an ffcc-pc test (4 seats, delay mode, the LAN
++ * hub, 60 ms RTT): one seat received ~4,100 datagrams a second (the hub relays
++ * every seat's inputs and its input confirms, re-sent every 4 ms while a seat
++ * waits), and 960,857 of 2.3 M overflowed the table and were delivered
++ * undelayed: the session's link was not the configured one. Every 3- and
++ * 4-seat delay cell overflowed, and some rollback cells did too.
++ *
++ * The queue is now a binary min-heap on (due, arrival order) that starts at
++ * RNET_NETSIM_SLOTS entries and doubles when full, up to RNET_SIM_QUEUE_MAX
++ * entries (default RNET_NETSIM_MAX_DEFAULT; 8..1048576). Each entry holds only
++ * its datagram's bytes (most are a few dozen), so a deep queue costs little.
++ * Past the cap the datagram is still delivered undelayed and counted
++ * (rnet_link_sim_stats' overflow): a run with any overflow did not run the
++ * configured link, and a harness must say so. RNET_SIM_QUEUE_MAX=256 is the
++ * old cap (the control). */
+ #define RNET_NETSIM_SLOTS 256u
++#define RNET_NETSIM_MAX_DEFAULT 65536u
+ #define RNET_NETSIM_BANNER_MS 10000u
+ /* Latency past this is a typo, not a test (a 5 s hold would look like a hang
+  * and time out every handshake in the stack). */
+@@ -16,16 +34,20 @@
+ 
+ typedef struct NetSimEntry
+ {
+-    rnet_u8 data[RNET_MAX_PACKET];
++    rnet_u8 *data;
+     size_t len;
+     rnet_u64 due_ms;
++    rnet_u64 seq; /* arrival order: equal due times keep it (jitter 0 is a FIFO) */
+     struct sockaddr_in src;
+-    int in_use;
+ } NetSimEntry;
+ 
+ struct RNetNetSim
+ {
+-    NetSimEntry slot[RNET_NETSIM_SLOTS];
++    NetSimEntry *heap;
++    rnet_u32 count;
++    rnet_u32 cap;     /* entries allocated */
++    rnet_u32 max;     /* entries it may grow to (RNET_SIM_QUEUE_MAX) */
++    rnet_u64 next_seq;
+     rnet_u32 latency_ms;
+     rnet_u32 jitter_ms;
+     rnet_u32 loss_pct;
+@@ -34,10 +56,13 @@ struct RNetNetSim
+     rnet_u64 held_total;
+     rnet_u64 overflow_total;
+     rnet_u64 dropped_total;
+-    rnet_u32 live;
+     rnet_u32 live_peak;
+ };
+ 
++/* the last simulator a transport created in this process, for rnet_link_sim_stats (a process runs one session) */
++static RNetNetSim *g_last_sim;
++static RNetLinkSimStats g_released; /* a released simulator's totals, kept for the stats */
++
+ static rnet_u32 env_u32(const char *name, rnet_u32 fallback)
+ {
+     const char *v = getenv(name);
+@@ -77,7 +102,7 @@ static void netsim_banner(RNetNetSim *sim, rnet_u64 now)
+             (unsigned long long)sim->held_total,
+             (unsigned long long)sim->dropped_total,
+             (unsigned long long)sim->overflow_total,
+-            (unsigned)sim->live_peak, (unsigned)RNET_NETSIM_SLOTS);
++            (unsigned)sim->live_peak, (unsigned)sim->max);
+     fflush(stderr);
+     sim->next_banner_ms = now + RNET_NETSIM_BANNER_MS;
+ }
+@@ -88,6 +113,7 @@ RNetNetSim *rnet_netsim_create(void)
+     rnet_u32 latency = env_u32("RNET_SIM_LATENCY_MS", 0u);
+     rnet_u32 loss = env_u32("RNET_SIM_LOSS_PCT", 0u);
+     rnet_u32 jitter;
++    rnet_u32 max;
+ 
+     /* Loss is independent of latency: dropping on a fast link is a legitimate
+      * and quite different test, so either knob alone engages the simulator. */
+@@ -127,12 +153,29 @@ RNetNetSim *rnet_netsim_create(void)
+         fflush(stderr);
+         jitter = latency;
+     }
++    max = env_u32("RNET_SIM_QUEUE_MAX", RNET_NETSIM_MAX_DEFAULT);
++    if (max < 8u)
++    {
++        max = 8u;
++    }
++    if (max > 1048576u)
++    {
++        max = 1048576u;
++    }
+ 
+     sim = (RNetNetSim *)calloc(1u, sizeof(*sim));
+     if (sim == NULL)
+     {
+         return NULL;
+     }
++    sim->cap = max < RNET_NETSIM_SLOTS ? max : RNET_NETSIM_SLOTS;
++    sim->heap = (NetSimEntry *)calloc(sim->cap, sizeof(NetSimEntry));
++    if (sim->heap == NULL)
++    {
++        free(sim);
++        return NULL;
++    }
++    sim->max = max;
+     sim->latency_ms = latency;
+     sim->jitter_ms = jitter;
+     sim->loss_pct = loss;
+@@ -142,11 +185,14 @@ RNetNetSim *rnet_netsim_create(void)
+         sim->rng = 0x5eed1234u; /* xorshift is absorbing at zero */
+     }
+     netsim_banner(sim, rnet_os_monotonic_ms());
++    g_last_sim = sim;
+     return sim;
+ }
+ 
+ void rnet_netsim_destroy(RNetNetSim *sim)
+ {
++    rnet_u32 i;
++
+     if (sim == NULL)
+     {
+         return;
+@@ -159,14 +205,37 @@ void rnet_netsim_destroy(RNetNetSim *sim)
+             (unsigned long long)sim->overflow_total,
+             (unsigned)sim->live_peak);
+     fflush(stderr);
++    if (g_last_sim == sim)
++    {
++        rnet_link_sim_stats(&g_released);
++        g_last_sim = NULL;
++    }
++    for (i = 0u; i < sim->count; ++i)
++    {
++        free(sim->heap[i].data);
++    }
++    free(sim->heap);
+     free(sim);
+ }
+ 
++static int entry_before(const NetSimEntry *a, const NetSimEntry *b)
++{
++    return (a->due_ms < b->due_ms) || ((a->due_ms == b->due_ms) && (a->seq < b->seq));
++}
++
++static void heap_swap(NetSimEntry *a, NetSimEntry *b)
++{
++    NetSimEntry t = *a;
++    *a = *b;
++    *b = t;
++}
++
+ int rnet_netsim_hold(RNetNetSim *sim, const rnet_u8 *buf, size_t len,
+                      const struct sockaddr_in *src)
+ {
+-    rnet_u32 i;
+     rnet_u64 delay;
++    rnet_u32 i;
++    NetSimEntry *e;
+ 
+     if ((sim == NULL) || (buf == NULL) || (len == 0u) || (len > RNET_MAX_PACKET))
+     {
+@@ -183,26 +252,37 @@ int rnet_netsim_hold(RNetNetSim *sim, const rnet_u8 *buf, size_t len,
+             return 1; /* taken and discarded: the caller must not deliver it */
+         }
+     }
+-    for (i = 0u; i < RNET_NETSIM_SLOTS; ++i)
++    if (sim->count == sim->cap)
+     {
+-        if (sim->slot[i].in_use == 0)
++        rnet_u32 grow = sim->cap * 2u;
++        NetSimEntry *more = NULL;
++        if (grow > sim->max)
+         {
+-            break;
++            grow = sim->max;
+         }
+-    }
+-    if (i == RNET_NETSIM_SLOTS)
+-    {
+-        sim->overflow_total++;
+-        /* Loud: from here the run's timings are not the timings that were
+-         * asked for, and a reader must not take the result at face value. */
+-        fprintf(stderr,
+-                "rnet: LINK SIMULATOR OVERFLOW — hold queue full at %u, "
+-                "delivering undelayed (total %llu). Timings in this run are "
+-                "NOT the configured ones.\n",
+-                (unsigned)RNET_NETSIM_SLOTS,
+-                (unsigned long long)sim->overflow_total);
+-        fflush(stderr);
+-        return 0;
++        if (grow > sim->cap)
++        {
++            more = (NetSimEntry *)realloc(sim->heap, (size_t)grow * sizeof(NetSimEntry));
++        }
++        if (more == NULL)
++        {
++            sim->overflow_total++;
++            /* Loud: from here the run's timings are not the timings that were
++             * asked for, and a reader must not take the result at face value. */
++            if (sim->overflow_total == 1u || (sim->overflow_total % 1024u) == 0u)
++            {
++                fprintf(stderr,
++                        "rnet: LINK SIMULATOR OVERFLOW — hold queue full at %u, "
++                        "delivering undelayed (total %llu). Timings in this run are "
++                        "NOT the configured ones.\n",
++                        (unsigned)sim->cap,
++                        (unsigned long long)sim->overflow_total);
++                fflush(stderr);
++            }
++            return 0;
++        }
++        sim->heap = more;
++        sim->cap = grow;
+     }
+ 
+     delay = sim->latency_ms;
+@@ -213,64 +293,91 @@ int rnet_netsim_hold(RNetNetSim *sim, const rnet_u8 *buf, size_t len,
+         delay -= sim->jitter_ms;
+     }
+ 
+-    memcpy(sim->slot[i].data, buf, len);
+-    sim->slot[i].len = len;
+-    sim->slot[i].due_ms = rnet_os_monotonic_ms() + delay;
++    e = &sim->heap[sim->count];
++    e->data = (rnet_u8 *)malloc(len);
++    if (e->data == NULL)
++    {
++        sim->overflow_total++;
++        return 0;
++    }
++    memcpy(e->data, buf, len);
++    e->len = len;
++    e->due_ms = rnet_os_monotonic_ms() + delay;
++    e->seq = sim->next_seq++;
+     if (src != NULL)
+     {
+-        sim->slot[i].src = *src;
++        e->src = *src;
+     }
+     else
+     {
+-        memset(&sim->slot[i].src, 0, sizeof(sim->slot[i].src));
++        memset(&e->src, 0, sizeof(e->src));
++    }
++    i = sim->count++;
++    while (i > 0u)
++    {
++        rnet_u32 parent = (i - 1u) / 2u;
++        if (!entry_before(&sim->heap[i], &sim->heap[parent]))
++        {
++            break;
++        }
++        heap_swap(&sim->heap[i], &sim->heap[parent]);
++        i = parent;
+     }
+-    sim->slot[i].in_use = 1;
+     sim->held_total++;
+-    sim->live++;
+-    if (sim->live > sim->live_peak)
++    if (sim->count > sim->live_peak)
+     {
+-        sim->live_peak = sim->live;
++        sim->live_peak = sim->count;
+     }
+     return 1;
+ }
+ 
+-int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
+-                    struct sockaddr_in *out_src)
++static void heap_pop(RNetNetSim *sim)
+ {
+-    rnet_u64 now;
+-    rnet_u32 i;
+-    rnet_u32 best = RNET_NETSIM_SLOTS;
+-    int n;
++    rnet_u32 i = 0u;
+ 
+-    if ((sim == NULL) || (buf == NULL) || (cap == 0u))
++    sim->count--;
++    if (sim->count == 0u)
+     {
+-        return 0;
++        return;
+     }
+-    now = rnet_os_monotonic_ms();
+-    /* Earliest DUE, not oldest held: jitter is allowed to reorder, and a
+-     * linear scan of 256 slots a few times a frame is free next to the
+-     * emulation it is measuring. */
+-    for (i = 0u; i < RNET_NETSIM_SLOTS; ++i)
++    sim->heap[0] = sim->heap[sim->count];
++    for (;;)
+     {
+-        if (sim->slot[i].in_use == 0)
++        rnet_u32 l = 2u * i + 1u, r = l + 1u, best = i;
++        if (l < sim->count && entry_before(&sim->heap[l], &sim->heap[best]))
+         {
+-            continue;
++            best = l;
+         }
+-        if (sim->slot[i].due_ms > now)
++        if (r < sim->count && entry_before(&sim->heap[r], &sim->heap[best]))
+         {
+-            continue;
++            best = r;
+         }
+-        if ((best == RNET_NETSIM_SLOTS) ||
+-            (sim->slot[i].due_ms < sim->slot[best].due_ms))
++        if (best == i)
+         {
+-            best = i;
++            break;
+         }
++        heap_swap(&sim->heap[i], &sim->heap[best]);
++        i = best;
++    }
++}
++
++int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
++                    struct sockaddr_in *out_src)
++{
++    NetSimEntry *top;
++    int n;
++
++    if ((sim == NULL) || (buf == NULL) || (cap == 0u) || (sim->count == 0u))
++    {
++        return 0;
+     }
+-    if (best == RNET_NETSIM_SLOTS)
++    /* Earliest DUE, not oldest held: jitter is allowed to reorder. */
++    top = &sim->heap[0];
++    if (top->due_ms > rnet_os_monotonic_ms())
+     {
+         return 0;
+     }
+-    if (sim->slot[best].len > cap)
++    if (top->len > cap)
+     {
+         /* Cannot happen while every caller passes RNET_MAX_PACKET, which is
+          * also the hold cap — but dropping silently on a shrunk buffer would
+@@ -278,20 +385,20 @@ int rnet_netsim_due(RNetNetSim *sim, rnet_u8 *buf, size_t cap,
+         fprintf(stderr,
+                 "rnet: link simulator dropping a %u-byte datagram into a "
+                 "%u-byte buffer — this is a caller bug, not simulated loss\n",
+-                (unsigned)sim->slot[best].len, (unsigned)cap);
++                (unsigned)top->len, (unsigned)cap);
+         fflush(stderr);
+-        sim->slot[best].in_use = 0;
+-        sim->live--;
++        free(top->data);
++        heap_pop(sim);
+         return 0;
+     }
+-    n = (int)sim->slot[best].len;
+-    memcpy(buf, sim->slot[best].data, sim->slot[best].len);
++    n = (int)top->len;
++    memcpy(buf, top->data, top->len);
+     if (out_src != NULL)
+     {
+-        *out_src = sim->slot[best].src;
++        *out_src = top->src;
+     }
+-    sim->slot[best].in_use = 0;
+-    sim->live--;
++    free(top->data);
++    heap_pop(sim);
+     return n;
+ }
+ 
+@@ -309,3 +416,28 @@ void rnet_netsim_heartbeat(RNetNetSim *sim)
+         netsim_banner(sim, now);
+     }
+ }
++
++int rnet_link_sim_stats(RNetLinkSimStats *out)
++{
++    const RNetNetSim *sim = g_last_sim;
++
++    if (out == NULL)
++    {
++        return 0;
++    }
++    if (sim == NULL)
++    {
++        *out = g_released;
++        return out->engaged;
++    }
++    memset(out, 0, sizeof(*out));
++    out->engaged = 1;
++    out->held = sim->held_total;
++    out->dropped = sim->dropped_total;
++    out->overflow = sim->overflow_total;
++    out->peak = sim->live_peak;
++    out->max = sim->max;
++    out->latency_ms = sim->latency_ms;
++    out->loss_pct = sim->loss_pct;
++    return 1;
++}

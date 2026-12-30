@@ -1,0 +1,33 @@
+diff --git a/src/singmenu.cpp b/src/singmenu.cpp
+--- a/src/singmenu.cpp
++++ b/src/singmenu.cpp
+@@ -1856,6 +1856,14 @@ void CMenuPcs::DrawSingWinMess(int messageNo, int activeMask, int useDynamic)
+             + static_cast<double>(win->x));
+     float y = static_cast<float>(win->y + 0x20);
++#if TARGET_PC
++    // the DOL rounds 22 * scale once (fmuls), truncates it and subtracts (fsubs) in DrawSingWinMess and
++    // GetSingWinSize alike; clang fused the compare's product
++    const float lineHeightF = 22.0f * s_WinMessScl;
++    int lineHeight = static_cast<int>(lineHeightF);
++    if (lineHeightF - static_cast<float>(lineHeight) > 0.0f) {
++#else
+     int lineHeight = static_cast<int>(22.0f * s_WinMessScl);
+     if (22.0f * s_WinMessScl - static_cast<float>(lineHeight) > 0.0f) {
++#endif
+         lineHeight++;
+     }
+@@ -1959,6 +1967,14 @@ void CMenuPcs::GetSingWinSize(int messageNo, short* outWidth, short* outHeight,
+     }
+ 
++#if TARGET_PC
++    // the DOL rounds 22 * scale once (fmuls), truncates it and subtracts (fsubs) in DrawSingWinMess and
++    // GetSingWinSize alike; clang fused the compare's product
++    const float lineHeightF = 22.0f * s_WinMessScl;
++    int lineHeight = static_cast<int>(lineHeightF);
++    if (lineHeightF - static_cast<float>(lineHeight) > 0.0f) {
++#else
+     int lineHeight = static_cast<int>(22.0f * s_WinMessScl);
+     if (22.0f * s_WinMessScl - static_cast<float>(lineHeight) > 0.0f) {
++#endif
+         lineHeight++;
+     }

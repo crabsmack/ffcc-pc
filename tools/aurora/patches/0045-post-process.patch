@@ -1,0 +1,727 @@
+ffcc-pc patch 0045: a post-processing chain at the present's resample step
+
+Why: post-processing
+as options: FXAA, contrast-adaptive sharpening, colour
+correction (NTSC-M / NTSC-J / PAL with the game's CRT gamma), gamma and a CRT/scanline effect,
+each its own option of the port. One hook serves them all: the primary present's resample of the
+XFB into the window's content size (lib/webgpu/gpu.cpp resample). Dear ImGui and RmlUi are
+composited after it, so the GBA panes and the port's HUD stay untouched.
+
+What: aurora_set_post_process() / aurora_post_process_passes() (new header
+include/aurora/post_process.h). record_xfb_present tells record_present whether the frame drew
+(copied) or repeats the held picture; with the chain on, record_present takes one or two more
+textures of the destination's size from the present pool and a uniform block
+(webgpu::post_process_plan), and the Resample op encodes resample -> post0, then pass "aa" (FXAA)
+and/or pass "finish" (CAS, colour matrix with the source's CRT gamma and sRGB encoding, gamma,
+scanlines and an aperture mask) into the destination the present shows. A pass whose effects are
+off copies its pixel with textureLoad, so the chain at its neutral settings is bit-identical to no
+chain (AURORA_POST_FORCE checks it); AURORA_POST_HELD_ONLY runs it only on presents that repeat the
+held picture (patch 0013), so one run holds each picture without and with the chain. Planted faults
+(AURORA_POST_PLANT_*) are the checks' controls. With the chain off nothing changes: no texture, no
+uniform, no pass. FXAA is the port's own code after the published FXAA 3.11 structure; CAS follows
+AMD FidelityFX CAS (MIT).
+
+
+
+diff --git a/include/aurora/post_process.h b/include/aurora/post_process.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/post_process.h
+@@ -0,0 +1,85 @@
++#ifndef AURORA_POST_PROCESS_H
++#define AURORA_POST_PROCESS_H
++
++/*
++ * ffcc-pc patch 0045: a post-processing chain at the present's resample step.
++ *
++ * The primary present resamples the XFB (or the EFB) into a texture of the window's content size;
++ * with the chain on, that resample writes an intermediate texture and up to two passes follow,
++ * the last writing the texture the present shows:
++ *   pass 1 "aa"      FXAA (the ffcc-pc port's own implementation of the published FXAA 3.11
++ *                    structure: luma edge test, edge search, sub-pixel blend)
++ *   pass 2 "finish"  contrast-adaptive sharpening (AMD FidelityFX CAS, MIT), colour correction
++ *                    (the source's primaries and CRT gamma to sRGB), gamma, CRT scanlines/mask
++ * Dear ImGui and RmlUi are drawn after, so overlays stay untouched. Nothing is read back into the
++ * game: the chain is presentation only.
++ *
++ * aurora_set_post_process(p): the settings for the next presents (copied; NULL = all off). A pass
++ * runs only when one of its effects is on, unless `mode` says otherwise:
++ *   AURORA_POST_NORMAL     the passes whose effects are on
++ *   AURORA_POST_FORCE      both passes on every primary present, effects as set (all off = the
++ *                          identity check: the present must equal the one without the chain)
++ *   AURORA_POST_HELD_ONLY  as FORCE, but only on presents of a frame that drew nothing (the present
++ *                          hold repeats the last picture, include/aurora/present_hold.h), so within
++ *                          one run each drawn present and the held one after it are the same picture
++ *                          without and with the chain (the per-effect check)
++ * aurora_post_process_passes(): passes run so far (counted when recorded).
++ */
++
++#ifdef __cplusplus
++#include <cstdint>
++
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++enum {
++  AURORA_POST_NORMAL = 0,
++  AURORA_POST_FORCE = 1,
++  AURORA_POST_HELD_ONLY = 2,
++};
++
++enum {
++  AURORA_POST_COLOR_OFF = 0,
++  AURORA_POST_COLOR_MATRIX = 1, /* `color_matrix` applies: linearize with game_gamma, matrix, sRGB encode */
++};
++
++enum {
++  AURORA_POST_CRT_OFF = 0,
++  AURORA_POST_CRT_SCANLINES = 1,
++  AURORA_POST_CRT_MASK = 2, /* scanlines and an aperture-grille mask */
++};
++
++/* Planted faults (the checks' controls), bits */
++enum {
++  AURORA_POST_PLANT_SHIFT = 1,       /* the finish pass reads the pixel to the right (identity broken) */
++  AURORA_POST_PLANT_MATRIX_T = 2,    /* the colour matrix transposed */
++  AURORA_POST_PLANT_CRT_PHASE = 4,   /* the scanlines half a line off */
++  AURORA_POST_PLANT_CAS_SIGN = 8,    /* the sharpening weight's sign flipped (a blur) */
++  AURORA_POST_PLANT_FXAA_FLAT = 16,  /* FXAA blends flat pixels too (no edge test) */
++  AURORA_POST_PLANT_GAMMA = 32,      /* gamma applied as g instead of 1/g */
++};
++
++typedef struct AuroraPostProcess {
++  uint32_t mode;           /* AURORA_POST_* */
++  uint32_t fxaa;           /* 0 off, 1 on */
++  float sharpen;           /* CAS sharpness 0..1; 0 = off */
++  uint32_t color;          /* AURORA_POST_COLOR_* */
++  float color_matrix[9];   /* row-major, linear source RGB -> linear sRGB */
++  float game_gamma;        /* the CRT gamma the source was graded for (linearizes the source) */
++  float gamma;             /* output gamma: c^(1/gamma); 1 = off */
++  uint32_t crt;            /* AURORA_POST_CRT_* */
++  float crt_lines;         /* scanlines over the picture's height */
++  float crt_strength;      /* 0..1: the darkening between lines */
++  uint32_t plant;          /* AURORA_POST_PLANT_* bits */
++} AuroraPostProcess;
++
++void aurora_set_post_process(const AuroraPostProcess* p);
++uint64_t aurora_post_process_passes(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/webgpu/gpu.hpp b/lib/webgpu/gpu.hpp
+--- a/lib/webgpu/gpu.hpp
++++ b/lib/webgpu/gpu.hpp
+@@ -82,6 +82,24 @@ ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height, uint32_t
+                                       uint32_t srcHeight = 0) noexcept;
+ void resample(const wgpu::CommandEncoder& encoder, const TextureWithSampler& source,
+               const TextureWithSampler& destination, const wgpu::Buffer& uniforms, uint32_t offset);
++// ffcc-pc patch 0045: the post-processing chain (include/aurora/post_process.h). plan() is called
++// when a primary present is recorded: the passes to run (bit 0 "aa", bit 1 "finish"; 0 = none) and
++// their uniform; post_process() encodes pass `index` from source into destination (same size).
++struct PostProcessUniformBlock {
++  uint32_t flags = 0;
++  uint32_t plant = 0;
++  float sharpen = 0.f;
++  float invGamma = 1.f;
++  float m[3][4]{};
++  float gameGamma = 1.f;
++  float crtLines = 0.f;
++  float crtStrength = 0.f;
++  float height = 0.f;
++};
++static_assert(sizeof(PostProcessUniformBlock) == 80);
++uint8_t post_process_plan(bool copied, uint32_t height, PostProcessUniformBlock& out) noexcept;
++void post_process(const wgpu::CommandEncoder& encoder, uint32_t index, const TextureWithSampler& source,
++                  const TextureWithSampler& destination, const wgpu::Buffer& uniforms, uint32_t offset);
+ wgpu::RenderPipeline copy_pipeline(wgpu::TextureFormat format, bool premultipliedAlpha = false);
+ wgpu::PresentMode select_present_mode(const wgpu::SurfaceCapabilities& capabilities, bool vsync) noexcept;
+ wgpu::PresentMode select_present_mode(std::span<const wgpu::PresentMode> modes, bool vsync) noexcept;
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -6,6 +6,8 @@
+ #include <cmath>
+ #include <map>
+ #include <cstdint>
++#include <cstring>
++#include <mutex>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -16,6 +18,7 @@
+ #include <aurora/webgpu.hpp>
+ #include <aurora/gfx.h>
+ #include <aurora/resample_stats.h>
++#include <aurora/post_process.h>
+ #include <magic_enum.hpp>
+ #include <webgpu/webgpu_cpp.h>
+ 
+@@ -53,6 +56,12 @@ static std::map<wgpu::TextureFormat, std::array<wgpu::RenderPipeline, 2>> g_Copy
+ static std::atomic g_Resampler = SAMPLER_BILINEAR;
+ static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
+ static wgpu::RenderPipeline g_ResamplePipeline;
++// ffcc-pc patch 0045: the post-processing chain (include/aurora/post_process.h): pass 0 "aa",
++// pass 1 "finish"; the settings, and the count of passes recorded
++static std::array<wgpu::RenderPipeline, 2> g_PostPipelines;
++static std::mutex g_postMutex;
++static AuroraPostProcess g_post{};
++static std::atomic<uint64_t> g_postPasses{0};
+ 
+ wgpu::Adapter g_adapter;
+ wgpu::Instance g_instance;
+@@ -180,6 +189,258 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+ }
+ )"sv;
+ 
++// ffcc-pc patch 0045: the post-processing chain's two passes (include/aurora/post_process.h).
++// Each reads a texture of the destination's size and writes one pixel per pixel; with its effects
++// off a pass returns textureLoad of the same pixel, so an RGBA8 picture goes through bit-identical.
++// FXAA: the ffcc-pc port's own code after the published FXAA 3.11 structure (luma edge test,
++// horizontal/vertical choice, edge-end search, sub-pixel blend). CAS: after AMD FidelityFX CAS
++// (ffx_cas.h, MIT; Copyright (c) 2017-2019 Advanced Micro Devices, Inc.), the no-scaling filter with
++// CAS_BETTER_DIAGONALS and exact reciprocals.
++constexpr std::string_view postShaderSource = R"(
++struct Post {
++    flags: u32,
++    plant: u32,
++    sharpen: f32,
++    inv_gamma: f32,
++    m0: vec4f,
++    m1: vec4f,
++    m2: vec4f,
++    game_gamma: f32,
++    crt_lines: f32,
++    crt_strength: f32,
++    height: f32,
++};
++
++struct VertexOutput {
++    @builtin(position) position: vec4<f32>,
++};
++
++@group(0) @binding(0) var<uniform> post: Post;
++@group(0) @binding(1) var s: sampler;
++@group(0) @binding(2) var t: texture_2d<f32>;
++
++var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
++    vec2(-1.0, 1.0),
++    vec2(-1.0, -3.0),
++    vec2(3.0, 1.0),
++);
++
++@vertex
++fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
++    var out: VertexOutput;
++    out.position = vec4<f32>(pos[vtxIdx], 0.0, 1.0);
++    return out;
++}
++
++const FLAG_FXAA: u32 = 1u;
++const FLAG_CAS: u32 = 2u;
++const FLAG_COLOR: u32 = 4u;
++const FLAG_GAMMA: u32 = 8u;
++const FLAG_CRT: u32 = 16u;
++const FLAG_MASK: u32 = 32u;
++
++const PLANT_SHIFT: u32 = 1u;
++const PLANT_MATRIX_T: u32 = 2u;
++const PLANT_CRT_PHASE: u32 = 4u;
++const PLANT_CAS_SIGN: u32 = 8u;
++const PLANT_FXAA_FLAT: u32 = 16u;
++const PLANT_GAMMA: u32 = 32u;
++
++fn ld(p: vec2i) -> vec3f {
++    let maxc = vec2i(textureDimensions(t)) - vec2i(1, 1);
++    return textureLoad(t, clamp(p, vec2i(0, 0), maxc), 0).rgb;
++}
++
++fn luma(c: vec3f) -> f32 {
++    return dot(c, vec3f(0.299, 0.587, 0.114));
++}
++
++fn lsample(uv: vec2f) -> f32 {
++    return luma(textureSampleLevel(t, s, uv, 0.0).rgb);
++}
++
++fn fxaa(p: vec2i) -> vec3f {
++    let size = vec2f(textureDimensions(t));
++    let cM = ld(p);
++    let lM = luma(cM);
++    let lN = luma(ld(p + vec2i(0, -1)));
++    let lS = luma(ld(p + vec2i(0, 1)));
++    let lW = luma(ld(p + vec2i(-1, 0)));
++    let lE = luma(ld(p + vec2i(1, 0)));
++    let lMin = min(lM, min(min(lN, lS), min(lW, lE)));
++    let lMax = max(lM, max(max(lN, lS), max(lW, lE)));
++    let range = lMax - lMin;
++    if (range < max(0.0312, lMax * 0.125)) {
++        if ((post.plant & PLANT_FXAA_FLAT) != 0u) {
++            return 0.5 * (cM + ld(p + vec2i(1, 0)));
++        }
++        return cM;
++    }
++    let lNW = luma(ld(p + vec2i(-1, -1)));
++    let lNE = luma(ld(p + vec2i(1, -1)));
++    let lSW = luma(ld(p + vec2i(-1, 1)));
++    let lSE = luma(ld(p + vec2i(1, 1)));
++    // an edge along x (horizontal) has its luma change across y
++    let edgeH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
++    let edgeV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
++    let horizontal = edgeH >= edgeV;
++    let l1 = select(lW, lN, horizontal);
++    let l2 = select(lE, lS, horizontal);
++    let g1 = abs(l1 - lM);
++    let g2 = abs(l2 - lM);
++    let negative = g1 >= g2;
++    let gradScaled = 0.25 * max(g1, g2);
++    var stepLen = select(1.0 / size.x, 1.0 / size.y, horizontal);
++    var lLocal = 0.5 * (l2 + lM);
++    if (negative) {
++        stepLen = -stepLen;
++        lLocal = 0.5 * (l1 + lM);
++    }
++    let centre = (vec2f(p) + vec2f(0.5, 0.5)) / size;
++    var uv = centre;
++    if (horizontal) {
++        uv.y += stepLen * 0.5;
++    } else {
++        uv.x += stepLen * 0.5;
++    }
++    let along = select(vec2f(0.0, 1.0 / size.y), vec2f(1.0 / size.x, 0.0), horizontal);
++    var uv1 = uv - along;
++    var uv2 = uv + along;
++    var le1 = lsample(uv1) - lLocal;
++    var le2 = lsample(uv2) - lLocal;
++    var done1 = abs(le1) >= gradScaled;
++    var done2 = abs(le2) >= gradScaled;
++    let steps = array<f32, 10>(1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0);
++    for (var i = 0; i < 10; i = i + 1) {
++        if (done1 && done2) {
++            break;
++        }
++        if (!done1) {
++            uv1 -= along * steps[i];
++            le1 = lsample(uv1) - lLocal;
++            done1 = abs(le1) >= gradScaled;
++        }
++        if (!done2) {
++            uv2 += along * steps[i];
++            le2 = lsample(uv2) - lLocal;
++            done2 = abs(le2) >= gradScaled;
++        }
++    }
++    let dist1 = select(uv.y - uv1.y, uv.x - uv1.x, horizontal);
++    let dist2 = select(uv2.y - uv.y, uv2.x - uv.x, horizontal);
++    let first = dist1 < dist2;
++    let distFinal = min(dist1, dist2);
++    let edgeLen = dist1 + dist2;
++    let pixOffset = 0.5 - distFinal / edgeLen;
++    let smaller = lM < lLocal;
++    let correct = (select(le2, le1, first) < 0.0) != smaller;
++    var offset = select(0.0, pixOffset, correct);
++    let lAvg = (2.0 * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) / 12.0;
++    let sub1 = clamp(abs(lAvg - lM) / range, 0.0, 1.0);
++    let sub2 = (-2.0 * sub1 + 3.0) * sub1 * sub1;
++    offset = max(offset, sub2 * sub2 * 0.75);
++    var fuv = centre;
++    if (horizontal) {
++        fuv.y += offset * stepLen;
++    } else {
++        fuv.x += offset * stepLen;
++    }
++    return textureSampleLevel(t, s, fuv, 0.0).rgb;
++}
++
++fn cas(p: vec2i) -> vec3f {
++    let a = ld(p + vec2i(-1, -1));
++    let b = ld(p + vec2i(0, -1));
++    let c = ld(p + vec2i(1, -1));
++    let d = ld(p + vec2i(-1, 0));
++    let e = ld(p);
++    let f = ld(p + vec2i(1, 0));
++    let g = ld(p + vec2i(-1, 1));
++    let h = ld(p + vec2i(0, 1));
++    let i = ld(p + vec2i(1, 1));
++    var mn = min(min(min(d, e), min(f, b)), h);
++    let mn2 = min(min(min(mn, a), min(c, g)), i);
++    mn = mn + mn2;
++    var mx = max(max(max(d, e), max(f, b)), h);
++    let mx2 = max(max(max(mx, a), max(c, g)), i);
++    mx = mx + mx2;
++    var amp = vec3f(0.0);
++    for (var k = 0; k < 3; k = k + 1) {
++        if (mx[k] > 0.0) {
++            amp[k] = clamp(min(mn[k], 2.0 - mx[k]) / mx[k], 0.0, 1.0);
++        }
++    }
++    amp = sqrt(amp);
++    let peak = -1.0 / mix(8.0, 5.0, post.sharpen);
++    var w = amp * peak;
++    if ((post.plant & PLANT_CAS_SIGN) != 0u) {
++        w = -w;
++    }
++    return clamp((b * w + d * w + f * w + h * w + e) / (vec3f(1.0) + 4.0 * w), vec3f(0.0), vec3f(1.0));
++}
++
++fn srgb_encode(c: vec3f) -> vec3f {
++    let hi = 1.055 * pow(c, vec3f(1.0 / 2.4)) - vec3f(0.055);
++    let lo = 12.92 * c;
++    return select(hi, lo, c <= vec3f(0.0031308));
++}
++
++@fragment
++fn fs_aa(in: VertexOutput) -> @location(0) vec4<f32> {
++    let p = vec2i(floor(in.position.xy));
++    if ((post.flags & FLAG_FXAA) == 0u) {
++        return vec4(ld(p), 1.0);
++    }
++    return vec4(fxaa(p), 1.0);
++}
++
++@fragment
++fn fs_finish(in: VertexOutput) -> @location(0) vec4<f32> {
++    var p = vec2i(floor(in.position.xy));
++    if ((post.plant & PLANT_SHIFT) != 0u) {
++        p.x = p.x + 1;
++    }
++    var c = ld(p);
++    if ((post.flags & FLAG_CAS) != 0u) {
++        c = cas(p);
++    }
++    if ((post.flags & FLAG_COLOR) != 0u) {
++        let lin = pow(c, vec3f(post.game_gamma));
++        var rgb = vec3f(dot(post.m0.xyz, lin), dot(post.m1.xyz, lin), dot(post.m2.xyz, lin));
++        if ((post.plant & PLANT_MATRIX_T) != 0u) {
++            rgb = vec3f(post.m0.x * lin.x + post.m1.x * lin.y + post.m2.x * lin.z,
++                        post.m0.y * lin.x + post.m1.y * lin.y + post.m2.y * lin.z,
++                        post.m0.z * lin.x + post.m1.z * lin.y + post.m2.z * lin.z);
++        }
++        c = srgb_encode(clamp(rgb, vec3f(0.0), vec3f(1.0)));
++    }
++    if ((post.flags & FLAG_GAMMA) != 0u) {
++        var e = post.inv_gamma;
++        if ((post.plant & PLANT_GAMMA) != 0u) {
++            e = 1.0 / e;
++        }
++        c = pow(c, vec3f(e));
++    }
++    if ((post.flags & FLAG_CRT) != 0u) {
++        var phase = fract(in.position.y * post.crt_lines / post.height);
++        if ((post.plant & PLANT_CRT_PHASE) != 0u) {
++            phase = fract(phase + 0.5);
++        }
++        // brightest at a line's centre (phase 1/4: at two rows per line the rows alternate bright and
++        // dark), darkest half a line from it
++        let beam = 1.0 - post.crt_strength * (0.5 - 0.5 * cos(6.283185307179586 * (phase - 0.25)));
++        c = c * beam;
++        if ((post.flags & FLAG_MASK) != 0u) {
++            let col = u32(floor(in.position.x)) % 3u;
++            var m = vec3f(0.8, 0.8, 0.8);
++            m[col] = 1.0;
++            c = c * m;
++        }
++    }
++    return vec4(c, 1.0);
++}
++)"sv;
++
+ uint32_t sampler_mode(AuroraSampler sampler) noexcept {
+   switch (sampler) {
+   case SAMPLER_AREA:
+@@ -607,6 +868,45 @@ void create_resample_pipeline() {
+       .fragment = &fragmentState,
+   };
+   g_ResamplePipeline = g_device.CreateRenderPipeline(&pipelineDescriptor);
++
++  // ffcc-pc patch 0045: the post-processing passes share the resample's bind group layout
++  wgpu::ShaderSourceWGSL postSource{};
++  postSource.code = postShaderSource;
++  const wgpu::ShaderModuleDescriptor postModuleDescriptor{
++      .nextInChain = &postSource,
++      .label = "Present Post-Process Module",
++  };
++  auto postModule = g_device.CreateShaderModule(&postModuleDescriptor);
++  const std::array<const char*, 2> entries{"fs_aa", "fs_finish"};
++  const std::array<const char*, 2> labels{"Present Post-Process AA Pipeline", "Present Post-Process Finish Pipeline"};
++  for (size_t i = 0; i < entries.size(); ++i) {
++    const wgpu::FragmentState postFragment{
++        .module = postModule,
++        .entryPoint = entries[i],
++        .targetCount = colorTargets.size(),
++        .targets = colorTargets.data(),
++    };
++    const wgpu::RenderPipelineDescriptor postDescriptor{
++        .label = labels[i],
++        .layout = pipelineLayout,
++        .vertex =
++            wgpu::VertexState{
++                .module = postModule,
++                .entryPoint = "vs_main",
++            },
++        .primitive =
++            wgpu::PrimitiveState{
++                .topology = wgpu::PrimitiveTopology::TriangleList,
++            },
++        .multisample =
++            wgpu::MultisampleState{
++                .count = 1,
++                .mask = UINT32_MAX,
++            },
++        .fragment = &postFragment,
++    };
++    g_PostPipelines[i] = g_device.CreateRenderPipeline(&postDescriptor);
++  }
+ }
+ 
+ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
+@@ -701,6 +1001,112 @@ void resample(const wgpu::CommandEncoder& encoder, const TextureWithSampler& sou
+   pass.End();
+ }
+ 
++// ffcc-pc patch 0045: the post-processing chain (include/aurora/post_process.h)
++uint8_t post_process_plan(bool copied, uint32_t height, PostProcessUniformBlock& out) noexcept {
++  AuroraPostProcess p;
++  {
++    std::lock_guard lock{g_postMutex};
++    p = g_post;
++  }
++  uint32_t flags = 0;
++  if (p.fxaa) {
++    flags |= 1u;
++  }
++  if (p.sharpen > 0.f) {
++    flags |= 2u;
++  }
++  if (p.color == AURORA_POST_COLOR_MATRIX) {
++    flags |= 4u;
++  }
++  if (p.gamma > 0.f && p.gamma != 1.f) {
++    flags |= 8u;
++  }
++  if (p.crt != AURORA_POST_CRT_OFF && p.crt_lines > 0.f) {
++    flags |= 16u;
++    if (p.crt == AURORA_POST_CRT_MASK) {
++      flags |= 32u;
++    }
++  }
++  uint8_t passes = 0;
++  switch (p.mode) {
++  case AURORA_POST_FORCE:
++    passes = 3;
++    break;
++  case AURORA_POST_HELD_ONLY:
++    passes = copied ? 0 : 3;
++    break;
++  default:
++    passes = static_cast<uint8_t>(((flags & 1u) ? 1 : 0) | ((flags & ~1u) ? 2 : 0));
++    break;
++  }
++  if (passes == 0) {
++    return 0;
++  }
++  out = {};
++  out.flags = flags;
++  out.plant = p.plant;
++  out.sharpen = std::clamp(p.sharpen, 0.f, 1.f);
++  out.invGamma = (flags & 8u) ? 1.f / p.gamma : 1.f;
++  for (int r = 0; r < 3; ++r) {
++    for (int c = 0; c < 3; ++c) {
++      out.m[r][c] = p.color_matrix[r * 3 + c];
++    }
++  }
++  out.gameGamma = p.game_gamma;
++  out.crtLines = p.crt_lines;
++  out.crtStrength = std::clamp(p.crt_strength, 0.f, 1.f);
++  out.height = static_cast<float>(height);
++  g_postPasses.fetch_add(((passes & 1) ? 1 : 0) + ((passes & 2) ? 1 : 0), std::memory_order_relaxed);
++  return passes;
++}
++
++void post_process(const wgpu::CommandEncoder& encoder, uint32_t index, const TextureWithSampler& source,
++                  const TextureWithSampler& destination, const wgpu::Buffer& uniforms, uint32_t offset) {
++  const auto width = destination.size.width;
++  const auto height = destination.size.height;
++  const std::array bindGroupEntries{
++      wgpu::BindGroupEntry{
++          .binding = 0,
++          .buffer = uniforms,
++          .offset = offset,
++          .size = AURORA_ALIGN(sizeof(PostProcessUniformBlock), 16),
++      },
++      wgpu::BindGroupEntry{
++          .binding = 1,
++          .sampler = source.sampler,
++      },
++      wgpu::BindGroupEntry{
++          .binding = 2,
++          .textureView = source.view,
++      },
++  };
++  const wgpu::BindGroupDescriptor bindGroupDescriptor{
++      .layout = g_ResampleBindGroupLayout,
++      .entryCount = bindGroupEntries.size(),
++      .entries = bindGroupEntries.data(),
++  };
++  const auto bindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
++  const std::array attachments{
++      wgpu::RenderPassColorAttachment{
++          .view = destination.view,
++          .loadOp = wgpu::LoadOp::Clear,
++          .storeOp = wgpu::StoreOp::Store,
++      },
++  };
++  const wgpu::RenderPassDescriptor renderPassDescriptor{
++      .label = index == 0 ? "Present post-process AA pass" : "Present post-process finish pass",
++      .colorAttachmentCount = attachments.size(),
++      .colorAttachments = attachments.data(),
++      .timestampWrites = gpu_prof::pass_writes(index == 0 ? "Present post AA" : "Present post finish"),
++  };
++  const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
++  pass.SetPipeline(g_PostPipelines[index & 1]);
++  pass.SetBindGroup(0, bindGroup, 0, nullptr);
++  pass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
++  pass.Draw(3);
++  pass.End();
++}
++
+ static wgpu::BackendType to_wgpu_backend(AuroraBackend backend) {
+   switch (backend) {
+   case BACKEND_WEBGPU:
+@@ -1078,6 +1484,7 @@ void shutdown() {
+   g_CopyPipelines.clear();
+   g_ResampleBindGroupLayout = {};
+   g_ResamplePipeline = {};
++  g_PostPipelines = {};   // ffcc-pc patch 0045
+   g_frameBuffer = {};
+   g_frameBufferResolved = {};
+   g_depthBuffer = {};
+@@ -1118,3 +1525,17 @@ void aurora_get_resample_stats(AuroraResampleStats* out) {
+   out->area = aurora::webgpu::g_resampleArea.load(std::memory_order_relaxed);
+   out->area_skipped = aurora::webgpu::g_resampleAreaSkipped.load(std::memory_order_relaxed);
+ }
++
++// ffcc-pc patch 0045: C API (include/aurora/post_process.h)
++void aurora_set_post_process(const AuroraPostProcess* p) {
++  std::lock_guard lock{aurora::webgpu::g_postMutex};
++  if (p == nullptr) {
++    aurora::webgpu::g_post = AuroraPostProcess{};
++  } else {
++    aurora::webgpu::g_post = *p;
++  }
++}
++
++uint64_t aurora_post_process_passes(void) {
++  return aurora::webgpu::g_postPasses.load(std::memory_order_relaxed);
++}
+diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
+--- a/lib/gfx/frame_packet.hpp
++++ b/lib/gfx/frame_packet.hpp
+@@ -184,6 +184,12 @@ struct ResampleTask {
+   webgpu::TextureWithSampler source;
+   webgpu::TextureWithSampler destination;
+   Range uniformRange;
++  // ffcc-pc patch 0045: the post-processing passes (bit 0 aa, bit 1 finish): the resample writes
++  // post0, the passes go post0 -> (post1 ->) destination
++  uint8_t postPasses = 0;
++  webgpu::TextureWithSampler post0;
++  webgpu::TextureWithSampler post1;
++  Range postUniformRange;
+ };
+ 
+ enum class FrameOpType : uint8_t {
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -608,8 +608,10 @@ const webgpu::TextureWithSampler& acquire_xfb(uint32_t width, uint32_t height, w
+   return g_xfb;
+ }
+ 
++// ffcc-pc patch 0045: `post` is the post-processing chain's view of this present: -1 none (a
++// present_to target), 0 the primary present of a frame that drew, 1 one that repeats the held picture
+ present::Request record_present(present::TargetSnapshot target, webgpu::TextureWithSampler source,
+-                                bool resample = true) {
++                                bool resample = true, int post = -1) {
+   auto& frame = current_frame_packet();
+   const auto viewport = webgpu::calculate_present_viewport(target.size.native_fb_width, target.size.native_fb_height,
+                                                            source.size.width, source.size.height);
+@@ -641,11 +643,30 @@ present::Request record_present(present::TargetSnapshot target, webgpu::TextureW
+ 
+   // ffcc-pc patch 0041: the source's size decides whether the area sampler downscales
+   const auto uniform = push_uniform(webgpu::resample_uniform(width, height, source.size.width, source.size.height));
++  // ffcc-pc patch 0045: the post-processing chain's intermediates come from the same pool
++  const webgpu::TextureWithSampler presented = destination;
++  webgpu::PostProcessUniformBlock postBlock{};
++  const uint8_t postPasses = post >= 0 ? webgpu::post_process_plan(post == 0, height, postBlock) : 0;
++  std::array<webgpu::TextureWithSampler, 2> postTex{};
++  for (int i = 0; i < (postPasses == 3 ? 2 : postPasses ? 1 : 0); ++i) {
++    if (pool.used == pool.textures.size()) {
++      pool.textures.emplace_back();
++    }
++    auto& tex = pool.textures[pool.used++];
++    if (!tex.view || tex.size.width != width || tex.size.height != height || tex.format != color_format()) {
++      tex = webgpu::create_render_texture(width, height, false);
++    }
++    postTex[i] = tex;
++  }
+   const auto taskIndex = static_cast<uint32_t>(frame.resampleTasks.size());
+   frame.resampleTasks.push_back({
+       .source = std::move(source),
+-      .destination = destination,
++      .destination = presented,
+       .uniformRange = uniform,
++      .postPasses = postPasses,
++      .post0 = postTex[0],
++      .post1 = postTex[1],
++      .postUniformRange = postPasses ? push_uniform(postBlock) : Range{},
+   });
+   const auto opIndex = static_cast<uint32_t>(frame.ops.size());
+   frame.ops.emplace_back(capture_frame_op(frame, FrameOpType::Resample, taskIndex));
+@@ -653,7 +674,7 @@ present::Request record_present(present::TargetSnapshot target, webgpu::TextureW
+ 
+   return {
+       .target = std::move(target),
+-      .source = destination,
++      .source = presented,
+       .viewport = viewport,
+   };
+ }
+@@ -734,7 +755,7 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   }
+ 
+   const bool resample = !rmlBindGroup || rmlOverlay;
+-  auto request = record_present(std::move(target), xfb_present_source(), resample);
++  auto request = record_present(std::move(target), xfb_present_source(), resample, copied ? 0 : 1);
+   request.primary = true;
+   request.readback = readback;
+   request.stream = stream;
+diff --git a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+--- a/lib/gfx/encoding.cpp
++++ b/lib/gfx/encoding.cpp
+@@ -446,8 +446,20 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
+     break;
+   case FrameOpType::Resample:
+     if (op.resampleTask != nullptr) {
+-      const auto& [source, destination, uniformRange] = *op.resampleTask;
+-      webgpu::resample(cmd, source, destination, resources().uniformBuffer, uniformRange.offset);
++      const auto& task = *op.resampleTask;
++      if (task.postPasses == 0) {
++        webgpu::resample(cmd, task.source, task.destination, resources().uniformBuffer, task.uniformRange.offset);
++      } else {   // ffcc-pc patch 0045: resample -> post0 -> (aa ->) finish -> destination
++        webgpu::resample(cmd, task.source, task.post0, resources().uniformBuffer, task.uniformRange.offset);
++        const auto& buf = resources().uniformBuffer;
++        const auto off = task.postUniformRange.offset;
++        if (task.postPasses == 3) {
++          webgpu::post_process(cmd, 0, task.post0, task.post1, buf, off);
++          webgpu::post_process(cmd, 1, task.post1, task.destination, buf, off);
++        } else {
++          webgpu::post_process(cmd, (task.postPasses & 1) ? 0 : 1, task.post0, task.destination, buf, off);
++        }
++      }
+     }
+     break;
+   }

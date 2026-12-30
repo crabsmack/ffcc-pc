@@ -1,0 +1,42 @@
+diff --git a/src/MenuUtil.cpp b/src/MenuUtil.cpp
+--- a/src/MenuUtil.cpp
++++ b/src/MenuUtil.cpp
+@@ -16,4 +16,13 @@
+ #include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/string.h>
+ #include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/math.h>
++#if TARGET_PC
++// the layout initializers put int coordinates into f32 fields ({ 400.0f, textY }); CodeWarrior
++// converted them implicitly, as this does
++#pragma clang diagnostic ignored "-Wc++11-narrowing"
++// CPtrArray<CTexture*>::operator[]: CodeWarrior emitted it weak in textureman.o; the template's
++// bodies here instantiate it in this unit instead
++#include "ffcc/ptrarray.h"
++#include "../../port/dm/fp2u.h"   // GC_F2U: float -> u32 as MWCC's __cvt_fp2unsigned
++#endif /* TARGET_PC */
+ 
+ inline int CSystem::GetErrorLevel()
+@@ -1831,6 +1840,12 @@ void CMenuPcs::DrawOptionMenu()
+ 			h = static_cast<float>(cursorPanel->GetHeight());
+ 			if ((m_specialModeEdit != 0) && (m_specialModeCursor == i)) {
++#if TARGET_PC
++				// w - 48 below 0 is 0 on the console (__cvt_fp2unsigned), wrapped on x64
++				Util.CalcUV(uv0.x, uv0.y, GC_F2U(w - 48.0f), 0,
++				             static_cast<unsigned int>(w), static_cast<unsigned int>(h));
++#else
+ 				Util.CalcUV(uv0.x, uv0.y, static_cast<unsigned int>(w - 48.0f), 0,
+ 				             static_cast<unsigned int>(w), static_cast<unsigned int>(h));
++#endif /* TARGET_PC */
+ 				Util.CalcUV(uv1.x, uv1.y, static_cast<unsigned int>(w), 0x28,
+ 				             static_cast<unsigned int>(w), static_cast<unsigned int>(h));
+@@ -1863,6 +1878,11 @@ void CMenuPcs::DrawOptionMenu()
+ 			w = static_cast<float>(modePanel->GetWidth());
+ 			h = static_cast<float>(modePanel->GetHeight());
++#if TARGET_PC
++			Util.CalcUV(uv0.x, uv0.y, GC_F2U(w - 48.0f),   // as above
++			             i * 0x20, static_cast<unsigned int>(w), static_cast<unsigned int>(h));
++#else
+ 			Util.CalcUV(uv0.x, uv0.y, static_cast<unsigned int>(w - 48.0f),
+ 			             i * 0x20, static_cast<unsigned int>(w), static_cast<unsigned int>(h));
++#endif /* TARGET_PC */
+ 			Util.CalcUV(uv1.x, uv1.y, static_cast<unsigned int>(w), i * 0x20 + 0x18, static_cast<unsigned int>(w), static_cast<unsigned int>(h));
+ 			const Vec2d* pp2 = &pts[leftXi + 2];

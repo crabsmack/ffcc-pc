@@ -1,0 +1,120 @@
+#include "ffcc/pppLerpPos.h"
+#include "ffcc/memory.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/linkage.h"
+#include "dolphin/mtx.h"
+#include "dolphin/types.h"
+#include <stddef.h>
+
+STATIC_ASSERT(offsetof(pppLerpPosStep, m_dataValIndex) == 0x4);
+
+static const char s_pppLerpPos_cpp[] = "pppLerpPos.cpp";
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012b24c
+ * PAL Size: 496b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppFrameLerpPos(_pppPObject* object, pppLerpPosStep* step, _pppCtrlTable* ctrl)
+{
+#if TARGET_PC
+    GCPtr<Vec>* historyPtr; // the GameCube's 4-byte work slot (as pppYmLookOn.cpp)
+#else
+    Vec** historyPtr;
+#endif /* TARGET_PC */
+    _pppMngSt* mng;
+    s32 i;
+    Vec avgPos;
+    u32 count;
+
+    if (ppvUserStopPartF == 0) {
+        mng = ppvMng;
+#if TARGET_PC
+        historyPtr = (GCPtr<Vec>*)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#else
+        historyPtr = (Vec**)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#endif /* TARGET_PC */
+        if (*historyPtr == 0) {
+            *historyPtr = (Vec*)pppMemAlloc(
+                (u32)(u8)step->m_dataValIndex * sizeof(Vec), ppvEnv->m_stagePtr,
+                const_cast<char*>(s_pppLerpPos_cpp),
+                0x37);
+
+            for (i = 0; i < (s32)(u8)step->m_dataValIndex; i++) {
+                (*historyPtr)[i].x = ppvMng->m_matrix.value[0][3];
+                (*historyPtr)[i].y = ppvMng->m_matrix.value[1][3];
+                (*historyPtr)[i].z = ppvMng->m_matrix.value[2][3];
+            }
+        } else {
+            avgPos.z = 0.0f;
+            avgPos.y = 0.0f;
+            avgPos.x = 0.0f;
+
+            for (i = (u8)step->m_dataValIndex - 1; 0 < i; i--) {
+                pppCopyVector((*historyPtr)[i], (*historyPtr)[i - 1]);
+            }
+
+            i = 0;
+            (*historyPtr)[0].x = ppvMng->m_matrix.value[0][3];
+            (*historyPtr)[0].y = ppvMng->m_matrix.value[1][3];
+            (*historyPtr)[0].z = ppvMng->m_matrix.value[2][3];
+
+            for (; count = (u32)(u8)step->m_dataValIndex, i < (s32)count; i++) {
+                PSVECAdd(&(*historyPtr)[i], &avgPos, &avgPos);
+            }
+
+            PSVECScale(&avgPos, &avgPos, 1.0f / (f32)count);
+            ppvMng->m_matrix.value[0][3] = avgPos.x;
+            ppvMng->m_matrix.value[1][3] = avgPos.y;
+            ppvMng->m_matrix.value[2][3] = avgPos.z;
+            pppSetFpMatrix(mng);
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012b43c
+ * PAL Size: 84b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppDestructLerpPos(_pppPObject* object, _pppCtrlTable* ctrl)
+{
+#if TARGET_PC
+    GCPtr<Vec>* historyPtr = (GCPtr<Vec>*)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#else
+    Vec** historyPtr = (Vec**)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#endif /* TARGET_PC */
+
+    if (*historyPtr != 0) {
+        pppMemFree(*historyPtr);
+        *historyPtr = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012b490
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppConstructLerpPos(_pppPObject* object, _pppCtrlTable* ctrl)
+{
+#if TARGET_PC
+    GCPtr<Vec>* historyPtr = (GCPtr<Vec>*)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#else
+    Vec** historyPtr = (Vec**)(object->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#endif /* TARGET_PC */
+    *historyPtr = 0;
+}

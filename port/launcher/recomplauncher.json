@@ -1,0 +1,49 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Final Fantasy Crystal Chronicles",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image of Final Fantasy Crystal Chronicles (USA, GCCE01): an unmodified .iso or .gcm.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "gcm"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "GCCE01"
+        ]
+      },
+      "dumps": [
+        {
+          "name": "Final Fantasy Crystal Chronicles (USA)",
+          "size": 1459978240,
+          "crc32": "141aeac0"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "ffcc-pc.exe",
+      "ffcc-pc"
+    ],
+    "args": [
+      "--disc",
+      "{input:game}"
+    ]
+  },
+  "saves": [
+    "{install}/user/USA/Card A",
+    "{install}/user/MemoryCardA.USA.raw",
+    "{install}/user/settings.ini",
+    "{install}/user/online.ini",
+    "{install}/user/input.json"
+  ]
+}

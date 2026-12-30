@@ -1,0 +1,2191 @@
+#include "ffcc/ptrarray.h"
+#include "ffcc/cflat_runtime2.h"
+#include "ffcc/astar.h"
+#include "ffcc/baseobj.h"
+#include "ffcc/cflat_data.h"
+#include "ffcc/joybusconst.h"
+#include "ffcc/cardconst.h"
+#include "ffcc/color.h"
+#include "ffcc/game.h"
+#include "ffcc/goout.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/itemobj.h"
+#include "ffcc/line.h"
+#include "ffcc/linkage.h"
+#include "ffcc/monobj.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/p_dbgmenu.h"
+#include "ffcc/p_graphic.h"
+#include "ffcc/p_minigame.h"
+#include "ffcc/pad.h"
+#include "ffcc/partMng.h"
+#include "ffcc/partyobj.h"
+#include "ffcc/quadobj.h"
+#include "ffcc/stopwatch.h"
+#include "ffcc/textureman.h"
+#include "ffcc/util.h"
+#include <math.h>
+#include <string.h>
+#include "ffcc/fontman.h"
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+#include <PowerPC_EABI_Support/Runtime/MWCPlusLib.h>
+#include <PowerPC_EABI_Support/Runtime/NMWException.h>
+
+class CFont;
+
+#if TARGET_PC
+extern "C" int port_p5_ws_2d(int mode);   // widescreen's 2D policy (port/p5/picture.h: 1 span, 2 centre)
+#endif /* TARGET_PC */
+#if TARGET_PC
+inline void* operator new(size_t, void* ptr)
+#else
+inline void* operator new(unsigned long, void* ptr)
+#endif
+{
+	return ptr;
+}
+
+CFlatRuntime2 CFlat ATTRIBUTE_ALIGN(32);
+CFlatRuntime2& gCFlatRuntime2 = CFlat;
+CGBaseObj m_objBase[0x28];
+CGQuadObj m_objQuad[0x18];
+CGObject m_obj[0x38];
+CGItemObj m_objItem[0x20];
+#if TARGET_PC
+// players 5-8's party objects are 4-7, taken only while the second JoyBus exists
+// (PortPartyPool: the pool's bound is the game's 4 otherwise, so nothing reaches 4-7)
+CGPartyObj m_objParty[8];
+static inline int PortPartyPool()
+{
+	return port_link_seats_exist() ? 8 : 4;
+}
+#else
+CGPartyObj m_objParty[4];
+#endif /* TARGET_PC */
+CGMonObj m_objMon[0x40];
+
+enum {
+	kFlatBaseObjCount = sizeof(m_objBase) / sizeof(CGBaseObj),
+	kFlatQuadObjCount = sizeof(m_objQuad) / sizeof(CGQuadObj),
+	kFlatObjectCount = sizeof(m_obj) / sizeof(CGObject),
+	kFlatItemObjCount = sizeof(m_objItem) / sizeof(CGItemObj),
+	kFlatPartyObjCount = sizeof(m_objParty) / sizeof(CGPartyObj),
+	kFlatMonObjCount = sizeof(m_objMon) / sizeof(CGMonObj),
+	kFlatLayerResourceCount = 8,
+	kFlatSpawnBitCount = 9,
+};
+
+STATIC_ASSERT(sizeof(m_objBase) == sizeof(CGBaseObj) * kFlatBaseObjCount);
+STATIC_ASSERT(sizeof(m_objQuad) == sizeof(CGQuadObj) * kFlatQuadObjCount);
+STATIC_ASSERT(sizeof(m_obj) == sizeof(CGObject) * kFlatObjectCount);
+STATIC_ASSERT(sizeof(m_objItem) == sizeof(CGItemObj) * kFlatItemObjCount);
+STATIC_ASSERT(sizeof(m_objMon) == sizeof(CGMonObj) * kFlatMonObjCount);
+
+
+STATIC_ASSERT(sizeof(CFlatLayerResource) * kFlatLayerResourceCount == 0x60);
+STATIC_ASSERT(offsetof(CFlatRuntime2, m_layerResources) == 0x1770);
+
+inline int CSystem::GetErrorLevel()
+{
+	return m_execParam;
+}
+
+namespace {
+
+typedef unsigned char u8;
+
+static inline u8* PadRaw()
+{
+	return reinterpret_cast<u8*>(&Pad);
+}
+
+static inline u8* MenuPcsRaw()
+{
+	return reinterpret_cast<u8*>(&MenuPcs);
+}
+
+static inline u8* DbgMenuPcsRaw()
+{
+	return reinterpret_cast<u8*>(&DbgMenuPcs);
+}
+
+static inline u8* MiniGamePcsRaw()
+{
+	return reinterpret_cast<u8*>(&MiniGamePcs);
+}
+
+static inline CFlatRuntime2::CDebugDrawCC* DebugDrawCCEntries(u8* runtime)
+{
+	return reinterpret_cast<CFlatRuntime2*>(runtime)->m_debugDrawCCEntries;
+}
+
+} // namespace
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006a058
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC && defined(__linux__)
+/* The Itanium ABI emits CGBaseObj's vtable (no key function: every virtual is inline) in each unit
+ * that needs it, naming this inline function, which only this unit defines and nothing here calls
+ * out of line: `used` emits it (the first Linux link: 1 undefined symbol). */
+__attribute__((used))
+#endif
+inline void CGBaseObj::InitFinished()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006E12C
+ * PAL Size: 1516b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CFlatRuntime2::CFlatRuntime2()
+{
+	u8* runtime = reinterpret_cast<u8*>(this);
+
+	m_saveSceneEnabled = 0;
+	((CFlatRuntime2*)runtime)->m_debugFlags = 0;
+	m_eventFlags = 0;
+	m_eventMask = -1;
+	m_gameFlagBits.m_flagBit2 = 1;
+	m_debugDataIndex = 0;
+	m_letterEventEnabled = 0;
+	memset(m_savedNextScript, 0, sizeof(m_savedNextScript));
+	memset(m_layerResources, 0, sizeof(CFlatLayerResource) * kFlatLayerResourceCount);
+
+	resetChangeScript();
+	memset(m_spawnBits, 0, sizeof(m_spawnBits));
+
+	for (int i = 0; i < 0x28; i++) {
+		m_objBase[i].m_isActiveBits.active = 0;
+		m_objBase[i].m_particleId = i + 1;
+	}
+
+	for (int i = 0; i < 0x18; i++) {
+		m_objQuad[i].m_isActiveBits.active = 0;
+		m_objQuad[i].m_particleId = (i + 1) | 0x100;
+	}
+
+	for (int i = 0; i < 0x38; i++) {
+		m_obj[i].m_isActiveBits.active = 0;
+		m_obj[i].m_particleId = (i + 1) | 0x200;
+	}
+
+#if TARGET_PC
+	for (int i = 0; i < 8; i++) {
+#else
+	for (int i = 0; i < 4; i++) {
+#endif /* TARGET_PC */
+		m_objParty[i].m_isActiveBits.active = 0;
+		m_objParty[i].m_particleId = (i + 1) | 0x300;
+	}
+
+	for (int i = 0; i < 0x40; i++) {
+		m_objMon[i].m_isActiveBits.active = 0;
+		m_objMon[i].m_particleId = (i + 1) | 0x400;
+	}
+
+	for (int i = 0; i < 0x20; i++) {
+		m_objItem[i].m_isActiveBits.active = 0;
+		m_objItem[i].m_particleId = (i + 1) | 0x500;
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+CFlatRuntime2::~CFlatRuntime2()
+{
+	reinterpret_cast<CFlatRuntime*>(this)->AfterFrame(1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006E09C
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMemory::CStage* CFlatRuntime2::getStage()
+{
+	return Game.GetMemoryStage();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006E088
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMemory::CStage* CFlatRuntime2::getDebugStage()
+{
+	return Game.GetDebugMemoryStage();
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::onNewObject(CFlatRuntime::CObject* object)
+{
+	CGBaseObj* baseObj = reinterpret_cast<CGBaseObj*>(object);
+	baseObj->m_isActiveBits.active = 1;
+	baseObj->Create();
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::onDeleteObject(CFlatRuntime::CObject* object)
+{
+	CGBaseObj* baseObj = reinterpret_cast<CGBaseObj*>(object);
+	baseObj->Destroy();
+	baseObj->m_isActiveBits.active = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006DA68
+ * PAL Size: 1452b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+unsigned int CFlatRuntime2::getNumFreeObject(int classType)
+{
+	unsigned int count = 0;
+
+	switch (classType) {
+	case 0: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objBase);
+		for (int i = 0; i < 40; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+#if TARGET_PC
+			obj += sizeof(CGBaseObj);   // 0x50 is the GameCube size
+#else
+			obj += 0x50;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 1: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objQuad);
+		for (int i = 0; i < 24; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+#if TARGET_PC
+			obj += sizeof(CGQuadObj);   // 0xAC is the GameCube size
+#else
+			obj += 0xAC;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 2: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_obj);
+		for (int i = 0; i < 56; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+#if TARGET_PC
+			obj += sizeof(CGObject);   // 0x518 is the GameCube size
+#else
+			obj += 0x518;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 3: {
+		CGPartyObj* obj = reinterpret_cast<CGPartyObj*>(m_objParty);
+#if TARGET_PC
+		for (int i = 0; i < PortPartyPool(); i++, obj++) {
+#else
+		for (int i = 0; i < kFlatPartyObjCount; i++, obj++) {
+#endif /* TARGET_PC */
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+		}
+		break;
+	}
+	case 4: {
+		CGMonObj* obj = reinterpret_cast<CGMonObj*>(m_objMon);
+		for (int i = 0; i < kFlatMonObjCount; obj++, i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+		}
+		break;
+	}
+	case 5: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objItem);
+		for (int i = 0; i < 32; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				count++;
+			}
+#if TARGET_PC
+			obj += sizeof(CGItemObj);   // 0x57C is the GameCube size
+#else
+			obj += 0x57C;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	}
+
+	return count;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006D868
+ * PAL Size: 512b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGObject* CFlatRuntime2::getFreeObject(int classType)
+{
+	switch (classType) {
+	case 0: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objBase);
+		for (int i = 0; i < 0x28; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return reinterpret_cast<CGObject*>(&m_objBase[i]);
+			}
+#if TARGET_PC
+			obj += sizeof(CGBaseObj);   // 0x50 is the GameCube size
+#else
+			obj += 0x50;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 1: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objQuad);
+		for (int i = 0; i < 0x18; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return reinterpret_cast<CGObject*>(&m_objQuad[i]);
+			}
+#if TARGET_PC
+			obj += sizeof(CGQuadObj);   // 0xAC is the GameCube size
+#else
+			obj += 0xAC;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 2: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_obj);
+		for (int i = 0; i < 0x38; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return &m_obj[i];
+			}
+#if TARGET_PC
+			obj += sizeof(CGObject);   // 0x518 is the GameCube size
+#else
+			obj += 0x518;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 3: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objParty);
+#if TARGET_PC
+		for (int i = 0; i < PortPartyPool(); i++) {
+#else
+		for (int i = 0; i < 4; i++) {
+#endif /* TARGET_PC */
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return reinterpret_cast<CGObject*>(&m_objParty[i]);
+			}
+#if TARGET_PC
+			obj += sizeof(CGPartyObj);   // 0x6F8 is the GameCube size
+#else
+			obj += 0x6F8;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 4: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objMon);
+		for (int i = 0; i < 0x40; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return reinterpret_cast<CGObject*>(&m_objMon[i]);
+			}
+#if TARGET_PC
+			obj += sizeof(CGMonObj);   // 0x740 is the GameCube size
+#else
+			obj += 0x740;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	case 5: {
+		unsigned char* obj = reinterpret_cast<unsigned char*>(m_objItem);
+		for (int i = 0; i < 0x20; i++) {
+			if (reinterpret_cast<CGBaseObj*>(obj)->m_isActiveBits.active == 0) {
+				return reinterpret_cast<CGObject*>(&m_objItem[i]);
+			}
+#if TARGET_PC
+			obj += sizeof(CGItemObj);   // 0x57C is the GameCube size
+#else
+			obj += 0x57C;
+#endif /* TARGET_PC */
+		}
+		break;
+	}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006D79C
+ * PAL Size: 204b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void* CFlatRuntime2::intToClass(int classId)
+{
+	int classType = classId >> 8;
+	unsigned int slot = static_cast<unsigned int>(classId) & 0xFF;
+
+	switch (classType) {
+	case 0:
+#if TARGET_PC
+		return &m_objBase[gc_idx(slot - 1)];
+	case 1:
+		return &m_objQuad[gc_idx(slot - 1)];
+	case 2:
+		return &m_obj[gc_idx(slot - 1)];
+	case 3:
+		return &m_objParty[gc_idx(slot - 1)];
+	case 4:
+		return &m_objMon[gc_idx(slot - 1)];
+	case 5:
+		return &m_objItem[gc_idx(slot - 1)];
+#else
+		return &m_objBase[slot - 1];
+	case 1:
+		return &m_objQuad[slot - 1];
+	case 2:
+		return &m_obj[slot - 1];
+	case 3:
+		return &m_objParty[slot - 1];
+	case 4:
+		return &m_objMon[slot - 1];
+	case 5:
+		return &m_objItem[slot - 1];
+#endif /* TARGET_PC */
+	default:
+		return this;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 164b
+ * EN Address: 0x8007B204
+ * EN Size: 168b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CGBaseObj* CFlatRuntime2::FindGBaseObjFirst()
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = m_objectSentinel.m_next->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(1)) {
+					return reinterpret_cast<CGBaseObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 160b
+ * EN Address: 0x8007B2AC
+ * EN Size: 172b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CGBaseObj* CFlatRuntime2::FindGBaseObjNext(CGBaseObj* gObject)
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = gObject->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(1)) {
+					return reinterpret_cast<CGBaseObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006CD40
+ * PAL Size: 2652b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime2::Frame(int arg0, int mode)
+{
+	CGObject* object;
+	CStopWatch watch("no name");
+
+	if (mode == 0) {
+		CGCharaObj::StaticFrame();
+		CGPartyObj::CheckGameOver();
+		reinterpret_cast<CFlatRuntime*>(this)->CFlatRuntime::Frame(arg0, mode);
+
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->Frame();
+		}
+	} else if (mode == 1) {
+		watch.Reset();
+		watch.Start();
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->move();
+		}
+		watch.Stop();
+		CFlat.m_moveTime += watch.Get();
+
+		watch.Reset();
+		watch.Start();
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->objectCollision();
+		}
+		watch.Stop();
+		CFlat.m_objectCollisionTime += watch.Get();
+
+		watch.Reset();
+		watch.Start();
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->bgCollision();
+		}
+		watch.Stop();
+		CFlat.m_bgCollisionTime += watch.Get();
+
+		watch.Reset();
+		watch.Start();
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->update();
+		}
+		watch.Stop();
+		CFlat.m_updateTime += watch.Get();
+
+		watch.Reset();
+		watch.Start();
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->hit();
+		}
+		watch.Stop();
+		CFlat.m_hitTime += watch.Get();
+
+		for (object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			object->copy();
+		}
+	} else {
+		_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)5, (_GXLogicOp)1);
+		GXSetZCompLoc(GX_FALSE);
+		_GXSetAlphaCompare((_GXCompare)6, 1, (_GXAlphaOp)0, (_GXCompare)7, 0);
+		GXSetZMode(GX_TRUE, (_GXCompare)3, GX_TRUE);
+		GXSetCullMode(GX_CULL_FRONT);
+		GXSetNumTevStages(1);
+		_GXSetTevOp((_GXTevStageID)0, (_GXTevMode)4);
+		_GXSetTevOrder((_GXTevStageID)0, (_GXTexCoordID)0xFF, (_GXTexMapID)0xFF, (_GXChannelID)4);
+		GXSetNumChans(1);
+		GXSetChanCtrl(GX_COLOR0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+		GXSetChanCtrl(
+			GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+		GXClearVtxDesc();
+		GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+		GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+		AStar.drawAStar();
+
+		for (CGBaseObj* obj = CFlat.FindGBaseObjFirst(); obj != 0; obj = CFlat.FindGBaseObjNext(obj)) {
+			obj->Draw();
+		}
+	}
+
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006CB84
+ * PAL Size: 444b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime2::Load(char* fileName)
+{
+	char path[0x100];
+	sprintf(path, "dvd/cft/%s.cft", fileName);
+
+	CFile::CHandle* fileHandle = File.Open(path, 0, CFile::PRI_LOW);
+	if (fileHandle != 0) {
+		fileHandle->Read();
+		fileHandle->SyncCompleted();
+		reinterpret_cast<CFlatRuntime*>(this)->Create(File.GetBuffer());
+		fileHandle->Close();
+	} else {
+		return 0;
+	}
+
+	if (getDebugStage() != 0) {
+		int debugIndex = 0;
+		int debugChunk = 0;
+		do {
+			sprintf(path, "dvd/cft/%s.cft.dbg", fileName);
+			if (debugIndex != 0) {
+				sprintf(path, "%s.%d", path, debugIndex);
+			}
+
+			fileHandle = File.Open(path, 0, CFile::PRI_LOW);
+			if (fileHandle != 0) {
+				fileHandle->Read();
+				fileHandle->SyncCompleted();
+				debugChunk = reinterpret_cast<CFlatRuntime*>(this)->CreateDebug(File.GetBuffer(), debugChunk);
+				fileHandle->Close();
+			} else {
+				return 0;
+			}
+
+			debugIndex++;
+		} while (debugChunk != -1);
+	}
+
+	resetChangeScript();
+	if (System.GetErrorLevel() >= 3U) {
+		System.Printf("\x83\x58\x83\x4e\x83\x8a\x83\x76\x83\x67\x93\xc7\x82\xdd\x8d\x9e" "\x82\xdd\x8f\x49\x97\xb9\n");
+	}
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006CADC
+ * PAL Size: 168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGObject* CFlatRuntime2::FindGObjFirst()
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = m_objectSentinel.m_next->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(5)) {
+					return reinterpret_cast<CGObject*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006CA38
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGObject* CFlatRuntime2::FindGObjNext(CGObject* gObject)
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = gObject->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(5)) {
+					return reinterpret_cast<CGObject*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C994
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGQuadObj* CFlatRuntime2::FindGQuadObjFirst()
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = m_objectSentinel.m_next->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(3)) {
+					return reinterpret_cast<CGQuadObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C8F4
+ * PAL Size: 160b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGQuadObj* CFlatRuntime2::FindGQuadObjNext(CGQuadObj* gQuadObj)
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = gQuadObj->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(3)) {
+					return reinterpret_cast<CGQuadObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C84C
+ * PAL Size: 168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGMonObj* CFlatRuntime2::FindGMonObjFirst()
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = m_objectSentinel.m_next->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(0xAD)) {
+					return reinterpret_cast<CGMonObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C7A8
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGMonObj* CFlatRuntime2::FindGMonObjNext(CGMonObj* gMonObj)
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = gMonObj->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(0xAD)) {
+					return reinterpret_cast<CGMonObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C700
+ * PAL Size: 168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGItemObj* CFlatRuntime2::FindGItemObjFirst()
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = m_objectSentinel.m_next->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(0x1D)) {
+					return reinterpret_cast<CGItemObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C65C
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGItemObj* CFlatRuntime2::FindGItemObjNext(CGItemObj* gItemObj)
+{
+	CFlatRuntime::CObject* object;
+
+	for (object = gItemObj->m_next; object != &m_objectSentinel; object = object->m_next) {
+		if (object->m_classIndex >= 0) {
+			if (object->m_flagBits.m_deleteFlag == 0 && object->m_flagBits.m_activeFlag == 0) {
+				if (reinterpret_cast<CGBaseObj*>(object)->IsKindOf(0x1D)) {
+					return reinterpret_cast<CGItemObj*>(object);
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C5BC
+ * PAL Size: 160b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::Destroy()
+{
+	CFlatRuntime::Destroy();
+	m_flatData.Destroy();
+
+	for (int i = 0; i < 8; i++) {
+		if (m_layerResources[i].m_fileHandle != 0) {
+			m_layerResources[i].m_fileHandle->Close();
+			m_layerResources[i].m_fileHandle = 0;
+		}
+
+		if (m_layerResources[i].m_textureSet != 0) {
+			delete m_layerResources[i].m_textureSet;
+			m_layerResources[i].m_textureSet = 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006C004
+ * PAL Size: 1464b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::Calc()
+{
+	u8* runtime = reinterpret_cast<u8*>(this);
+
+	for (int i = 0; i < 8; i++) {
+		if (m_layerResources[i].m_fileHandle != 0 && m_layerResources[i].m_fileHandle->IsCompleted()) {
+			if (m_layerResources[i].m_textureSet != 0) {
+				delete m_layerResources[i].m_textureSet;
+				m_layerResources[i].m_textureSet = 0;
+			}
+
+			m_layerResources[i].m_textureSet = new (getStage(), "cflat_runtime2.cpp", 0x335) CTextureSet;
+			m_layerResources[i].m_textureSet->Create(
+				File.GetBuffer(),
+				GET_CHARA_ALLOC_STAGE_S(m_layerResources[i].m_allocStage, Game.GetMemoryStage()),
+				0, 0, 0, 0);
+
+			m_layerResources[i].m_fileHandle->Close();
+			m_layerResources[i].m_fileHandle = 0;
+		}
+	}
+
+	u16 button = Pad.GetDebugButtonDown(1);
+
+	if (((button & 0x400) != 0) && (m_saveSceneEnabled != 0)) {
+		m_saveSceneEnabled = 0;
+	}
+
+	if (m_saveSceneEnabled != 0) {
+		Graphic.Printf(2, 3, "SAVE SCENE");
+
+		u32* saveData = new (getStage(), "cflat_runtime2.cpp", 0x36F) u32[0x3FF];
+
+		struct CCam {
+			Vec pos;
+			Vec ref;
+			float fov;
+			float zRotate;
+		};
+		struct CObj {
+			unsigned long id;
+			Vec pos;
+			float rotY;
+			float unk;
+			float radius;
+		};
+
+		CCam cam;
+		cam.pos.x = Util.ConvertEndianF4(CameraPcs.GetPosition()->x);
+		cam.pos.y = Util.ConvertEndianF4(CameraPcs.GetPosition()->y);
+		cam.pos.z = Util.ConvertEndianF4(CameraPcs.GetPosition()->z);
+		cam.ref.x = Util.ConvertEndianF4(CameraPcs.GetRefPosition()->x);
+		cam.ref.y = Util.ConvertEndianF4(CameraPcs.GetRefPosition()->y);
+		cam.ref.z = Util.ConvertEndianF4(CameraPcs.GetRefPosition()->z);
+		cam.fov = Util.ConvertEndianF4(CameraPcs.GetFov());
+		cam.zRotate = Util.ConvertEndianF4((180.0f * CameraPcs.GetZRotate()) / 3.1415927f);
+		*reinterpret_cast<CCam*>(saveData) = cam;
+
+		CObj* objData = reinterpret_cast<CObj*>(saveData + 8);
+		CObj obj;
+
+		for (CGObject* object = CFlat.FindGObjFirst(); object != 0; object = CFlat.FindGObjNext(object)) {
+			if (object->m_charaModelHandle == 0) {
+				continue;
+			}
+
+			obj.id = Util.ConvertEndian4(object->m_particleId);
+
+			Vec pos = object->m_worldPosition;
+			if (object->m_weaponNodeFlagBits.m_attached != 0) {
+				PSVECAdd(&pos, &object->m_attachOwner->m_worldPosition, &pos);
+			}
+
+			obj.pos.x = Util.ConvertEndianF4(pos.x);
+			obj.pos.y = Util.ConvertEndianF4(pos.y);
+			obj.pos.z = Util.ConvertEndianF4(pos.z);
+			obj.rotY = Util.ConvertEndianF4(object->m_rotBaseY);
+			obj.unk = Util.ConvertEndianF4(object->unk_0x188);
+			obj.radius = Util.ConvertEndianF4(object->m_bodyEllipsoidRadius);
+			*objData = obj;
+			objData++;
+		}
+
+		obj.id = Util.ConvertEndian4(0xFFFFFFFF);
+		*objData = obj;
+		delete[] saveData;
+	}
+
+	((CFlatRuntime2*)runtime)->m_debugDrawCCCount = 0;
+	memset(&m_moveTime, 0, sizeof(m_moveTime) + sizeof(m_bgCollisionTime) + sizeof(m_objectCollisionTime) +
+		sizeof(m_updateTime) + sizeof(m_hitTime));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006B7B8
+ * PAL Size: 2124b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::Draw()
+{
+	CFont* font = MenuPcs.GetFont22();
+	font->SetScale(0.65f);
+	font->SetShadow(1);
+	font->SetMargin(1.0f);
+	font->SetZMode(0, 0);
+	font->DrawInit();
+	font->SetTlut(7);
+	font->SetColor(CColor(0xFF, 0xFF, 0xFF, 0xFF));
+
+	for (CGObject* object = FindGObjFirst(); object != 0; object = FindGObjNext(object)) {
+		object->DrawDebug(font);
+	}
+
+	font->SetZMode(0, 0);
+	font->SetPosZ(0.0f);
+	Mtx44 projection;
+	CameraPcs.GetProjectionMatrix(projection);
+	GXSetProjection(projection, GX_PERSPECTIVE);
+
+	font = MenuPcs.GetFont22();
+	font->SetScale(0.85f);
+	font->SetShadow(1);
+	font->SetMargin(1.0f);
+	font->SetZMode(1, 1);
+	font->DrawInit();
+
+#if TARGET_PC
+	// widescreen: the names are placed with the game's own 4:3 projection (itemobj.cpp's
+	// 320 * x / w + 320), so they sit over their objects in the centred 4:3's scale
+	const int p5Was = port_p5_ws_2d(2);
+	for (CGItemObj* item = FindGItemObjFirst(); item != 0; item = FindGItemObjNext(item)) {
+		item->DrawOmoideName(font);
+	}
+	port_p5_ws_2d(p5Was);
+#else
+	for (CGItemObj* item = FindGItemObjFirst(); item != 0; item = FindGItemObjNext(item)) {
+		item->DrawOmoideName(font);
+	}
+#endif /* TARGET_PC */
+
+	font->SetZMode(0, 0);
+	font->SetPosZ(0.0f);
+	Mtx44 projection2;
+	CameraPcs.GetProjectionMatrix(projection2);
+	GXSetProjection(projection2, GX_PERSPECTIVE);
+
+	Mtx cameraMtx;
+	CameraPcs.GetViewMatrix(cameraMtx);
+
+	_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)5, (_GXLogicOp)1);
+	GXSetZCompLoc(GX_FALSE);
+	_GXSetAlphaCompare((_GXCompare)6, 1, (_GXAlphaOp)0, (_GXCompare)7, 0);
+	GXSetZMode(GX_TRUE, (_GXCompare)3, GX_TRUE);
+	GXSetCullMode(GX_CULL_FRONT);
+	GXSetNumTevStages(1);
+	_GXSetTevOp((_GXTevStageID)0, (_GXTevMode)4);
+	_GXSetTevOrder((_GXTevStageID)0, (_GXTexCoordID)0xFF, (_GXTexMapID)0xFF, (_GXChannelID)4);
+	GXSetNumChans(1);
+	GXSetChanCtrl(GX_COLOR0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+	GXSetChanCtrl(
+		GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+	GXClearVtxDesc();
+	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+
+	if ((m_debugFlags & CFlatRuntimeDebugFlag_ParticleLines) != 0) {
+		GXColor lineColor;
+		lineColor.r = 0xFF;
+		lineColor.g = 0x80;
+		lineColor.b = 0x80;
+		lineColor.a = 0xFF;
+		GXSetChanMatColor(GX_COLOR0A0, lineColor);
+		GXLoadPosMtxImm(cameraMtx, GX_PNMTX0);
+
+		for (u32 i = 0; i < 0x10; i++) {
+			m_debugLines[i].Draw();
+		}
+	}
+
+	if ((((m_debugFlags & CFlatRuntimeDebugFlag_ParticleHitSpheres) != 0)
+			|| ((DbgMenuPcs.GetDbgFlag() & 0x80) != 0))
+		&& m_debugDrawCCCount != 0) {
+		GXColor greenColor;
+		greenColor.r = 0x80;
+		greenColor.g = 0xFF;
+		greenColor.b = 0x80;
+		greenColor.a = 0xFF;
+		GXColor blueColor;
+		blueColor.r = 0x80;
+		blueColor.g = 0x80;
+		blueColor.b = 0xFF;
+		blueColor.a = 0xFF;
+		GXColor redColor;
+		redColor.r = 0xFF;
+		redColor.g = 0x00;
+		redColor.b = 0x00;
+		redColor.a = 0xFF;
+		float z = 0.0f;
+		float ringVerts[24];
+		float* verts;
+
+		CDebugDrawCC* entry = m_debugDrawCCEntries;
+		for (int i = 0; i < m_debugDrawCCCount; i++, entry++) {
+			int k;
+			GXColor* drawColor;
+			if (entry->m_flagBits.m_bit6 != 0) {
+				drawColor = &redColor;
+			} else {
+				drawColor = &greenColor;
+				if (entry->m_flagBits.m_bit7 != 0) {
+					drawColor = &blueColor;
+				}
+			}
+			GXSetChanMatColor(GX_COLOR0A0, *drawColor);
+
+			float length = PSVECMag(&entry->m_to);
+
+			Mtx orientMtx;
+			PSMTXIdentity(orientMtx);
+			Vec up = {0.0f, 0.0f, 1.0f};
+			PSVECNormalize(&entry->m_to, &entry->m_to);
+
+			const float dot = PSVECDotProduct(&up, &entry->m_to);
+			if (dot < 0.99999f) {
+				if (dot < -0.99999f) {
+					length = -length;
+				} else {
+					float angle = acosf(dot);
+					Vec axis;
+					PSVECCrossProduct(&entry->m_to, &up, &axis);
+					PSMTXRotAxisRad(orientMtx, &axis, -angle);
+				}
+			}
+
+			orientMtx[0][3] = entry->m_from.x;
+			orientMtx[1][3] = entry->m_from.y;
+			orientMtx[2][3] = entry->m_from.z;
+			PSMTXConcat(cameraMtx, orientMtx, orientMtx);
+			GXLoadPosMtxImm(orientMtx, GX_PNMTX0);
+
+			GXBegin((GXPrimitive)0xA8, GX_VTXFMT0, 0x20);
+			int j;
+			float* vtx;
+			verts = ringVerts;
+			for (j = 0, vtx = verts; j < 8; j++) {
+				const float angle = 0.7853982f * static_cast<float>(j);
+				vtx[0] = entry->m_radius * sinf(angle);
+				vtx[1] = entry->m_radius * cosf(angle);
+				vtx[2] = length;
+				if (entry->m_flagBits.m_bit7 != 0) {
+#if TARGET_PC
+					// d: Aurora has no write-gather pipe at 0xCC008000; the same three f32
+					// (POS f32 x3, GX_VTXFMT0 here) as a GX vertex call.
+					GXPosition3f32(vtx[0], vtx[1], z);
+#else
+					GXWGFifo.f32 = vtx[0];
+					GXWGFifo.f32 = vtx[1];
+					GXWGFifo.f32 = z;
+#endif
+				} else {
+					GXPosition3f32(z, z, z);
+				}
+				GXPosition3f32(vtx[0], vtx[1], vtx[2]);
+				vtx += 3;
+			}
+
+			for (k = 0, vtx = verts; k < 8; k++) {
+				const float angle = 0.7853982f * static_cast<float>(k);
+				vtx[0] = entry->m_radius * sinf(angle);
+				vtx[1] = entry->m_radius * cosf(angle);
+				vtx[2] = length;
+#if TARGET_PC
+				// d: the same six f32 (two POS f32 x3 vertices) as GX vertex calls.
+				GXPosition3f32(vtx[0], vtx[1], vtx[2]);
+				const int next = (k + 1) & 7;
+				GXPosition3f32(ringVerts[next * 3], ringVerts[next * 3 + 1], ringVerts[next * 3 + 2]);
+#else
+				GXWGFifo.f32 = vtx[0];
+				GXWGFifo.f32 = vtx[1];
+				GXWGFifo.f32 = vtx[2];
+				const int next = (k + 1) & 7;
+				GXWGFifo.f32 = ringVerts[next * 3];
+				GXWGFifo.f32 = ringVerts[next * 3 + 1];
+				GXWGFifo.f32 = ringVerts[next * 3 + 2];
+#endif
+				vtx += 3;
+			}
+#if TARGET_PC
+			GXEnd(); // Aurora closes the draw here (empty on the console)
+#endif
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006B688
+ * PAL Size: 304b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::AddDebugDrawCC(Vec* from, Vec* to, float radius, int bit7, int bit6)
+{
+	if (static_cast<unsigned int>(m_debugDrawCCCount) < 0x10U) {
+		m_debugDrawCCEntries[m_debugDrawCCCount].m_from = *from;
+		m_debugDrawCCEntries[m_debugDrawCCCount].m_to = *to;
+
+		m_debugDrawCCEntries[m_debugDrawCCCount].m_flagBits.m_bit7 = bit7;
+		m_debugDrawCCEntries[m_debugDrawCCCount].m_flagBits.m_bit6 = bit6;
+
+		m_debugDrawCCEntries[m_debugDrawCCCount++].m_radius = radius;
+		return;
+	}
+
+	static int frame = 0;
+	if (frame != static_cast<int>(System.GetCounter())) {
+		printf("CFlatRuntime2.AddDebugDrawCC: " "視線チェックデバッグ表示をこれ以上追加できません。\n");
+		frame = System.GetCounter();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006B1DC
+ * PAL Size: 1196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime2::CcClass2D(int flags, int classMask, Vec* center, float angle, float radius, int maxCount, CGObject** objects)
+{
+	const float radiusSq = radius * radius;
+	int count = 0;
+
+	CGObject* object = CFlat.FindGObjFirst();
+
+	while (object != 0) {
+		if (((object->m_attrFlags & static_cast<unsigned int>(classMask)) != 0) &&
+		    (((flags & 1) == 0) ||
+		     ((object->m_scriptHandle != 0) &&
+		      (object->m_scriptHandle->m_hp != 0)))) {
+			if ((object->m_worldPosition.x != center->x) || (object->m_worldPosition.z != center->z)) {
+				if ((center->x - radius <= object->m_worldPosition.x) &&
+				    (center->z - radius <= object->m_worldPosition.z) &&
+				    (center->x + radius >= object->m_worldPosition.x) &&
+				    (center->z + radius >= object->m_worldPosition.z)) {
+					Vec offset;
+					PSVECSubtract(&object->m_worldPosition, center, &offset);
+					offset.y = 0.0f;
+
+					const float distanceSq = PSVECSquareMag(&offset);
+					if ((0.0f < distanceSq) && (distanceSq < radiusSq)) {
+						const float distance = sqrtf(distanceSq);
+						if (distance < radius) {
+							if ((flags & 2) != 0) {
+								Vec facing;
+								PSVECScale(&offset, &offset, 1.0f / distance);
+								facing.x = sin(angle);
+								facing.y = 0.0f;
+								facing.z = cos(angle);
+								if (PSVECDotProduct(&offset, &facing) <= 0.0f) {
+									goto advance;
+								}
+							}
+
+							if ((flags & 4) != 0) {
+								objects[count] = object;
+								count = count + 1;
+								if (count == maxCount) {
+									goto done;
+								}
+							} else {
+								int insertIndex = 0;
+								for (; insertIndex < count; insertIndex++) {
+									if (distance < *reinterpret_cast<float*>(&objects[insertIndex]->m_0x44)) {
+										break;
+									}
+								}
+
+								const int endIndex = (count < (maxCount - 1)) ? (maxCount - 1) : count;
+								for (int i = endIndex; i > insertIndex; i--) {
+									objects[i] = objects[i - 1];
+								}
+
+								*reinterpret_cast<float*>(&object->m_0x44) = distance;
+								objects[insertIndex] = object;
+								count = (count + 1 < maxCount) ? (count + 1) : maxCount;
+							}
+						}
+					}
+				}
+			}
+		}
+
+	advance:
+		object = CFlat.FindGObjNext(object);
+	}
+
+done:
+	return count;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006B068
+ * PAL Size: 372b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::loadLayer(int layerNo, char* fileName)
+{
+	if (m_layerResources[layerNo].m_textureSet != 0) {
+		delete m_layerResources[layerNo].m_textureSet;
+		m_layerResources[layerNo].m_textureSet = 0;
+	}
+
+	char path[0x104];
+#ifdef VERSION_GCCJGC
+	sprintf(path, "dvd/%s.tex", fileName);
+#else
+	sprintf(path, "dvd/%s%s.tex", Game.GetLangString(), fileName);
+#endif
+
+	CFile::CHandle* fileHandle = File.Open(path, 0, CFile::PRI_LOW);
+	if (fileHandle != 0) {
+		fileHandle->Read();
+		fileHandle->SyncCompleted();
+
+		m_layerResources[layerNo].m_textureSet = new (getStage(), "cflat_runtime2.cpp", 0x4F4) CTextureSet;
+		m_layerResources[layerNo].m_textureSet->Create(
+			File.GetBuffer(),
+			GET_CHARA_ALLOC_STAGE_S(CharaPcs.GetCharaAllocStage(), Game.GetMemoryStage()),
+			0, 0, 0, 0);
+
+		fileHandle->Close();
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+unsigned int CFlatRuntime2::isLoadLayerASyncCompleted(int layerNo)
+{
+	return (m_layerResources[layerNo].m_fileHandle == 0) ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006AF5C
+ * PAL Size: 244b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::loadLayerASync(int layerNo, char* fileName)
+{
+	if (m_layerResources[layerNo].m_fileHandle != 0) {
+		m_layerResources[layerNo].m_fileHandle->Close();
+		m_layerResources[layerNo].m_fileHandle = 0;
+	}
+
+	if (m_layerResources[layerNo].m_textureSet != 0) {
+		delete m_layerResources[layerNo].m_textureSet;
+		m_layerResources[layerNo].m_textureSet = 0;
+	}
+
+	char path[0xF4];
+#ifdef VERSION_GCCJGC
+	sprintf(path, "dvd/%s.tex", fileName);
+#else
+	sprintf(path, "dvd/%s%s.tex", Game.GetLangString(), fileName);
+#endif
+
+	m_layerResources[layerNo].m_fileHandle = File.Open(path, 0, CFile::PRI_LOW);
+	if (m_layerResources[layerNo].m_fileHandle != 0) {
+		m_layerResources[layerNo].m_fileHandle->ReadASync();
+	}
+
+	m_layerResources[layerNo].m_allocStage = CharaPcs.GetCharaAllocStage();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A764
+ * PAL Size: 2040b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::drawLayer(
+	int layerNo, char* textureName, int x, int y, int width, int height, int texU, int texV, float scaleX,
+	float scaleY, _GXColor* color, int flags)
+{
+	if (m_layerResources[layerNo].m_textureSet == 0) {
+		return;
+	}
+
+	int u1;
+	int textureIndex = m_layerResources[layerNo].m_textureSet->Find(textureName);
+	if (textureIndex >= 0) {
+
+	CTexture* texture = m_layerResources[layerNo].m_textureSet->GetTexture(static_cast<unsigned long>(textureIndex));
+
+	GXSetNumChans(1);
+	GXSetChanCtrl(
+		GX_COLOR0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+	GXSetChanCtrl(GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+	GXSetChanMatColor(GX_COLOR0A0, *color);
+
+	Mtx texMtx;
+	Mtx44 ortho;
+	Mtx identity;
+	C_MTXOrtho(ortho, 0.0f, 448.0f, 0.0f, 640.0f, 0.0f, -100.0f);
+	GXSetProjection(ortho, GX_ORTHOGRAPHIC);
+
+	PSMTXIdentity(identity);
+	GXLoadPosMtxImm(identity, GX_PNMTX0);
+	GXSetCurrentMtx(GX_PNMTX0);
+
+	const int blendMode = (flags >> 1) & 2;
+	if (blendMode == 1) {
+		_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)1, (_GXLogicOp)5);
+	} else if (blendMode == 2) {
+		_GXSetBlendMode((_GXBlendMode)3, (_GXBlendFactor)4, (_GXBlendFactor)1, (_GXLogicOp)5);
+	} else {
+		_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)5, (_GXLogicOp)1);
+	}
+
+	GXSetZMode(GX_FALSE, (_GXCompare)7, GX_FALSE);
+	PSMTXIdentity(identity);
+	GXLoadPosMtxImm(identity, GX_PNMTX0);
+	GXSetCullMode(GX_CULL_NONE);
+
+	TextureMan.SetTexture(GX_TEXMAP0, texture);
+
+	const float texW = static_cast<float>(texture->GetWidth());
+	const float texH = static_cast<float>(texture->GetHeight());
+	PSMTXScale(texMtx, 1.0f / texW, 1.0f / texH, 1.0f);
+	GXLoadTexMtxImm(texMtx, GX_TEXMTX0, GX_MTX2x4);
+	GXSetNumTexGens(1);
+	GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX0);
+
+	GXClearVtxDesc();
+	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_S16, 0);
+	int tevStage = TextureMan.SetTextureTev(texture);
+
+	scaleX = static_cast<float>(width) * scaleX;
+	scaleY = static_cast<float>(height) * scaleY;
+	u1 = texU + width;
+	int v1 = texV + height;
+	float fx = static_cast<float>(x);
+	const float x0 = fx - (((flags & 1) != 0) ? 0.5f * scaleX : 0.0f);
+	float fy = static_cast<float>(y);
+	const float y0 = fy - (((flags & 1) != 0) ? 0.5f * scaleY : 0.0f);
+	const float x1 = x0 + scaleX;
+	const float y1 = y0 + scaleY;
+	float z = 0.0f;
+
+#if TARGET_PC
+	// widescreen (port/p5/picture.cpp): a script's 2D layer (a title, a picture) keeps its shape in
+	// the centred 4:3; one over the whole 640x448 screen spans the widened picture, and so does a band from edge
+	// to edge stretched from a narrow texture ("Prepare your command lists": 8 texels over 640, no shape to keep)
+	const bool p5Wide = x0 <= 0.0f && x1 >= 640.0f;
+	const bool p5Band = static_cast<float>(u1 - texU) * 8.0f <= x1 - x0;
+	const int p5Was = port_p5_ws_2d(p5Wide && ((y0 <= 0.0f && y1 >= 448.0f) || p5Band) ? 1 : 2);
+#endif /* TARGET_PC */
+	if (blendMode != 3) {
+		GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+		GXPosition3f32(x0, y0, z);
+		GXTexCoord2s16(texU, texV);
+
+		GXPosition3f32(x1, y0, z);
+		GXTexCoord2s16(u1, texV);
+
+		GXPosition3f32(x1, y1, z);
+		GXTexCoord2s16(u1, v1);
+
+		GXPosition3f32(x0, y1, z);
+		GXTexCoord2s16(texU, v1);
+	} else {
+		GXSetNumTexGens(2);
+		GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY);
+		GXClearVtxDesc();
+		GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+		GXSetVtxDesc(GX_VA_TEX0, GX_DIRECT);
+		GXSetVtxDesc(GX_VA_TEX1, GX_DIRECT);
+		GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+		GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_S16, 0);
+		GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX1, GX_TEX_ST, GX_S16, 1);
+		GXSetNumTevStages(static_cast<u8>(tevStage + 1));
+		_GXSetTevOrder(
+			(_GXTevStageID)tevStage, (_GXTexCoordID)GX_TEXCOORD1, (_GXTexMapID)GX_TEXMAP1, (_GXChannelID)0xFF);
+		_GXSetTevColorIn((_GXTevStageID)tevStage, (_GXTevColorArg)0xF, (_GXTevColorArg)8, (_GXTevColorArg)0, (_GXTevColorArg)0xF);
+		_GXSetTevColorOp((_GXTevStageID)tevStage, (_GXTevOp)0, (_GXTevBias)0, (_GXTevScale)2, 1, (_GXTevRegID)0);
+		_GXSetTevAlphaIn((_GXTevStageID)tevStage, (_GXTevAlphaArg)7, (_GXTevAlphaArg)4, (_GXTevAlphaArg)0, (_GXTevAlphaArg)7);
+		_GXSetTevAlphaOp((_GXTevStageID)tevStage, (_GXTevOp)0, (_GXTevBias)0, (_GXTevScale)0, 1, (_GXTevRegID)0);
+
+		for (int quad = 0; quad < 4; quad++) {
+			CColor colors[2];
+
+			int rectW = static_cast<int>(scaleX / 2.0f);
+			int rectH = static_cast<int>(scaleY / 2.0f);
+
+			float bx;
+			if ((quad & 1) != 0) {
+				bx = x0 + static_cast<float>(rectW);
+			} else {
+				bx = x0;
+			}
+			int rectX = static_cast<int>(bx);
+			float by;
+			if ((quad & 2) != 0) {
+				by = y0 + static_cast<float>(rectH);
+			} else {
+				by = y0;
+			}
+			int rectY = static_cast<int>(by);
+
+			if ((quad & 1) != 0) {
+				width = texU + rectW;
+			} else {
+				width = texU;
+			}
+			if ((quad & 2) != 0) {
+				height = texV + rectH;
+			} else {
+				height = texV;
+			}
+
+			_GXTexObj* backTex = Graphic.GetBackBufferRect(rectX, rectY, rectW, rectH, 0);
+			GXLoadTexObj(backTex, GX_TEXMAP1);
+
+			GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+
+			GXPosition3f32(static_cast<float>(rectX), static_cast<float>(rectY), z);
+			GXTexCoord2s16(width, height);
+			GXTexCoord2s16(0, 0);
+
+			GXPosition3f32(static_cast<float>(rectX + rectW), static_cast<float>(rectY), z);
+			GXTexCoord2s16(width + rectW, height);
+			GXTexCoord2s16(2, 0);
+
+			GXPosition3f32(static_cast<float>(rectX + rectW), static_cast<float>(rectY + rectH), z);
+			GXTexCoord2s16(width + rectW, height + rectH);
+			GXTexCoord2s16(2, 2);
+
+			GXPosition3f32(static_cast<float>(rectX), static_cast<float>(rectY + rectH), z);
+			GXTexCoord2s16(width, height + rectH);
+			GXTexCoord2s16(0, 2);
+		}
+	}
+
+#if TARGET_PC
+	port_p5_ws_2d(p5Was);
+#endif /* TARGET_PC */
+	CameraPcs.GetProjectionMatrix(ortho);
+	GXSetProjection(ortho, GX_PERSPECTIVE);
+
+	} else {
+		if (System.GetErrorLevel() >= 2U) {
+			System.Printf("layer\x82\xaa\x82\xa0\x82\xe8\x82\xdc\x82\xb9\x82\xf1\x81\x42%s\n", textureName);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A53C
+ * PAL Size: 552b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::PutParticle(int workNo, Vec& pos, float scale)
+{
+	ResetParticleWork(workNo, 0);
+	SetParticleWorkPos(pos, 0.0f);
+	SetParticleWorkScale(scale);
+	PutParticleWork();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A500
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime2::PutParticleWork()
+{
+	return PartMng.pppCreate(
+		m_particleWorkNoHi, m_particleWorkNoLo,
+		&m_particleWork, 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A350
+ * PAL Size: 432b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::ResetParticleWork(int workNo, int arg)
+{
+#if TARGET_PC
+	// P-W1: the temporary's padding and the members its constructors leave unset
+	// (m_reserved, the hit ids) were copied in as host stack bytes, which depend on what ran on the stack
+	// before (measured: mp2_apart, split_camera=on vs off, CFlat + 0x1c34 from tick 5,018): zeroed, then
+	// the constructors' values
+	memset(&m_particleWork, 0, sizeof(m_particleWork));
+	m_particleWork.m_paramC = 1.0f;
+	m_particleWork.m_paramD = 1.0f;
+	m_particleWork.m_soundEffectParams.Init();
+#else
+	m_particleWork = PPPCREATEPARAM();
+#endif /* TARGET_PC */
+
+	m_particleWork.m_enable = 1;
+	m_particleWorkNoHi = workNo >> 8;
+	m_particleWork.m_paramA = arg;
+	m_particleWorkNoLo = static_cast<unsigned int>(workNo) & 0xFF;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A33C
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkNo(int workNo)
+{
+	m_particleWorkNoHi = workNo >> 8;
+	m_particleWorkNoLo = static_cast<unsigned int>(workNo) & 0xFF;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A2FC
+ * PAL Size: 64b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkPos(Vec& vec, float angle)
+{
+	m_particleWorkPos = vec;
+	m_particleWorkRotation.y = 180.0f * angle / 3.1415927f;
+	m_particleWork.m_positionOffsetPtr = &m_particleWorkPos;
+	m_particleWork.m_rotationPtr = &m_particleWorkRotation;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A2D8
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkTarget(Vec& vec)
+{
+	m_particleWorkTarget = vec;
+	m_particleWork.m_extraPositionPtr = &m_particleWorkTarget;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A210
+ * PAL Size: 200b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkVector(float angle1, float angle2)
+{
+	m_particleWorkTarget.x = sinf(angle1) * cosf(angle2) + m_particleWorkPos.x;
+	m_particleWorkTarget.y = m_particleWorkPos.y + sinf(angle2);
+	m_particleWorkTarget.z = cosf(angle1) * cosf(angle2) + m_particleWorkPos.z;
+	m_particleWork.m_extraPositionPtr = &m_particleWorkTarget;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1F8
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkScale(float scale)
+{
+	m_particleWorkScale.z = scale;
+	m_particleWorkScale.y = scale;
+	m_particleWorkScale.x = scale;
+	m_particleWork.m_scalePtr = &m_particleWorkScale;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1E8
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkCol(int color0, int color1, float lerp)
+{
+	m_particleWork.m_objectHitMask = color0;
+	m_particleWork.m_cylinderAttribute = color1;
+	m_particleWork.m_paramD = lerp;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1E0
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkTrace(CFlatRuntime::CObject* object)
+{
+	m_particleWork.m_lookTargetPtr = static_cast<CGObject*>(object);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1D8
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkSpeed(float speed)
+{
+	m_particleWork.m_paramC = speed;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1D0
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkBind(CFlatRuntime::CObject* object)
+{
+	m_particleWork.m_bindObject = static_cast<CGObject*>(object);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1B0
+ * PAL Size: 32b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkParam(int paramNo, CFlatRuntime::CObject* object)
+{
+	m_particleWork.m_hitParams.m_particleIndex = paramNo;
+	m_particleWork.m_hitParams.m_classId = (object != 0) ? object->m_particleId : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A1A0
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SetParticleWorkSe(int seNo, int seKind, int seParam)
+{
+	m_particleWork.m_soundEffectParams.m_soundEffectSlot = seNo;
+	m_particleWork.m_soundEffectParams.m_soundEffectKind = static_cast<u8>(seKind);
+	m_particleWork.m_soundEffectParams.m_soundEffectStartFrame = seParam;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+int CFlatRuntime2::GetFreeParticleSlot()
+{
+	return PartMng.pppGetFreeSlot();
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::EndParticleSlot(int slotNo, int forceEnd)
+{
+	if (slotNo != 0) {
+		PartMng.pppEndSlot(slotNo, forceEnd);
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::EndParticle(CCharaPcs::CHandle* handle)
+{
+	if (handle != 0) {
+		PartMng.pppEndCHandle(handle);
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::DeleteParticleSlot(int slotNo, int forceDelete)
+{
+	if (slotNo != 0) {
+		PartMng.pppDeleteSlot(slotNo, forceDelete);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A08C
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::IgnoreParticle(int slotNo, CFlatRuntime::CObject* object)
+{
+	PPPIFPARAM* ifDt = PartMng.pppGetIfDt(slotNo);
+	if (ifDt->m_hitObjectCount < 0x10) {
+		ifDt->m_hitObjectIds[ifDt->m_hitObjectCount++] = object->m_particleId;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006A05C
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::initAllFinished()
+{
+	memset(&CGPartyObj::m_ghostWork, 0, sizeof(CGPartyObj::m_ghostWork));
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CFlatRuntime2::reqFinished(int reqNo, CFlatRuntime::CObject* object)
+{
+	if (reqNo == 0xF) {
+		reinterpret_cast<CGBaseObj*>(object)->InitFinished();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006FAE8
+ * PAL Size: 640b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::SysControl(int controlNo, int controlValue)
+{
+	const u8 value8 = static_cast<u8>(controlValue);
+
+	switch (controlNo) {
+	case 0:
+		CFlat.m_gameFlagBits.m_flagBit7 = controlValue;
+		break;
+
+	case 2:
+		CFlat.m_gameFlagBits.m_flagBit3 = controlValue;
+		break;
+
+	case 3:
+		CFlat.m_bossState = controlValue;
+		break;
+
+	case 5:
+		CFlat.m_bossSubState = controlValue;
+		break;
+
+	case 4:
+		Game.m_gameWork.m_radarType = static_cast<unsigned char>(controlValue);
+		break;
+
+	case 6:
+	case 7:
+	case 8:
+	case 0xC:
+	case 0xD:
+	case 0xF:
+	case 0x10:
+	case 0x11:
+	case 0x15:
+	case 0x16: {
+		for (int i = 0; i < 0x40; i++) {
+			CGMonObj* mon = reinterpret_cast<CGMonObj*>(Game.m_monObjects[i]);
+			if ((mon != 0) &&
+			    ((controlValue == 0) || ((mon->m_controlMask & static_cast<unsigned int>(controlValue)) != 0))) {
+				mon->sysControl(controlNo);
+			}
+		}
+		break;
+	}
+
+	case 9:
+		MenuPcs.ClrBattleItem();
+		break;
+
+	case 0x14:
+		Chara.TimeMogFur();
+		break;
+
+	case 0xA:
+		CFlat.m_gameFlagBits.m_flagBit4 = controlValue;
+		break;
+
+	case 0xB:
+		CFlat.m_gameFlagBits.m_flagBit5 = controlValue;
+		break;
+
+	case 0xE:
+		CFlat.m_gameFlagBits.m_flagBit1 = controlValue;
+		Chara.ChangeMogMode(controlValue);
+		break;
+
+	case 0x12:
+		CFlat.m_gameFlagBits.m_flagBit0 = controlValue;
+		break;
+
+	case 0x13: {
+#if TARGET_PC
+		for (int i = 0; i < port_max_players(); i++) {
+			CGPartyObj* party = PortPartyObj(i);
+#else
+		for (int i = 0; i < kFlatPartyObjCount; i++) {
+			CGPartyObj* party = Game.m_partyObjArr[i];
+#endif /* TARGET_PC */
+			if (party != 0) {
+				party->sysControl(controlNo, controlValue);
+			}
+		}
+		break;
+	}
+
+	case 0x17:
+		Pad.SetAnalogDepth(controlValue);
+		break;
+
+	case 0x18:
+		Game.LoadLogoWaitingData();
+		break;
+
+#ifndef VERSION_GCCJGC
+	case 0x19: {
+#if TARGET_PC
+		for (int i = 0; i < port_max_players(); i++) {
+			CGPartyObj* party = PortPartyObj(i);
+#else
+		for (int i = 0; i < kFlatPartyObjCount; i++) {
+			CGPartyObj* party = Game.m_partyObjArr[i];
+#endif /* TARGET_PC */
+			if (party != 0) {
+				party->damageDelete();
+			}
+		}
+
+		for (int i = 0; i < kFlatMonObjCount; i++) {
+			CGMonObj* mon = reinterpret_cast<CGMonObj*>(Game.m_monObjects[i]);
+			if (mon != 0) {
+				mon->damageDelete();
+			}
+		}
+		break;
+	}
+
+	case 0x1A:
+		PartMng.pppDumpMngSt();
+		break;
+#endif
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80069D7C
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CFlatRuntime2::GetSysControl(int controlNo)
+{
+	switch (controlNo) {
+	case 3:
+		return CFlat.m_bossState;
+	default:
+		return 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80069D20
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::resetSpawnBit(int spawnBit)
+{
+	if (spawnBit == -1) {
+		memset(m_spawnBits, 0, sizeof(m_spawnBits));
+		return;
+	}
+
+	if (spawnBit < 0) {
+		return;
+	}
+
+	if (spawnBit <= 8) {
+		m_spawnBits[spawnBit] = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006F88C
+ * PAL Size: 476b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::resetChangeScript()
+{
+	m_initAllFinishedFlag = 0;
+	m_padInputDisableMask = 0;
+	m_centerState = 0;
+	for (int i = 0; i < 16; i++) {
+		m_debugLines[i].pointCount = 0;
+	}
+
+	for (int i = 0; i < 32; i++) {
+		m_mapObjectInfo[i].m_drawFlag = 0;
+		m_mapObjectInfo[i].m_type = -1;
+	}
+
+	m_workAssignIndex = 0;
+	m_partyAssignIndex = 0;
+	m_cameraScriptTargetMode = 0;
+	m_gameFlagBits.m_flagBit7 = 1;
+	m_gameFlagBits.m_flagBit5 = 0;
+	m_gameFlagBits.m_flagBit4 = 0;
+	m_bossState = 0;
+	m_bossSubState = 0;
+	memset(m_partyTraceParticleSlot, 0, sizeof(m_partyTraceParticleSlot) + sizeof(m_itemTraceParticleSlot));
+	memset(CGMonObj::m_boss, 0, sizeof(CGMonObj::m_boss));
+	m_gameFlagBits.m_flagBit1 = 0;
+	m_gameFlagBits.m_flagBit3 = 0;
+	m_gameFlagBits.m_flagBit0 = 0;
+	Pad.ResetAnalogDepth();
+	GraphicPcs.m_screenFade[1].m_mode = 0;
+	CameraPcs.SetShadowAuto(1);
+	AStar.reset();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8006F850
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::ResetNewGame()
+{
+	resetChangeScript();
+	resetSpawnBit(-1);
+}

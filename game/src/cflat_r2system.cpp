@@ -1,0 +1,3788 @@
+#include "ffcc/ptrarray.h"
+#include "ffcc/cflat_r2system.h"
+#include "ffcc/astar.h"
+#include "ffcc/linkage.h"
+#include "ffcc/color.h"
+#include "ffcc/file.h"
+#include "ffcc/fontman.h"
+#include "ffcc/game.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/itemobj.h"
+#include "ffcc/joybus.h"
+#include "ffcc/joybusconst.h"
+#include "ffcc/cardconst.h"
+#include "ffcc/line.h"
+#include "ffcc/math.h"
+#include "ffcc/map.h"
+#include "ffcc/maphit.h"
+#include "ffcc/memorycard.h"
+#include "ffcc/mes.h"
+#include "ffcc/mesmenu.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/p_dbgmenu.h"
+#include "ffcc/p_gba.h"
+#include "ffcc/p_graphic.h"
+#include "ffcc/p_map.h"
+#include "ffcc/p_menu.h"
+#include "ffcc/p_minigame.h"
+#include "ffcc/pad.h"
+#include "ffcc/partyobj.h"
+#include "ffcc/partMng.h"
+#include "ffcc/p_tina.h"
+#include "ffcc/sound.h"
+#include "ffcc/USBStreamData.h"
+#include "ffcc/util.h"
+#include "ffcc/vector.h"
+#include "ffcc/wind.h"
+#include "ffcc/wm_menu.h"
+#include <dolphin/os.h>
+#include <math.h>
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+
+namespace std {
+float sinf(float x);
+float cosf(float x);
+float atan2(float y, float x);
+float fmodf(float x, float y);
+}
+
+
+
+extern const float kCFlatPadStickZero = 0.0f;
+#if TARGET_PC
+#include "../../port/dm/console_wild.h"
+extern "C" void port_oob_index(const char* site, long long index);   // port/runtime: status oob_indices
+extern "C" void port_change_map_redirect(int* mapId, int* mapVariant);   // port/runtime: FFCC_CHANGE_MAP
+// port/p7/seats_vm.cpp: wmBackupParams[4..7] as the reserved system values -0x20000 - 0..3
+// (only with max_players 8: cflat_runtime.cpp's sysref gives them; nothing reaches them at 4)
+extern "C" s32* port_wm_backup_seat(int seat);
+// layer S2 (tools/p7/players_s2.py): the widened scripts' seat count, the reserved system value
+// -0x20010 (read only): 8 while players 5-8 can exist (max_players 8 and the second JoyBus), else 4.
+// No disc script reads it; the S2 mod's loops and copies for players 5-8 run only at 8.
+extern "C" int port_cflat_seat_count(void);
+static const int kPortSysSeatCount = -0x20010;
+// the S2 field camera's eye-distance scale, -0x20011 (a float, read only): sqrt(N/4)
+// with party_circle=scaled and N > 4 players bound, else 1.0
+extern "C" float port_party_camera_scale(void);
+static const int kPortSysCameraScale = -0x20011;
+// port/p7/npc_game.cpp: the talk observer sees each dispCubeMes (reads only; off unless
+// FFCC_NPC_PROBE)
+extern "C" void port_npc_probe_mes(void* object, int window, int mode, int message);
+// port/p7/mog_game.h: the Mog seat, -0x20012 (read only): -1 unless mog_multiplayer is on in a
+// multiplayer stage; the script mod (tools/p7/mog_s2.py) puts Mog in that seat. No disc script reads it.
+extern "C" int port_mog_script_seat(void);
+static const int kPortSysMogSeat = -0x20012;
+// and -0x20013 (read only): 1 while Mog's seat holds him in multiplayer (party_cnt counts him, as in single
+// player; the mod subtracts this where party_cnt stands for the number of players), else 0
+extern "C" int port_mog_script_counted(void);
+static const int kPortSysMogCounted = -0x20013;
+// Syscalls -0xB7/-0xB6 index Game.m_caravanWorkArr with a script value; a cold `-f SCRIPT` start
+// passes 0xFFFFFFFF (57 scripts stopped here at row 1). On the GameCube the 32-bit
+// address wraps: &Game + 0x13F0 + idx * 0xC30 + 0x3AC (m_jobType) is &Game + 0xB6C for idx -1,
+// i.e. 4 big-endian bytes of m_gameWork.m_linkTable (CGameWork has no pointers: its x64 layout is
+// the GameCube's, 0x13E8 bytes from offset 0x08). This returns where the console's access lands
+// inside m_gameWork, or null where it lands elsewhere (counted, nothing read or written).
+static unsigned char* gc_caravan_job_type(unsigned int idx) {
+    if (idx < 9) return 0;
+    port_oob_index("caravanWork.m_jobType", (long long)(int)idx);
+    const int rel = (int)(0x13F0u + idx * 0xC30u + 0x3ACu);   // GameCube offset from &Game
+    if (rel < 0x08 || rel + 4 > 0x13F0) return 0;
+    return reinterpret_cast<unsigned char*>(&Game.m_gameWork) + (rel - 0x08);
+}
+#endif /* TARGET_PC */
+
+static inline void StoreSetU32(CFlatRuntime::CStack* stack, int setMode, unsigned int* value)
+{
+    stack[-1].m_word = *value;
+
+    if (setMode == 0) {
+        *value = stack->m_word;
+    } else if (setMode == 1) {
+        *value += stack->m_word;
+    } else if (setMode == -1) {
+        *value -= stack->m_word;
+    }
+}
+
+static inline void StoreSetS16(CFlatRuntime::CStack* stack, int setMode, short* value)
+{
+    stack[-1].m_word = static_cast<unsigned int>(static_cast<int>(*value));
+
+    if (setMode == 0) {
+        *value = static_cast<short>(stack->m_word);
+    } else if (setMode == 1) {
+        *value = static_cast<short>(*value + static_cast<short>(stack->m_word));
+    } else if (setMode == -1) {
+        *value = static_cast<short>(*value - static_cast<short>(stack->m_word));
+    }
+}
+
+static inline void StoreSetU16(CFlatRuntime::CStack* stack, int setMode, unsigned short* value)
+{
+    stack[-1].m_word = static_cast<unsigned int>(*value);
+
+    if (setMode == 0) {
+        *value = static_cast<unsigned short>(stack->m_word);
+    } else if (setMode == 1) {
+        *value = static_cast<unsigned short>(*value + static_cast<unsigned short>(stack->m_word));
+    } else if (setMode == -1) {
+        *value = static_cast<unsigned short>(*value - static_cast<unsigned short>(stack->m_word));
+    }
+}
+
+static inline void StoreSetU8(CFlatRuntime::CStack* stack, int setMode, unsigned char* value)
+{
+    stack[-1].m_word = static_cast<unsigned int>(*value);
+
+    if (setMode == 0) {
+        *value = static_cast<unsigned char>(stack->m_word);
+    } else if (setMode == 1) {
+        *value = static_cast<unsigned char>(*value + static_cast<unsigned char>(stack->m_word));
+    } else if (setMode == -1) {
+        *value = static_cast<unsigned char>(*value - static_cast<unsigned char>(stack->m_word));
+    }
+}
+
+static inline int ClampIndex(int index, int maxIndex)
+{
+    if (index < 0) {
+        return 0;
+    }
+    if (index > maxIndex) {
+        return maxIndex;
+    }
+    return index;
+}
+
+static inline void LerpVec(Vec& out, const Vec& a, const Vec& b, float t)
+{
+    out.x = a.x + (b.x - a.x) * t;
+    out.y = a.y + (b.y - a.y) * t;
+    out.z = a.z + (b.z - a.z) * t;
+}
+
+static inline unsigned int* GetGameWorkLinkTableWords(CGame::CGameWork& gameWork)
+{
+    return reinterpret_cast<unsigned int*>(&gameWork.m_linkTable[0][0][0][0]);
+}
+
+static inline const unsigned int* GetGameWorkLinkTableWords(const CGame::CGameWork& gameWork)
+{
+    return reinterpret_cast<const unsigned int*>(&gameWork.m_linkTable[0][0][0][0]);
+}
+
+static inline unsigned int* GetGameWorkScriptSysVals(CGame::CGameWork& gameWork)
+{
+    return &gameWork.m_scriptSysVal0;
+}
+
+static inline const unsigned int* GetGameWorkScriptSysVals(const CGame::CGameWork& gameWork)
+{
+    return &gameWork.m_scriptSysVal0;
+}
+
+static inline u32& RuntimeDebugFlags(CFlatRuntime2* self)
+{
+    return self->m_debugFlags;
+}
+
+static inline const unsigned short* GetGameCFlatSystemRows()
+{
+    return reinterpret_cast<const unsigned short*>(Game.m_itemTable);
+}
+
+static inline unsigned int ReadGameCFlatSystemValue(int systemValue)
+{
+    if (systemValue >= -0xFFF) {
+        return 0;
+    }
+
+    int valueIndex = -0x1000 - systemValue;
+    int valueGroup = valueIndex / 0x600;
+    int rowIndex = 0x5FF - (valueIndex - valueGroup * 0x600);
+    const unsigned short* rows = GetGameCFlatSystemRows();
+    if (rows == 0 || static_cast<unsigned int>(valueGroup) > 0x23) {
+        return 0;
+    }
+
+    return rows[rowIndex * 0x24 + valueGroup];
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B8FA8
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartPcs::pppSetDebugHide(unsigned char hide)
+{
+    m_usbStreamState.m_disableShokiDraw = hide;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B8FB0
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapPcs::CalcHitPosition(Vec* hitPosition)
+{
+    g_MapMng.m_hitMapObj->CalcHitPosition(hitPosition);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B8FE0
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CMapPcs::CheckHitCylinderNear(Vec* cylinderBottom, Vec* direction, float radius, unsigned long hitMask)
+{
+    CMapCylinder cylinder;
+
+    cylinder.m_bottom.x = cylinderBottom->x;
+    cylinder.m_bottom.y = cylinderBottom->y;
+    cylinder.m_bottom.z = cylinderBottom->z;
+    cylinder.m_axis.x = direction->x;
+    cylinder.m_axis.y = direction->y;
+    cylinder.m_axis.z = direction->z;
+    cylinder.m_radius = radius;
+
+    return g_MapMng.CheckHitCylinderNear(&cylinder, direction, hitMask);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B90C8
+ * PAL Size: 220b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMiniGamePcs::SetMiniGameParam(int id, int value)
+{
+    if (static_cast<unsigned int>(System.m_execParam) >= 3U) {
+        System.Printf("SetMiniGameParam  no=0x%04x  data=%d\n", id, value);
+    }
+
+    switch (id) {
+    case 0x1101:
+        m_managerIndex = static_cast<char>(value);
+        break;
+    case 0x1102:
+        m_managerState = 1;
+        break;
+    case 0x1202:
+        m_playerMask |= 1 << value;
+        break;
+    case 0x1203:
+        m_playerMask &= ~(1 << value);
+        break;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B91A4
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CGame::CGameWork::ClearEvtWork()
+{
+    memset(m_eventFlags, 0, sizeof(m_eventFlags));
+    memset(m_eventWork, 0, sizeof(m_eventWork));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B94DC
+ * PAL Size: 16b
+ * EN Address: 0x800CF354
+ * EN Size: 52b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CMesMenu::GetValue(int index)
+{
+    return m_mes.mFlagVars[index];
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B94EC
+ * PAL Size: 16b
+ * EN Address: 0x800CF388
+ * EN Size: 60b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMesMenu::SetValue(int index, int value)
+{
+    m_mes.mFlagVars[index] = value;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B94FC
+ * PAL Size: 8b
+ * EN Address: 0x8001A8C4
+ * EN Size: 8b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CSystem::GetErrorLevel()
+{
+    return m_execParam;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B95B0
+ * PAL Size: 76b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CCameraPcs::SetWorldMapMatrix(float (*matrix)[4])
+{
+    PSMTXCopy(matrix, m_worldMapMatrix);
+    PSMTXInverse(matrix, m_cameraWorldMtx);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B95FC
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CCameraPcs::GetWorldMapMatrix(float (*matrix)[4])
+{
+    PSMTXCopy(m_worldMapMatrix, matrix);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B9620
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapPcs::IsHitDrawMode(char drawMode)
+{
+    g_MapHitDrawMode = drawMode;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B9680
+ * PAL Size: 120b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void VECLerp(Vec* a, Vec* b, Vec* out, float t)
+{
+    Vec scaledA;
+    Vec scaledB;
+
+    PSVECScale(a, &scaledA, 1.0f - t);
+    PSVECScale(b, &scaledB, t);
+    PSVECAdd(&scaledA, &scaledB, out);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B98F4
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float std::fmodf(float x, float y)
+{
+    return (float)fmod((double)x, (double)y);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B9B44
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float std::atan2(float y, float x)
+{
+    return atan2f(y, x);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B9B68
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float std::cosf(float x)
+{
+    return (float)cos((double)x);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B9B8C
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float std::sinf(float x)
+{
+    return (float)sin((double)x);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B3310
+ * PAL Size: 23664b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC
+// The caravan event flag / word syscalls (-0xA4..-0xA7) with the console's addressing (
+// port/dm/console_wild.h): the script's caravan and flag / word indices are not range-checked in
+// retail (0x800B6CF8..0x800B6DF8: mulli 0xc30, add Game, addi 0x13f0). The console's array is
+// 9 x 0xC30 but the port's CCaravanWork is 0xC48 (the GameCube-only STATIC_ASSERTs in gobjwork.h
+// compile to nothing here; tools/port/console_wild_tests.py measures the layout): an access inside
+// the console's array goes through caravan_console_map, which maps the event region (m_evtFlags,
+// m_evtWordArr) to the port's members; outside the array, the bytes the console would touch where
+// console_wild.h's table holds them (big-endian). Anything else is reported and the original
+// native access runs, as before this change (it faults off the image, as shop_smith did at row
+// 1,974).
+namespace {
+
+enum CaravanAccess { kCaravanNative, kCaravanWild, kCaravanUnmapped };   // kCaravanWild: console bytes
+
+static_assert(__builtin_offsetof(CCaravanWork, m_evtWordArr) - __builtin_offsetof(CCaravanWork, m_evtFlags) ==
+                  kGcEvtWords - kGcEvtBegin,
+              "caravan_console_map takes m_evtFlags and m_evtWordArr as contiguous, as on the console");
+
+CaravanAccess caravan_bytes(const char* what, int caravan, unsigned int field_offset, unsigned int size,
+                            unsigned char** out) {
+    const unsigned int rel = static_cast<unsigned int>(caravan) * kGcCaravanSize + field_offset;
+    const CaravanMap m = caravan_console_map(rel, size, sizeof(CCaravanWork),
+                                             __builtin_offsetof(CCaravanWork, m_evtFlags));
+    if (m.kind == kCaravanMapNative || m.kind == kCaravanMapConsole) {
+        port_console_wild(what, kGcGame + 0x13F0u + rel, "caravan_evt", 1);
+        *out = reinterpret_cast<unsigned char*>(Game.m_caravanWorkArr) + m.port_rel;
+        return m.kind == kCaravanMapNative ? kCaravanNative : kCaravanWild;
+    }
+    if (m.kind == kCaravanMapOther) {
+        port_console_wild(what, kGcGame + 0x13F0u + rel, "unmapped", 0);
+        *out = nullptr;
+        return kCaravanUnmapped;
+    }
+    unsigned char* const bases[kWildRegionCount] = {File.m_readBuffer};
+    *out = console_wild_bytes(what, kGcGame + 0x13F0u + rel, size, bases);
+    return *out ? kCaravanWild : kCaravanUnmapped;
+}
+
+// SetEvtFlag / GetEvtFlag's bit: 1 << (index % 8), as slw computes it (shift amounts 32-63 give 0)
+unsigned int evt_bit(int index) {
+    const unsigned int s = static_cast<unsigned int>(index % 8) & 63u;
+    return s < 32 ? (1u << s) : 0u;
+}
+
+int caravan_evt_flag_get(int caravan, int index) {
+    if (static_cast<unsigned int>(caravan) < 9u && static_cast<unsigned int>(index) < 0x800u) {
+        return Game.m_caravanWorkArr[caravan].GetEvtFlag(index);
+    }
+    unsigned char* p = nullptr;
+    if (caravan_bytes("evt_flag_get", caravan, 0x8A4u + static_cast<unsigned int>(index / 8), 1, &p) == kCaravanUnmapped) {
+        return Game.m_caravanWorkArr[caravan].GetEvtFlag(index);   // the original access
+    }
+    return (*p & evt_bit(index)) != 0 ? 1 : 0;
+}
+
+void caravan_evt_flag_set(int caravan, int index, int value) {
+    if (static_cast<unsigned int>(caravan) < 9u && static_cast<unsigned int>(index) < 0x800u) {
+        Game.m_caravanWorkArr[caravan].SetEvtFlag(index, value);
+        return;
+    }
+    unsigned char* p = nullptr;
+    if (caravan_bytes("evt_flag_set", caravan, 0x8A4u + static_cast<unsigned int>(index / 8), 1, &p) == kCaravanUnmapped) {
+        Game.m_caravanWorkArr[caravan].SetEvtFlag(index, value);   // the original access
+        return;
+    }
+    if (value != 0) {
+        *p = static_cast<unsigned char>(*p | evt_bit(index));
+    } else {
+        *p = static_cast<unsigned char>(*p & ~evt_bit(index));
+    }
+}
+
+// the word inside m_caravanWorkArr is the port's native short; a wild one is the console's
+// big-endian halfword (lha) in the bytes the port holds
+int caravan_evt_word_get(int caravan, int index) {
+    if (static_cast<unsigned int>(caravan) < 9u && static_cast<unsigned int>(index) < 256u) {
+        return Game.m_caravanWorkArr[caravan].GetEvtWord(index);
+    }
+    const unsigned int field = 0x9A4u + 2u * static_cast<unsigned int>(index);
+    unsigned char* p = nullptr;
+    const CaravanAccess how = caravan_bytes("evt_word_get", caravan, field, 2, &p);
+    if (how == kCaravanUnmapped) {
+        return Game.m_caravanWorkArr[caravan].GetEvtWord(index);   // the original access
+    }
+    if (how == kCaravanNative) {
+        short v;
+        __builtin_memcpy(&v, p, 2);
+        return v;
+    }
+    return static_cast<short>((p[0] << 8) | p[1]);
+}
+
+void caravan_evt_word_set(int caravan, int index, short value) {
+    if (static_cast<unsigned int>(caravan) < 9u && static_cast<unsigned int>(index) < 256u) {
+        Game.m_caravanWorkArr[caravan].SetEvtWord(index, value);
+        return;
+    }
+    const unsigned int field = 0x9A4u + 2u * static_cast<unsigned int>(index);
+    unsigned char* p = nullptr;
+    const CaravanAccess how = caravan_bytes("evt_word_set", caravan, field, 2, &p);
+    if (how == kCaravanUnmapped) {
+        Game.m_caravanWorkArr[caravan].SetEvtWord(index, value);   // the original access
+        return;
+    }
+    if (how == kCaravanNative) {
+        __builtin_memcpy(p, &value, 2);
+        return;
+    }
+    p[0] = static_cast<unsigned char>(static_cast<unsigned short>(value) >> 8);
+    p[1] = static_cast<unsigned char>(value);
+}
+
+}  // namespace
+#endif /* TARGET_PC */
+int CFlatRuntime2::onSystemFunc(CFlatRuntime::CObject* object, int, int systemFunc, int& outResult)
+{
+    switch (systemFunc) {
+    case -3:
+        this->push(object, getNumFreeObject(5));
+        outResult = 0;
+        break;
+    case -4:
+        if (CameraPcs.IsAbsolute() != 0) {
+            Vec position;
+            position.x = reinterpret_cast<float*>(object->m_localBase)[0];
+            position.y = reinterpret_cast<float*>(object->m_localBase)[1];
+            position.z = reinterpret_cast<float*>(object->m_localBase)[2];
+            if (m_cameraScriptTargetMode != 0) {
+                CharaPcs.m_overlapTargetPos = position;
+            } else {
+                CameraPcs.SetRefPosition(&position);
+            }
+
+            position.x = reinterpret_cast<float*>(object->m_localBase)[3];
+            position.y = reinterpret_cast<float*>(object->m_localBase)[4];
+            position.z = reinterpret_cast<float*>(object->m_localBase)[5];
+            if (m_cameraScriptTargetMode != 0) {
+                CharaPcs.m_overlapEyePos = position;
+            } else {
+                CameraPcs.SetPosition(&position);
+            }
+            CameraPcs.SetFromScript();
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -5: {
+        short buttons;
+        int padIndex = *object->m_localBase;
+        if (((1 << padIndex) & m_padInputDisableMask) != 0) {
+            buttons = 0;
+        } else {
+            buttons = Pad.GetButton(padIndex);
+        }
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            buttons &= ~0xC00;
+        }
+        this->push(object, buttons);
+        outResult = 0;
+        break;
+    }
+    case -6: {
+        float value = std::sinf(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -7: {
+        float value = std::cosf(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -8: {
+        unsigned int x = object->m_localBase[0];
+        unsigned int y = object->m_localBase[1];
+#if TARGET_PC
+        char* format = this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[2])];
+#else
+        char* format = this->m_strBlob + this->m_strOffsets[object->m_localBase[2]];
+#endif /* TARGET_PC */
+
+        if (object->m_argCount == 3) {
+            Graphic.Printf(x, y, format);
+        } else {
+            char line[256];
+            char spec[256];
+            char rendered[256];
+            line[0] = '\0';
+
+            for (int i = 0; i < object->m_argCount - 3; i++) {
+                while (true) {
+                    char* dst = spec;
+                    char c;
+                    int specLen = 0;
+                    while (((c = *format) != '\0') && ((specLen == 0) || ((specLen != 0) && (c != '%')))) {
+                        *dst = c;
+                        format++;
+                        specLen++;
+                        dst++;
+                    }
+                    spec[specLen] = '\0';
+
+                    if (spec[0] == '%') {
+                        break;
+                    }
+                    strcat(line, spec);
+                }
+
+                unsigned int* slot = &object->m_localBase[i + 3];
+                if (spec[0] == '%') {
+                    int fmtIndex = 1;
+                    int started = spec[1] == '0';
+                    int width = 0;
+                    for (; (spec[fmtIndex] >= '0') && (spec[fmtIndex] <= '9'); fmtIndex++) {
+                        width = width * 10 + (spec[fmtIndex] - '0');
+                    }
+
+                    if (spec[fmtIndex] == 'b') {
+                        char* out = rendered;
+                        int value = static_cast<int>(*slot);
+                        int outLen = 0;
+                        for (int bit = 0; bit < width; bit++) {
+                            int cur = (value >> ((width - bit) - 1)) & 1;
+                            if (started == 0 && cur != 0) {
+                                started = 1;
+                            }
+                            if (started != 0) {
+                                *out++ = static_cast<char>(cur + '0');
+                                outLen++;
+                            }
+                        }
+                        rendered[outLen] = '\0';
+                        strcat(rendered, &spec[fmtIndex + 1]);
+                        goto renderedDone;
+                    }
+                }
+
+                {
+                    int scan = 1;
+                    char c;
+                    while ((c = spec[scan]) != '\0') {
+                        switch (c) {
+                        case 'd':
+                        case 'x':
+                            sprintf(rendered, spec, *slot);
+                            goto renderedDone;
+                        case 'f':
+                            sprintf(rendered, spec,
+                                    static_cast<double>(*reinterpret_cast<float*>(slot)));
+                            goto renderedDone;
+                        case 's':
+                            sprintf(rendered, spec, this->m_strBlob + this->m_strOffsets[*slot]);
+                            goto renderedDone;
+                        default:
+                            scan++;
+                            break;
+                        }
+                    }
+                }
+
+renderedDone:
+                strcat(line, rendered);
+            }
+
+            Graphic.Printf(x, y, line);
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -9:
+#if TARGET_PC
+    {
+        // the map probe (FFCC_CHANGE_MAP=stage,map,load; port/runtime): the script's first
+        // loadMap loads the probed map instead, at the point and in the state the script's own
+        // map load runs in
+        int mapId = static_cast<int>(*object->m_localBase);
+        int mapVariant = static_cast<int>(object->m_localBase[1]);
+        port_change_map_redirect(&mapId, &mapVariant);
+        Game.ChangeMap(mapId, mapVariant, 0, 1);
+    }
+#else
+        Game.ChangeMap(*object->m_localBase, object->m_localBase[1], 0, 1);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -10: {
+        float value = std::atan2(
+            *reinterpret_cast<float*>(object->m_localBase),
+            *reinterpret_cast<float*>(object->m_localBase + 1));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -0x0B: {
+        short buttons;
+        int padIndex = *object->m_localBase;
+        if (((1 << padIndex) & m_padInputDisableMask) != 0) {
+            buttons = 0;
+        } else {
+            buttons = Pad.GetButtonDown(padIndex);
+        }
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            buttons &= ~0xC00;
+        }
+        this->push(object, buttons);
+        outResult = 0;
+        break;
+    }
+    case -0x0C: {
+        short buttons;
+        int padIndex = *object->m_localBase;
+        if (((1 << padIndex) & m_padInputDisableMask) != 0) {
+            buttons = 0;
+        } else {
+            buttons = Pad.GetButtonRepeat(padIndex);
+        }
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            buttons &= ~0xC00;
+        }
+        this->push(object, buttons);
+        outResult = 0;
+        break;
+    }
+    case -0x0D: {
+        float* values = reinterpret_cast<float*>(object->m_localBase);
+        Vec a;
+        Vec b;
+        a.x = values[0];
+        a.y = values[1];
+        a.z = values[2];
+        b.x = values[3];
+        b.y = values[4];
+        b.z = values[5];
+        float value = PSVECDistance(&a, &b);
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -0x0E: {
+        int result = Math.Rand(*object->m_localBase);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x0F: {
+        float value = Math.RandF(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -0x10: {
+        int result = Math.RandPM(*object->m_localBase);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x11: {
+        float value = Math.RandFPM(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -0x12:
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            *reinterpret_cast<float*>(object->m_localBase[1]) = 0.0f;
+            *reinterpret_cast<float*>(object->m_localBase[2]) = 0.0f;
+        } else {
+            float stickX = Pad.GetLeftStickX(*object->m_localBase);
+            float stickY = Pad.GetLeftStickY(*object->m_localBase);
+            *reinterpret_cast<float*>(object->m_localBase[1]) = stickX;
+            *reinterpret_cast<float*>(object->m_localBase[2]) = stickY;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xFD: {
+        float stickX = Pad.GetLeftStickX(*object->m_localBase);
+        float stickY = Pad.GetLeftStickY(*object->m_localBase);
+        *reinterpret_cast<float*>(object->m_localBase[1]) = stickX;
+        *reinterpret_cast<float*>(object->m_localBase[2]) = stickY;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x13:
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            *reinterpret_cast<float*>(object->m_localBase[1]) = 0.0f;
+            *reinterpret_cast<float*>(object->m_localBase[2]) = 0.0f;
+        } else {
+            float stickX = Pad.GetRightStickX(*object->m_localBase);
+            float stickY = Pad.GetRightStickY(*object->m_localBase);
+            *reinterpret_cast<float*>(object->m_localBase[1]) = stickX;
+            *reinterpret_cast<float*>(object->m_localBase[2]) = stickY;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x14: {
+        this->push(object, __abs(static_cast<int>(*object->m_localBase)));
+        outResult = 0;
+        break;
+    }
+    case -0x15: {
+        float value = (float)__fabs((double)*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, *reinterpret_cast<int*>(&value));
+        outResult = 0;
+        break;
+    }
+    case -0x16: {
+        CGame::CNextScript nextScript;
+#if TARGET_PC
+        // the whole struct is copied into Game.m_nextScript; the bytes past the name's NUL
+        // were the host stack's leftovers, which differ between runs of the same field (the probe's
+        // excursion vs its replay: CGame+0xd548, dungeon field 439) though the game never reads them
+        memset(&nextScript, 0, sizeof(nextScript));
+        strcpy(nextScript.m_name, this->m_strBlob + this->m_strOffsets[gc_idx(*object->m_localBase)]);
+#else
+        strcpy(nextScript.m_name, this->m_strBlob + this->m_strOffsets[*object->m_localBase]);
+#endif /* TARGET_PC */
+        Game.SetNextScript(&nextScript);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x17:
+        CameraPcs.SetZRotate(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x18:
+        CameraPcs.SetFov(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x19: {
+        if (m_pathPointCount < 0x40U) {
+            if (*reinterpret_cast<int*>(object->m_localBase) != 0) {
+                m_pathPointCount = 0;
+                m_pathTotalDistance = 0.0f;
+            }
+
+            m_pathPoints[m_pathPointCount].m_position.x = reinterpret_cast<float*>(object->m_localBase)[1];
+            m_pathPoints[m_pathPointCount].m_position.y = reinterpret_cast<float*>(object->m_localBase)[2];
+            m_pathPoints[m_pathPointCount].m_position.z = reinterpret_cast<float*>(object->m_localBase)[3];
+
+            if (m_pathPointCount != 0) {
+                m_pathTotalDistance += PSVECDistance(
+                    &m_pathPoints[m_pathPointCount].m_position,
+                    &m_pathPoints[m_pathPointCount - 1].m_position);
+            }
+
+            m_pathPoints[m_pathPointCount].m_distance = m_pathTotalDistance;
+            m_pathPointCount = m_pathPointCount + 1;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x1A: {
+        int mode = *object->m_localBase;
+        int modeBits = mode & 3;
+
+        float t = static_cast<float>(static_cast<int>(object->m_localBase[1])) /
+                  static_cast<float>(static_cast<int>(object->m_localBase[2]));
+
+        if ((mode & 4) != 0) {
+            int pointCount = m_pathPointCount < 3 ? m_pathPointCount : m_pathPointCount;
+            int lowBit = modeBits & 1;
+            int highBit = modeBits & 2;
+            int skipCount = lowBit;
+            skipCount += (modeBits >> 1) & 1;
+            int segmentCount = pointCount + 1 - skipCount;
+            int first = (modeBits & 1) ? 1 : 0;
+            float scaled = t * static_cast<float>(segmentCount);
+            int baseIndex = first + static_cast<int>(scaled);
+            float segmentT = std::fmodf(scaled, 1.0f);
+
+            CVector delta = CVector(m_pathPoints[1].m_position) - CVector(m_pathPoints[0].m_position);
+            CVector startPhantom1 = CVector(m_pathPoints[0].m_position) - delta;
+            CVector startPhantom2 = startPhantom1 - delta;
+            delta = CVector(m_pathPoints[m_pathPointCount - 1].m_position) -
+                    CVector(m_pathPoints[m_pathPointCount - 2].m_position);
+            CVector endPhantom1 = CVector(m_pathPoints[m_pathPointCount - 1].m_position) + delta;
+            CVector endPhantom2 = endPhantom1 + delta;
+
+            Vec* p0;
+            Vec* p1;
+            Vec* p2;
+            Vec* p3;
+
+            if (lowBit != 0) {
+                p0 = baseIndex == 0 ? startPhantom2
+                   : baseIndex == 1 ? startPhantom1
+                   : &m_pathPoints[(baseIndex - 2) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex - 2) ? m_pathPointCount - 1 : (baseIndex - 2))].m_position;
+                p1 = baseIndex == 0 ? startPhantom1
+                   : &m_pathPoints[(baseIndex - 1) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex - 1) ? m_pathPointCount - 1 : (baseIndex - 1))].m_position;
+            } else {
+                p0 = &m_pathPoints[(baseIndex - 2) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex - 2) ? m_pathPointCount - 1 : (baseIndex - 2))].m_position;
+                p1 = &m_pathPoints[(baseIndex - 1) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex - 1) ? m_pathPointCount - 1 : (baseIndex - 1))].m_position;
+            }
+
+            if (highBit != 0) {
+                p2 = baseIndex == m_pathPointCount ? endPhantom1
+                   : &m_pathPoints[(baseIndex) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex) ? m_pathPointCount - 1 : (baseIndex))].m_position;
+                p3 = baseIndex == m_pathPointCount - 1 ? endPhantom1
+                   : baseIndex == m_pathPointCount ? endPhantom2
+                   : &m_pathPoints[(baseIndex + 1) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex + 1) ? m_pathPointCount - 1 : (baseIndex + 1))].m_position;
+            } else {
+                p2 = &m_pathPoints[(baseIndex) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex) ? m_pathPointCount - 1 : (baseIndex))].m_position;
+                p3 = &m_pathPoints[(baseIndex + 1) < 0 ? 0 : (m_pathPointCount - 1 < (baseIndex + 1) ? m_pathPointCount - 1 : (baseIndex + 1))].m_position;
+            }
+
+            Vec result;
+            Vec c2;
+            Vec c1;
+            Vec c0;
+
+            PSVECScale(p0, &result, -0.16666667f);
+            VECMultAdd(&result, p1, &result, 0.5f);
+            VECMultAdd(&result, p2, &result, -0.5f);
+            VECMultAdd(&result, p3, &result, 0.16666667f);
+
+            PSVECScale(p0, &c2, 0.5f);
+            VECMultAdd(&c2, p1, &c2, -1.0f);
+            VECMultAdd(&c2, p2, &c2, 0.5f);
+
+            PSVECScale(p0, &c1, -0.5f);
+            VECMultAdd(&c1, p2, &c1, 0.5f);
+
+            PSVECScale(p0, &c0, 0.16666667f);
+            VECMultAdd(&c0, p1, &c0, 0.6666667f);
+            VECMultAdd(&c0, p2, &c0, 0.16666667f);
+
+            PSVECScale(&result, &result, segmentT);
+            PSVECAdd(&result, &c2, &result);
+            PSVECScale(&result, &result, segmentT);
+            PSVECAdd(&result, &c1, &result);
+            PSVECScale(&result, &result, segmentT);
+            PSVECAdd(&result, &c0, &result);
+
+            *reinterpret_cast<float*>(object->m_localBase[3]) = result.x;
+            *reinterpret_cast<float*>(object->m_localBase[4]) = result.y;
+            *reinterpret_cast<float*>(object->m_localBase[5]) = result.z;
+        } else {
+            if (modeBits == 3) {
+                float s = std::sinf(3.1415927f * t + 1.5707964f);
+                s = 1.0f + s;
+                t = 1.0f - 0.5f * s;
+            } else if (modeBits == 1) {
+                t = 1.0f + std::sinf(1.5707964f * t + 4.712389f);
+            } else if (modeBits == 2) {
+                t = std::sinf(1.5707964f * t);
+            }
+
+            float pathDistance = m_pathTotalDistance * t;
+            int maxIndex = m_pathPointCount - 1;
+            CFlatPathPoint* point = m_pathPoints;
+            for (int i = 0; i < maxIndex; i++, point++) {
+                if (point->m_distance <= pathDistance && pathDistance <= point[1].m_distance) {
+                    int i0 = (i - 1) < 0 ? 0 : (i - 1);
+                    CFlatPathPoint* p0 = &m_pathPoints[i0];
+                    CFlatPathPoint* p1 = &m_pathPoints[i];
+                    int i2 = (i + 1) < maxIndex ? (i + 1) : maxIndex;
+                    CFlatPathPoint* p2 = &m_pathPoints[i2];
+                    if (i + 2 < maxIndex) {
+                        maxIndex = i + 2;
+                    }
+                    CFlatPathPoint* p3 = &m_pathPoints[maxIndex];
+                    float scaleB = p2->m_distance - p1->m_distance;
+                    float segmentT =
+                        (kCFlatPadStickZero == scaleB) ? kCFlatPadStickZero : (pathDistance - p1->m_distance) / scaleB;
+
+                    Vec result;
+                    Math.CalcSpline(&result, &p0->m_position, &p1->m_position, &p2->m_position, &p3->m_position,
+                                    p1->m_distance - p0->m_distance, scaleB, p3->m_distance - p2->m_distance, segmentT, 1.0f);
+                    *reinterpret_cast<float*>(object->m_localBase[3]) = result.x;
+                    *reinterpret_cast<float*>(object->m_localBase[4]) = result.y;
+                    *reinterpret_cast<float*>(object->m_localBase[5]) = result.z;
+                    break;
+                }
+            }
+        }
+
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x1C:
+        m_debugFlags = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x1D:
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x1E: {
+        unsigned int slot = *object->m_localBase;
+        if (slot < 0x10) {
+            int mask = object->m_localBase[1];
+            m_debugLines[slot].pointCount = 0;
+            m_debugLines[slot].m_mask = mask;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x1F: {
+        unsigned int slot = *object->m_localBase;
+        if (slot < 0x10) {
+            if (m_debugLines[slot].pointCount < 0x40) {
+                unsigned long index = m_debugLines[slot].pointCount;
+                m_debugLines[slot].pointCount = index + 1;
+                m_debugLines[slot].points[index].x = reinterpret_cast<float*>(object->m_localBase)[1];
+                m_debugLines[slot].points[index].y = reinterpret_cast<float*>(object->m_localBase)[2];
+                m_debugLines[slot].points[index].z = reinterpret_cast<float*>(object->m_localBase)[3];
+                m_debugLines[slot].CalcBound();
+            }
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x20:
+        CharaPcs.SetAmbient(*object->m_localBase,
+                            CColor(static_cast<u8>(object->m_localBase[1]),
+                                   static_cast<u8>(object->m_localBase[2]),
+                                   static_cast<u8>(object->m_localBase[3]), 0xFF));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x21: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        float yaw = localFloats[5];
+        float pitch = localFloats[6];
+        float sinYaw = std::sinf(yaw);
+        float cosYaw = std::cosf(yaw);
+        float x = sinYaw * std::cosf(pitch);
+        float y = std::sinf(pitch);
+        float z = cosYaw * std::cosf(pitch);
+        unsigned int* diffuseBase = object->m_localBase;
+        CharaPcs.SetDiffuse(*diffuseBase, diffuseBase[1],
+                            CColor(static_cast<u8>(object->m_localBase[2]),
+                                   static_cast<u8>(object->m_localBase[3]),
+                                   static_cast<u8>(object->m_localBase[4]), 0xFF),
+                            CVector(-x, -y, -z));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x22: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        unsigned int mask = *object->m_localBase;
+        Vec target;
+        target.x = localFloats[1];
+        target.y = localFloats[2];
+        target.z = localFloats[3];
+        float margin = localFloats[4];
+        int found = 0;
+        unsigned int bestLine;
+        float bestDistance = 10000000.0f;
+        float bestLineDistance;
+
+        CLine<64>* line = m_debugLines;
+        for (unsigned int i = 0; i < 0x10; i++, line++) {
+            if (line->pointCount == 0 || (line->m_mask & mask) == 0 || line->IsInner(&target, margin) == 0) {
+                continue;
+            }
+
+#if TARGET_PC
+            u32 segment;   // line.h's Calc takes u32*
+#else
+            unsigned long segment;
+#endif /* TARGET_PC */
+            float segmentRatio;
+            float nearestDistance;
+            if (line->Calc((Vec*)0, &nearestDistance, &segment, &segmentRatio, &target, margin) != 0 &&
+                nearestDistance < bestDistance) {
+                found = 1;
+                bestLine = i;
+                bestDistance = nearestDistance;
+                bestLineDistance = line->segments[segment].length * segmentRatio + line->segments[segment].startLength;
+            }
+        }
+
+        if (found != 0) {
+            *reinterpret_cast<unsigned int*>(object->m_localBase[5]) = bestLine;
+            *reinterpret_cast<float*>(object->m_localBase[6]) = bestLineDistance;
+            *reinterpret_cast<float*>(object->m_localBase[7]) = m_debugLines[bestLine].totalLength;
+        }
+
+        this->push(object, found);
+        outResult = 0;
+        break;
+    }
+    case -0x23: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        float distance = localFloats[1];
+#if TARGET_PC
+        CLine<64>* line = &m_debugLines[gc_idx(*object->m_localBase)];
+#else
+        CLine<64>* line = &m_debugLines[*object->m_localBase];
+#endif /* TARGET_PC */
+        Vec position;
+
+        if (distance < 0.0f) {
+            position = line->points[0];
+        } else if (line->totalLength <= distance) {
+#if TARGET_PC
+            position = line->points[gc_idx(line->pointCount - 1)];
+#else
+            position = line->points[line->pointCount - 1];
+#endif /* TARGET_PC */
+        } else {
+            for (unsigned int i = 0; i < line->pointCount - 1; i++) {
+                if (line->segments[i].startLength <= distance &&
+                    distance < line->segments[i].startLength + line->segments[i].length) {
+                    float t = (distance - line->segments[i].startLength) / line->segments[i].length;
+                    VECLerp(&line->points[i], &line->points[i + 1], &position, t);
+                    break;
+                }
+            }
+        }
+
+        *reinterpret_cast<float*>(object->m_localBase[2]) = position.x;
+        *reinterpret_cast<float*>(object->m_localBase[3]) = position.y;
+        *reinterpret_cast<float*>(object->m_localBase[4]) = position.z;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x24: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        float distance = localFloats[1];
+#if TARGET_PC
+        CLine<64>* line = &m_debugLines[gc_idx(*object->m_localBase)];
+#else
+        CLine<64>* line = &m_debugLines[*object->m_localBase];
+#endif /* TARGET_PC */
+        Vec direction;
+
+        if (distance < 0.0f) {
+            direction = line->segments[0].normal;
+        } else if (line->totalLength <= distance) {
+#if TARGET_PC
+            direction = line->segments[gc_idx(line->pointCount - 1)].normal;
+#else
+            direction = line->segments[line->pointCount - 1].normal;
+#endif /* TARGET_PC */
+        } else {
+            for (unsigned int i = 0; i < line->pointCount - 1; i++) {
+                if (line->segments[i].startLength <= distance &&
+                    distance < line->segments[i].startLength + line->segments[i].length) {
+                    direction = line->segments[i].normal;
+                    break;
+                }
+            }
+        }
+
+        if (static_cast<int>(object->m_localBase[2]) == 0) {
+            direction.x = -direction.x;
+            direction.y = -direction.y;
+            direction.z = -direction.z;
+        }
+
+        *reinterpret_cast<float*>(object->m_localBase[3]) = direction.x;
+        *reinterpret_cast<float*>(object->m_localBase[4]) = direction.y;
+        *reinterpret_cast<float*>(object->m_localBase[5]) = direction.z;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x25: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+#if TARGET_PC
+        CLine<64>* line = &m_debugLines[gc_idx(*object->m_localBase)];
+#else
+        CLine<64>* line = &m_debugLines[*object->m_localBase];
+#endif /* TARGET_PC */
+        Vec target;
+        target.x = localFloats[1];
+        target.y = localFloats[2];
+        target.z = localFloats[3];
+#if TARGET_PC
+        u32 segment;   // line.h's Calc takes u32*
+#else
+        unsigned long segment;
+#endif /* TARGET_PC */
+        float segmentRatio;
+        float distance;
+
+        if (line->Calc((Vec*)0, (float*)0, &segment, &segmentRatio, &target, 0.0f) != 0) {
+            distance = line->segments[segment].length * segmentRatio + line->segments[segment].startLength;
+        }
+
+        *reinterpret_cast<float*>(object->m_localBase[4]) = distance;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x26:
+#if TARGET_PC
+        this->push(object, *reinterpret_cast<int*>(&m_debugLines[gc_idx(*object->m_localBase)].totalLength));
+#else
+        this->push(object, *reinterpret_cast<int*>(&m_debugLines[*object->m_localBase].totalLength));
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    case -0x27: {
+        if ((this->m_debugFlags & CFlatRuntimeDebugFlag_ClassCollision) != 0) {
+            Mtx drawMtx;
+            Mtx viewMtx;
+            CameraPcs.GetViewMatrix(viewMtx);
+
+            _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_AND);
+            GXSetZCompLoc(GX_FALSE);
+            _GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+            GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+            GXSetCullMode(GX_CULL_FRONT);
+            GXSetNumTevStages(1);
+            _GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+            _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+            GXSetNumChans(1);
+            GXSetChanCtrl(GX_COLOR0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+            GXSetChanCtrl(GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+            GXClearVtxDesc();
+            GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+            GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+
+            const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+            float radius = localFloats[3];
+            PSMTXScale(drawMtx, radius, radius, radius);
+            const float* trans = reinterpret_cast<float*>(object->m_localBase);
+            float y = trans[1];
+            float z = trans[2];
+            drawMtx[0][3] = trans[0];
+            drawMtx[1][3] = y;
+            drawMtx[2][3] = z;
+            PSMTXConcat(viewMtx, drawMtx, drawMtx);
+            GXLoadPosMtxImm(drawMtx, GX_PNMTX0);
+
+            GXColor color;
+            color.a = 0xFF;
+            color.r = static_cast<u8>(object->m_localBase[4]);
+            color.g = static_cast<u8>(object->m_localBase[5]);
+            color.b = static_cast<u8>(object->m_localBase[6]);
+            GXSetChanMatColor(GX_COLOR0A0, color);
+            Graphic.DrawSphere();
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x28:
+#if TARGET_PC
+        m_debugLines[gc_idx(*object->m_localBase)].m_mask = *object->m_localBase;
+#else
+        m_debugLines[*object->m_localBase].m_mask = *object->m_localBase;
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x29: {
+        _GXColor color;
+        color.r = static_cast<u8>(object->m_localBase[0]);
+        color.g = static_cast<u8>(object->m_localBase[1]);
+        color.b = static_cast<u8>(object->m_localBase[2]);
+        color.a = 0xFF;
+        Graphic.SetCopyClear(color, 0xFFFFFF);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x2A: {
+        _GXColor color;
+        color.a = 0xFF;
+        color.r = static_cast<u8>(object->m_localBase[0]);
+        color.g = static_cast<u8>(object->m_localBase[1]);
+        color.b = static_cast<u8>(object->m_localBase[2]);
+        Graphic.SetFogColor(color);
+        Graphic.SetFogParam(reinterpret_cast<float*>(object->m_localBase)[3],
+                            reinterpret_cast<float*>(object->m_localBase)[4]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x2B:
+        CameraPcs.SetFullScreenShadowEnable(static_cast<unsigned char>(*object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x2C: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        Vec position;
+        position.x = localFloats[0];
+        position.y = localFloats[1];
+        position.z = localFloats[2];
+        CameraPcs.SetFullScreenShadowPos(&position, localFloats[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x2D: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        CameraPcs.SetFullScreenShadowRot(localFloats[0], localFloats[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x2E:
+        MapPcs.IsHitDrawMode(static_cast<char>(*object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x2F:
+        g_MapMng.SetIdGrpMask(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x32: {
+        GraphicPcs.m_screenFade[3].m_invert = *object->m_localBase;
+        GraphicPcs.m_screenFade[3].m_timer = object->m_localBase[1];
+        GraphicPcs.m_screenFade[3].m_duration = GraphicPcs.m_screenFade[3].m_timer;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x33: {
+        GraphicPcs.m_screenFade[2].m_invert = *object->m_localBase;
+        GraphicPcs.m_screenFade[2].m_mode = 0;
+        GraphicPcs.m_screenFade[2].m_colorA.r = static_cast<u8>(object->m_localBase[1]);
+        GraphicPcs.m_screenFade[2].m_colorA.g = static_cast<u8>(object->m_localBase[2]);
+        GraphicPcs.m_screenFade[2].m_colorA.b = static_cast<u8>(object->m_localBase[3]);
+        GraphicPcs.m_screenFade[2].m_colorA.a = 0xFF;
+        GraphicPcs.m_screenFade[2].m_timer = object->m_localBase[4];
+        GraphicPcs.m_screenFade[2].m_duration = GraphicPcs.m_screenFade[2].m_timer;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x34: {
+        float angle1 = reinterpret_cast<float*>(object->m_localBase)[1];
+        float angle2 = reinterpret_cast<float*>(object->m_localBase)[2];
+        Vec axis;
+        axis.x = std::cosf(angle1);
+        axis.y = 0.0f;
+        axis.z = std::sinf(angle1);
+        Mtx matrix;
+        Mtx rotation;
+
+        CameraPcs.GetWorldMapMatrix(matrix);
+        if (static_cast<int>(*object->m_localBase) != 0) {
+            PSMTXIdentity(matrix);
+        }
+
+        PSMTXRotAxisRad(rotation, &axis, angle2);
+        PSMTXConcat(rotation, matrix, matrix);
+
+        axis.x = 0.0f;
+        axis.y = 1.0f;
+        axis.z = 0.0f;
+        PSMTXRotAxisRad(rotation, &axis, reinterpret_cast<float*>(object->m_localBase)[3]);
+        PSMTXConcat(rotation, matrix, matrix);
+        CameraPcs.SetWorldMapMatrix(matrix);
+
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x1B: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        this->PutParticle((*object->m_localBase << 8) | object->m_localBase[1],
+                          CVector(localFloats[2], localFloats[3], localFloats[4]), localFloats[5]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x3D:
+        this->PutParticleWork();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x37:
+        this->ResetParticleWork((*object->m_localBase << 8) | object->m_localBase[2], object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x38: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        this->SetParticleWorkPos(
+            CVector(localFloats[0], localFloats[1], localFloats[2]), localFloats[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x39: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        this->SetParticleWorkTarget(CVector(localFloats[0], localFloats[1], localFloats[2]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x3A:
+        this->SetParticleWorkVector(
+            reinterpret_cast<float*>(object->m_localBase)[0],
+            reinterpret_cast<float*>(object->m_localBase)[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x3B:
+        this->SetParticleWorkScale(reinterpret_cast<float*>(object->m_localBase)[0]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x3C:
+        this->SetParticleWorkCol(
+            *object->m_localBase, object->m_localBase[1],
+            static_cast<float>(static_cast<int>(object->m_localBase[2])));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -99:
+        this->SetParticleWorkTrace(
+            static_cast<CFlatRuntime::CObject*>(this->intToClass(*object->m_localBase)));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x49:
+        this->SetParticleWorkSpeed(reinterpret_cast<float*>(object->m_localBase)[0]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x4E:
+        this->SetParticleWorkBind(
+            static_cast<CFlatRuntime::CObject*>(this->intToClass(*object->m_localBase)));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x5B: {
+        CFlatRuntime::CObject* targetObject = static_cast<CFlatRuntime::CObject*>(this->intToClass(object->m_localBase[1]));
+        this->SetParticleWorkParam(*object->m_localBase, targetObject);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x80:
+        this->SetParticleWorkSe(*object->m_localBase, object->m_localBase[1], object->m_localBase[2]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x35:
+        this->push(object, this->GetFreeParticleSlot());
+        outResult = 0;
+        break;
+    case -0x36:
+        this->EndParticleSlot(*object->m_localBase, 0);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x3E:
+        PartMng.pppEndPart(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x4B:
+        PartMng.pppFieldShowFpNo(static_cast<short>(*object->m_localBase), static_cast<unsigned char>(object->m_localBase[1]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x5C: {
+        CFlatRuntime::CObject* targetObject = static_cast<CFlatRuntime::CObject*>(this->intToClass(object->m_localBase[1]));
+        this->IgnoreParticle(*object->m_localBase, targetObject);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x43:
+        PartMng.pppShowIdx(static_cast<short>(*object->m_localBase), static_cast<unsigned char>(object->m_localBase[1]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x44:
+        PartMng.pppShowSlot(*object->m_localBase, static_cast<unsigned char>(object->m_localBase[1]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x7D:
+        PartMng.pppDeletePart(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x7E:
+        PartMng.pppDeleteSlot(*object->m_localBase, 0);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x91:
+        this->push(object, PartMng.pppGetNumFreePppMngSt());
+        outResult = 0;
+        break;
+    case -0x94: {
+        float* distances = reinterpret_cast<float*>(object->m_localBase);
+        PartMng.m_soundNearDistance[0] = distances[0];
+        PartMng.m_soundFarDistance[0] = distances[1];
+        PartMng.m_soundNearDistance[1] = distances[2];
+        PartMng.m_soundFarDistance[1] = distances[3];
+        PartMng.m_soundNearDistance[2] = distances[4];
+        PartMng.m_soundFarDistance[2] = distances[5];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xB4:
+        PartMng.pppSetDeltaSlot(
+            *object->m_localBase,
+            static_cast<long>(4096.0f * *reinterpret_cast<float*>(object->m_localBase + 1)));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xB5:
+        PartMng.pppSetDeltaIdx(
+            static_cast<short>(*object->m_localBase),
+            static_cast<long>(4096.0f * *reinterpret_cast<float*>(object->m_localBase + 1)));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xBB: {
+        PPPCREATEPARAM createParam;
+        PartMng.pppCreate(0, *object->m_localBase, &createParam, 1);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xBC:
+        PartMng.pppFieldEndFpNo(static_cast<short>(*object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xBD:
+        PartMng.pppFieldEndFpNo(static_cast<short>(*object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x3F: {
+        Mtx matrix;
+        Quaternion rotation;
+        CameraPcs.GetWorldMapMatrix(matrix);
+        C_QUATMtx(&rotation, matrix);
+        *reinterpret_cast<float*>(object->m_localBase[0]) = rotation.x;
+        *reinterpret_cast<float*>(object->m_localBase[1]) = rotation.y;
+        *reinterpret_cast<float*>(object->m_localBase[2]) = rotation.z;
+        *reinterpret_cast<float*>(object->m_localBase[3]) = rotation.w;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x40: {
+        float* values = reinterpret_cast<float*>(object->m_localBase);
+        Quaternion rotation;
+        Mtx matrix;
+        rotation.x = values[0];
+        rotation.y = values[1];
+        rotation.z = values[2];
+        rotation.w = values[3];
+        PSMTXQuat(matrix, &rotation);
+        CameraPcs.SetWorldMapMatrix(matrix);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x41: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        int mode = *object->m_localBase;
+        mode &= 3;
+        int num = object->m_localBase[1];
+        int den = object->m_localBase[2];
+        Quaternion start;
+        Quaternion end;
+        Quaternion rotation;
+        start.x = localFloats[3];
+        start.y = localFloats[4];
+        start.z = localFloats[5];
+        start.w = localFloats[6];
+        end.x = localFloats[7];
+        end.y = localFloats[8];
+        end.z = localFloats[9];
+        end.w = localFloats[10];
+        float alpha = static_cast<float>(num) / static_cast<float>(den);
+
+        if (mode == 3) {
+            float s = std::sinf(3.1415927f * alpha + 1.5707964f);
+            s = 1.0f + s;
+            alpha = 1.0f - 0.5f * s;
+        } else if (mode == 1) {
+            alpha = 1.0f + std::sinf(1.5707964f * alpha + 4.712389f);
+        } else if (mode == 2) {
+            alpha = std::sinf(1.5707964f * alpha);
+        }
+
+        C_QUATSlerp(&start, &end, &rotation, alpha);
+        *reinterpret_cast<float*>(object->m_localBase[11]) = rotation.x;
+        *reinterpret_cast<float*>(object->m_localBase[12]) = rotation.y;
+        *reinterpret_cast<float*>(object->m_localBase[13]) = rotation.z;
+        *reinterpret_cast<float*>(object->m_localBase[14]) = rotation.w;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x42:
+#if TARGET_PC
+        this->push(object, PortJoybus(*object->m_localBase).GetPadType(PortJoybusChan(*object->m_localBase)) != 0x40);
+#else
+        this->push(object, Joybus.GetPadType(*object->m_localBase) != 0x40);
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    case -0x45: {
+        unsigned int* localBase = object->m_localBase;
+        int a0 = localBase[0];
+        int a1 = localBase[1];
+        int a2 = localBase[2];
+        int a3 = localBase[3];
+        int a4 = localBase[4];
+        int a5 = localBase[5];
+        int a6 = localBase[6];
+        int a7 = localBase[7];
+#if TARGET_PC
+        port_npc_probe_mes(object, a0, a3, a7);
+#endif /* TARGET_PC */
+        if (MenuPcs.GetMesMenu(a0) != 0) {
+            char* message;
+            if ((a3 & 0x80) != 0) {
+                message = Game.GetSysMes(a7);
+            } else {
+                message = m_flatData.GetMes(a7);
+            }
+            if ((a3 & 0x80) != 0) {
+                message = Game.GetSysMes(a7);
+            } else {
+                message = m_flatData.GetMes(a7);
+            }
+            MenuPcs.GetMesMenu(a0)->Open(message, a1, a2, a3, a4, a5, a6);
+        } else {
+            if (System.GetErrorLevel() >= 1U) {
+                System.Printf(const_cast<char*>("\203\201\203b\203Z\201[\203W\203\201\203j\203\205\201[%d\202\315\202\240\202\350\202\334\202\271\202\361\201B\n"), a0);
+            }
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x46: {
+        int a0 = *object->m_localBase;
+        if (MenuPcs.GetMesMenu(a0) != 0) {
+            MenuPcs.GetMesMenu(a0)->CloseRequest(1);
+        } else {
+            if (System.GetErrorLevel() >= 1U) {
+                System.Printf(const_cast<char*>("\203\201\203b\203Z\201[\203W\203\201\203j\203\205\201[%d\202\315\202\240\202\350\202\334\202\271\202\361\201B\n"), a0);
+            }
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x47: {
+        int a0 = *object->m_localBase;
+        int a1 = object->m_localBase[1];
+        int a2 = object->m_localBase[2];
+        if (MenuPcs.GetMesMenu(a0) != 0) {
+            MenuPcs.GetMesMenu(a0)->SetValue(a1, a2);
+        } else {
+            if (System.GetErrorLevel() >= 1U) {
+                System.Printf(const_cast<char*>("\203\201\203b\203Z\201[\203W\203\201\203j\203\205\201[%d\202\315\202\240\202\350\202\334\202\271\202\361\201B\n"), a0);
+            }
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x48: {
+        int a0 = *object->m_localBase;
+        int a1 = object->m_localBase[1];
+        if (MenuPcs.GetMesMenu(a0) != 0) {
+            this->push(object, MenuPcs.GetMesMenu(a0)->GetValue(a1));
+            outResult = 0;
+            break;
+        } else {
+            if (System.GetErrorLevel() >= 1U) {
+                System.Printf(const_cast<char*>("\203\201\203b\203Z\201[\203W\203\201\203j\203\205\201[%d\202\315\202\240\202\350\202\334\202\271\202\361\201B\n"), a0);
+            }
+            this->push(object, 0);
+        }
+        outResult = 0;
+        break;
+    }
+    case -0x4C: {
+        _GXColor color;
+        color.a = 0x80;
+        color.r = static_cast<u8>(object->m_localBase[2]);
+        color.g = static_cast<u8>(object->m_localBase[3]);
+        color.b = static_cast<u8>(object->m_localBase[4]);
+        g_MapMng.SetIdGrpColor(*object->m_localBase, object->m_localBase[1], color);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x4D: {
+        int a0 = *object->m_localBase;
+        if (MenuPcs.GetMesMenu(a0) == 0) {
+            if (System.GetErrorLevel() >= 1U) {
+                System.Printf(const_cast<char*>("\203\201\203b\203Z\201[\203W\203\201\203j\203\205\201[%d\202\315\202\240\202\350\202\334\202\271\202\361\201B\n"), a0);
+            }
+            this->push(object, 0);
+            outResult = 0;
+        } else {
+            if (MenuPcs.GetMesMenu(a0)->IsUse() == 0) {
+                this->push(object, 0);
+                outResult = 0;
+            }
+        }
+        break;
+    }
+    case -0x4F:
+        g_MapMng.SetMeshCameraSemiTransRange(
+            static_cast<unsigned short>(*object->m_localBase),
+            *reinterpret_cast<float*>(object->m_localBase + 1),
+            *reinterpret_cast<float*>(object->m_localBase + 2),
+            *reinterpret_cast<float*>(object->m_localBase + 3),
+            *reinterpret_cast<float*>(object->m_localBase + 4),
+            (180.0f * (2.0f * *reinterpret_cast<float*>(object->m_localBase + 5))) /
+                3.1415927f);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x50: {
+        CGraphicPcs::ScreenFadeSlot* screenFade = &GraphicPcs.m_screenFade[0];
+        screenFade->m_mode = 2;
+        screenFade->m_colorA.r = 0xFF;
+        screenFade->m_colorA.g = 0xFF;
+        screenFade->m_colorA.b = 0xFF;
+        screenFade->m_colorA.a = 0xFF;
+        screenFade->m_invert = 0;
+        screenFade->m_timer = object->m_localBase[0];
+        screenFade->m_duration = screenFade->m_timer;
+        screenFade->m_amplitude = reinterpret_cast<float*>(object->m_localBase)[1];
+        screenFade->m_phase = reinterpret_cast<float*>(object->m_localBase)[2];
+        screenFade->m_stretch = reinterpret_cast<float*>(object->m_localBase)[3];
+        GraphicPcs.ReqScreenCapture();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x51: {
+        char path[0x100];
+#if defined(VERSION_GCCJGC)
+        sprintf(path, "dvd/cft/%s.cfd", this->m_strBlob + this->m_strOffsets[*object->m_localBase]);
+#else
+#if TARGET_PC
+        sprintf(path, "dvd/%scft/%s.cfd", Game.GetLangString(), this->m_strBlob + this->m_strOffsets[gc_idx(*object->m_localBase)]);
+#else
+        sprintf(path, "dvd/%scft/%s.cfd", Game.GetLangString(), this->m_strBlob + this->m_strOffsets[*object->m_localBase]);
+#endif /* TARGET_PC */
+#endif
+        CFile::CHandle* fileHandle = File.Open(path, 0, CFile::PRI_LOW);
+        if (fileHandle != 0) {
+            fileHandle->Read();
+            fileHandle->SyncCompleted();
+            m_flatData.Create(File.GetBuffer());
+            fileHandle->Close();
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x52: {
+        int dofMode = *object->m_localBase;
+        GraphicPcs.SetUseDOF(dofMode != 0);
+        GraphicPcs.SetDOFParameter(
+            static_cast<signed char>(dofMode - 1),
+            static_cast<signed char>(object->m_localBase[1]),
+            *reinterpret_cast<float*>(object->m_localBase + 2),
+            *reinterpret_cast<float*>(object->m_localBase + 3),
+            *reinterpret_cast<float*>(object->m_localBase + 4),
+            *reinterpret_cast<float*>(object->m_localBase + 5),
+            *reinterpret_cast<float*>(object->m_localBase + 6),
+            object->m_localBase[7]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x53:
+        CharaPcs.SetCharaAllocStage(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x54: {
+        this->push(object, m_debugDataBuffer[m_debugDataIndex++]);
+        outResult = 0;
+        break;
+    }
+    case -0x55: {
+        int* slot = &m_debugDataBuffer[m_debugDataIndex++];
+        this->push(object, *slot);
+        outResult = 0;
+        break;
+    }
+    case -0x56: {
+        m_debugDataBuffer[m_debugDataIndex++] = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x57: {
+        float value = *reinterpret_cast<float*>(object->m_localBase);
+        m_debugDataBuffer[m_debugDataIndex++] = *reinterpret_cast<const int*>(&value);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x58: {
+        char filename[256];
+        sprintf(filename, "cflat%d", *object->m_localBase);
+        MemoryCardMan.DebugReadWrite(1, filename, reinterpret_cast<u8*>(m_debugDataBuffer), sizeof(m_debugDataBuffer));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x59: {
+        char filename[256];
+        sprintf(filename, "cflat%d", *object->m_localBase);
+        MemoryCardMan.DebugReadWrite(0, filename, reinterpret_cast<u8*>(m_debugDataBuffer), sizeof(m_debugDataBuffer));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x5A:
+        m_debugDataIndex = 0;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x5D:
+        this->push(object, System.IsGdev());
+        outResult = 0;
+        break;
+    case -0x5E:
+        if (System.GetErrorLevel() >= 1U) {
+            System.Printf(const_cast<char*>("\203f\203o\203b\203O\227p\212\326\220\224setForceAnimInterp\202\315\224p\216~\202\263\202\352\202\334\202\265\202\275\201B\n"));
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x5F: {
+        float dstRot = Math.DstRot(
+            *reinterpret_cast<float*>(object->m_localBase),
+            *reinterpret_cast<float*>(object->m_localBase + 1));
+        this->push(object, *reinterpret_cast<int*>(&dstRot));
+        outResult = 0;
+        break;
+    }
+    case -0x60: {
+        int alpha = static_cast<int>(255.0f * *reinterpret_cast<float*>(object->m_localBase + 3)) & 0xFF;
+        GraphicPcs.SetBlurParameter(*object->m_localBase, static_cast<unsigned char>(object->m_localBase[1]),
+            static_cast<unsigned char>(object->m_localBase[2]), static_cast<unsigned char>(alpha),
+            static_cast<unsigned char>(object->m_localBase[4] ? 0 : 1), static_cast<unsigned char>(object->m_localBase[5] ? 0 : 1),
+            static_cast<short>(object->m_localBase[6]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x61: {
+        int x = static_cast<int>(object->m_localBase[1]);
+        int group = (x == 1) ? 3 : 0;
+        Memory.SetDefaultGroup(group);
+        CharaPcs.LoadMergeFile(*object->m_localBase, x, 0);
+        Memory.ResetDefaultGroup();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x62:
+        CharaPcs.SetNoFreeMergeMask(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x4A:
+        m_eventFlags = static_cast<unsigned int>(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -100:
+        this->initAllFinished();
+        m_initAllFinishedFlag = 1;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x65: {
+        CharaPcs.SetMapShadeColor(
+            *object->m_localBase,
+            CColor(
+                static_cast<u8>(object->m_localBase[1]),
+                static_cast<u8>(object->m_localBase[2]),
+                static_cast<u8>(object->m_localBase[3]),
+                0xFF));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x66:
+        this->push(object, 2);
+        outResult = 0;
+        break;
+    case -0x67:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347loadWaveAsync\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.LoadWaveASync(*object->m_localBase, -1, 0);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x68: {
+        int completed = Sound.IsLoadWaveASyncCompleted();
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347isLoadWaveAsyncCompleted\202\265\202\334\202\265\202\275\201B\223\307\202\335\215\236\202\335\202\315%s\n"),
+                completed != 0 ? "\212\256\227\271" : "\226\242\212\256\227\271");
+        }
+        this->push(object, completed);
+        outResult = 0;
+        break;
+    }
+    case -0x69:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347loadBgm\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.LoadBgm(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x6A:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347playBgm\202\360\215\304\220\266\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.PlayBgm(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x6B:
+        Sound.LoadSe(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x6C: {
+        int result = Sound.PlaySe(*object->m_localBase, 0x40, 0x7F, 0);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x6D: {
+        unsigned int a = object->m_localBase[0];
+        unsigned int b = object->m_localBase[1];
+        unsigned int c = object->m_localBase[2];
+        unsigned int d = object->m_localBase[3];
+        unsigned char value = static_cast<unsigned char>(object->m_localBase[4]);
+        Game.m_gameWork.m_linkTable[c][d][a][b] = value;
+        Game.m_gameWork.m_linkTable[a][b][c][d] = value;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x6E:
+        this->push(
+#if TARGET_PC
+            object, Game.m_gameWork.m_linkTable[gc_idx(object->m_localBase[0])][gc_idx(object->m_localBase[1])][gc_idx(object->m_localBase[2])]
+                                          [gc_idx(object->m_localBase[3])]);
+#else
+            object, Game.m_gameWork.m_linkTable[object->m_localBase[0]][object->m_localBase[1]][object->m_localBase[2]]
+                                          [object->m_localBase[3]]);
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    case -0x6F:
+        Game.m_gameWork.m_scriptSysVal0 = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x70:
+        Game.m_gameWork.m_timerA = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x71:
+        Game.m_gameWork.m_scriptGlobalTime = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x72:
+#if TARGET_PC
+        Game.m_gameWork.m_bossArtifactStageTable[gc_idx(*object->m_localBase)] = object->m_localBase[1];
+#else
+        Game.m_gameWork.m_bossArtifactStageTable[*object->m_localBase] = object->m_localBase[1];
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x73:
+#if TARGET_PC
+        Game.m_gameWork.m_unkStageTable[gc_idx(*object->m_localBase)] = object->m_localBase[1];
+#else
+        Game.m_gameWork.m_unkStageTable[*object->m_localBase] = object->m_localBase[1];
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x74: {
+        short buttonDown = Pad.GetGbaButtonDown(*object->m_localBase);
+        if ((DbgMenuPcs.GetDbgFlag() & 0x100) != 0) {
+            buttonDown &= ~0xC00;
+        }
+        this->push(object, buttonDown);
+        outResult = 0;
+        break;
+    }
+    case -0x75:
+        CMes::SetTempValue(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x76:
+        m_0x1298 = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x77:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347loadWave\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.LoadWave(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x78:
+        Sound.Clear3DLine(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x79: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        Sound.Add3DLine(
+            *object->m_localBase, CVector(localFloats[1], localFloats[2], localFloats[3]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x7B: {
+        int result = Sound.PlaySe3DLine(*object->m_localBase, object->m_localBase[1],
+                         *reinterpret_cast<float*>(object->m_localBase + 2),
+                         *reinterpret_cast<float*>(object->m_localBase + 3), 0);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x7A: {
+        int result = Sound.PlaySe3D(
+            *object->m_localBase,
+            CVector(reinterpret_cast<float*>(object->m_localBase)[1],
+                    reinterpret_cast<float*>(object->m_localBase)[2],
+                    reinterpret_cast<float*>(object->m_localBase)[3]),
+            reinterpret_cast<float*>(object->m_localBase)[4],
+            reinterpret_cast<float*>(object->m_localBase)[5], 0);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x7C:
+        Sound.StopSe3D(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x7F:
+        Sound.SetReverb(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x81: {
+        CVector normal(std::sinf(reinterpret_cast<float*>(object->m_localBase)[2]), 0.0f,
+                       std::cosf(reinterpret_cast<float*>(object->m_localBase)[2]));
+        PSMTXReflect(
+            m_centerMatrix,
+            CVector(reinterpret_cast<float*>(object->m_localBase)[0], 0.0f,
+                reinterpret_cast<float*>(object->m_localBase)[1]),
+            normal);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x82:
+        this->m_letterEventEnabled = static_cast<unsigned int>(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x83:
+        this->push(object, Graphic.GetProgressive());
+        outResult = 0;
+        break;
+    case -0x84:
+        Graphic.ChangeProgressive(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x85: {
+        int result = Wind.AddAmbient(reinterpret_cast<float*>(object->m_localBase)[0],
+                                     reinterpret_cast<float*>(object->m_localBase)[1]);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x86: {
+        int result = Wind.AddDiffuse(
+            CVector(reinterpret_cast<float*>(object->m_localBase)[0],
+                    reinterpret_cast<float*>(object->m_localBase)[1],
+                    reinterpret_cast<float*>(object->m_localBase)[2]),
+            reinterpret_cast<float*>(object->m_localBase)[3],
+            reinterpret_cast<float*>(object->m_localBase)[4],
+            reinterpret_cast<float*>(object->m_localBase)[5]);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x87: {
+        const float* f = reinterpret_cast<float*>(object->m_localBase);
+        int result = Wind.AddSphere(CVector(f[0], f[1], f[2]), f[3], f[4], object->m_localBase[5]);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x88:
+        Wind.ChangePower(*object->m_localBase, reinterpret_cast<float*>(object->m_localBase)[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x89:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347loadStream\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.LoadStream(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8A:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347playStream\202\265\202\334\202\265\202\275\201B\n"));
+        }
+        Sound.PlayStreamASync();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8B:
+        Sound.StopStream();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA0:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347streamVolume\202\265\202\334\202\265\202\275\201B\n"));
+        }
+        Sound.SetStreamVolume(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8C:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347freeWave\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.FreeWave(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8D:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347stopBgm\202\265\202\334\202\265\202\275\201B\n"));
+        }
+        Sound.StopBgm();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8E:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347fadeOutBgm\202\265\202\334\202\265\202\275\201B\n"));
+        }
+        Sound.FadeOutBgm(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x8F:
+        Sound.FadeOutSe3D(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x90:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347playNextBgm\202\360\215\304\220\266\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.PlayNextBgm(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x92:
+        g_MapMng.SetMapTexAnim(
+            *object->m_localBase, object->m_localBase[1], object->m_localBase[2], object->m_localBase[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x95: {
+        unsigned int result = 1;
+        switch (*object->m_localBase) {
+        case 0:
+            Sound.Realloc(1);
+            break;
+        case 1:
+            Game.ChangeMap(object->m_localBase[1], object->m_localBase[2], 1, 0);
+            break;
+        case 2:
+            PartMng.pppDestroyAll();
+            Game.ChangeMap(object->m_localBase[1], object->m_localBase[2], 1, 1);
+            break;
+        case 3:
+            Sound.Realloc(0);
+            break;
+        case 4:
+            Game.ChangeMap(object->m_localBase[1], object->m_localBase[2], 2, 0);
+            break;
+        case 5:
+            PartMng.pppDestroyAll();
+            Game.ChangeMap(object->m_localBase[1], object->m_localBase[2], 2, 1);
+            break;
+        case 6: {
+            int mapLoaded = MapPcs.IsLoadMapCompleted();
+            result = mapLoaded & PartPcs.IsLoadPartCompleted();
+            break;
+        }
+        }
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0x96:
+        m_centerState = *object->m_localBase;
+        m_centerDistanceScale = *reinterpret_cast<float*>(&object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x97: {
+        unsigned int slot = static_cast<unsigned int>(*object->m_localBase);
+        m_mapObjectInfo[slot].m_type = static_cast<char>(object->m_localBase[1]);
+        m_mapObjectInfo[slot].m_x = *reinterpret_cast<float*>(object->m_localBase + 2);
+        m_mapObjectInfo[slot].m_y = *reinterpret_cast<float*>(object->m_localBase + 3);
+        m_mapObjectInfo[slot].m_z = *reinterpret_cast<float*>(object->m_localBase + 4);
+        m_mapObjectInfo[slot].m_radius = *reinterpret_cast<float*>(object->m_localBase + 5);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x98:
+#if TARGET_PC
+        m_mapObjectInfo[gc_idx(*object->m_localBase)].m_drawFlag = static_cast<char>(object->m_localBase[1]);
+#else
+        m_mapObjectInfo[*object->m_localBase].m_drawFlag = static_cast<char>(object->m_localBase[1]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x99: {
+        int mapObjIndex = g_MapMng.GetMapObjIdx(static_cast<unsigned short>(*object->m_localBase));
+        g_MapMng.SetMapObjAnim(
+            mapObjIndex, object->m_localBase[1], object->m_localBase[2], object->m_localBase[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xF2:
+        g_MapMng.SetMapAnimID(object->m_localBase[0], object->m_localBase[1],
+            object->m_localBase[2], object->m_localBase[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x9A: {
+        int mapObjIndex = g_MapMng.GetMapObjIdx(static_cast<unsigned short>(*object->m_localBase));
+        g_MapMng.SetMapObjMime(mapObjIndex, object->m_localBase[1], object->m_localBase[2], object->m_localBase[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0x9B:
+#if TARGET_PC
+        CharaPcs.LoadCam(*object->m_localBase, this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[1])]);
+#else
+        CharaPcs.LoadCam(*object->m_localBase, this->m_strBlob + this->m_strOffsets[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x9C: {
+        int cameraIndex = *object->m_localBase;
+        int cameraFrame = object->m_localBase[1];
+        if ((CharaPcs.m_cameraData[cameraIndex] == 0) || (cameraFrame < 0) ||
+            (CharaPcs.m_cameraFrameCount[cameraIndex] <= cameraFrame)) {
+            this->push(object, 0);
+            outResult = 0;
+        }
+
+        *reinterpret_cast<float*>(object->m_localBase[2]) = CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[0].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[3]) = -CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[1].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[4]) = -CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[2].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[5]) = CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[3].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[6]) = -CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[4].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[7]) = -CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[5].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[8]) = CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[6].m_float;
+        *reinterpret_cast<float*>(object->m_localBase[9]) =
+            -((3.1415927f * CharaPcs.m_cameraData[cameraIndex][cameraFrame].m_values[7].m_float) / 180.0f);
+        this->push(object, 1);
+        outResult = 0;
+        break;
+    }
+    case -0x9D: {
+        int result = MemoryCardMan.DummyLoad();
+        this->push(object, result == 0);
+        outResult = 0;
+        break;
+    }
+    case -0x9E: {
+        int result = MemoryCardMan.DummySave();
+        this->push(object, result == 0);
+        outResult = 0;
+        break;
+    }
+    case -0x9F:
+        if (static_cast<int>(object->m_localBase[1]) >= 0) {
+#if TARGET_PC
+            Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].Init(
+                object->m_localBase[1],
+                &Game.m_charaRomTable[gc_idx(object->m_localBase[1])],
+                object->m_localBase[2]);
+        } else {
+            Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_shopState = 0;
+#else
+            Game.m_caravanWorkArr[*object->m_localBase].Init(
+                object->m_localBase[1],
+                &Game.m_charaRomTable[object->m_localBase[1]],
+                object->m_localBase[2]);
+        } else {
+            Game.m_caravanWorkArr[*object->m_localBase].m_shopState = 0;
+#endif /* TARGET_PC */
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA4:
+        this->push(
+#if TARGET_PC
+            object, caravan_evt_flag_get(gc_idx(object->m_localBase[0]), gc_idx(object->m_localBase[1])));
+        outResult = 0;
+        break;
+    case -0xA5:
+        caravan_evt_flag_set(gc_idx(object->m_localBase[0]), gc_idx(object->m_localBase[1]), gc_idx(object->m_localBase[2]));
+#else
+            object, Game.m_caravanWorkArr[*object->m_localBase].GetEvtFlag(object->m_localBase[1]));
+        outResult = 0;
+        break;
+    case -0xA5:
+        Game.m_caravanWorkArr[*object->m_localBase].SetEvtFlag(object->m_localBase[1], object->m_localBase[2]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA6:
+        this->push(
+#if TARGET_PC
+            object, static_cast<short>(caravan_evt_word_get(gc_idx(object->m_localBase[0]), gc_idx(object->m_localBase[1]))));
+        outResult = 0;
+        break;
+    case -0xA7:
+        caravan_evt_word_set(gc_idx(object->m_localBase[0]), gc_idx(object->m_localBase[1]),
+#else
+            object, static_cast<short>(Game.m_caravanWorkArr[*object->m_localBase].GetEvtWord(object->m_localBase[1])));
+        outResult = 0;
+        break;
+    case -0xA7:
+        Game.m_caravanWorkArr[*object->m_localBase].SetEvtWord(object->m_localBase[1],
+#endif /* TARGET_PC */
+            static_cast<short>(object->m_localBase[2]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA9:
+        MenuPcs.SetWorldParam(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA8:
+        this->push(object, MenuPcs.GetWorldParam(*object->m_localBase));
+        outResult = 0;
+        break;
+    case -0xAB:
+#if TARGET_PC
+        this->push(object, Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_letterMeta[gc_idx(object->m_localBase[1])]);
+        outResult = 0;
+        break;
+    case -0xAA:
+        Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_letterMeta[gc_idx(object->m_localBase[1])] =
+#else
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].m_letterMeta[object->m_localBase[1]]);
+        outResult = 0;
+        break;
+    case -0xAA:
+        Game.m_caravanWorkArr[*object->m_localBase].m_letterMeta[object->m_localBase[1]] =
+#endif /* TARGET_PC */
+            static_cast<unsigned short>(object->m_localBase[2]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xAD:
+#if TARGET_PC
+        this->push(object, Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].unk_0x3a8);
+        outResult = 0;
+        break;
+    case -0xAC:
+        Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].unk_0x3a8 = object->m_localBase[1];
+#else
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].unk_0x3a8);
+        outResult = 0;
+        break;
+    case -0xAC:
+        Game.m_caravanWorkArr[*object->m_localBase].unk_0x3a8 = object->m_localBase[1];
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xAF:
+#if TARGET_PC
+        this->push(object, Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_name[gc_idx(object->m_localBase[1])]);
+#else
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].m_name[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    case -0xAE:
+        strcpy(
+#if TARGET_PC
+            Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_name,
+            this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[1])]);
+#else
+            Game.m_caravanWorkArr[*object->m_localBase].m_name,
+            this->m_strBlob + this->m_strOffsets[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xB1:
+#if TARGET_PC
+        this->push(object, static_cast<int>(Game.m_gameWork.m_townName[gc_idx(*object->m_localBase)]));
+        outResult = 0;
+        break;
+    case -0xB0:
+        strcpy(Game.m_gameWork.m_townName, this->m_strBlob + this->m_strOffsets[gc_idx(*object->m_localBase)]);
+#else
+        this->push(object, static_cast<int>(Game.m_gameWork.m_townName[*object->m_localBase]));
+        outResult = 0;
+        break;
+    case -0xB0:
+        strcpy(Game.m_gameWork.m_townName, this->m_strBlob + this->m_strOffsets[*object->m_localBase]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xB2: {
+        GraphicPcs.m_screenFade[1].m_invert = 0;
+        GraphicPcs.m_screenFade[1].m_timer = 1;
+        GraphicPcs.m_screenFade[1].m_duration = 1;
+        GraphicPcs.m_screenFade[1].m_mode = *object->m_localBase;
+        GraphicPcs.m_screenFade[1].m_colorA.r = static_cast<u8>(object->m_localBase[1]);
+        GraphicPcs.m_screenFade[1].m_colorA.g = static_cast<u8>(object->m_localBase[2]);
+        GraphicPcs.m_screenFade[1].m_colorA.b = static_cast<u8>(object->m_localBase[3]);
+        GraphicPcs.m_screenFade[1].m_colorA.a = static_cast<u8>(object->m_localBase[4]);
+        GraphicPcs.m_screenFade[1].m_colorB.r = static_cast<u8>(object->m_localBase[5]);
+        GraphicPcs.m_screenFade[1].m_colorB.g = static_cast<u8>(object->m_localBase[6]);
+        GraphicPcs.m_screenFade[1].m_colorB.b = static_cast<u8>(object->m_localBase[7]);
+        GraphicPcs.m_screenFade[1].m_colorB.a = static_cast<u8>(object->m_localBase[8]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xB3: {
+        int result = CGItemObj::DeleteOld(*object->m_localBase, object->m_localBase[1], object,
+                                          reinterpret_cast<CFlatRuntime::CObject*>(object->m_engineObject));
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0xB7:
+#if TARGET_PC
+        if (*object->m_localBase >= 9) {   // the console's wrapped read (gc_caravan_job_type)
+            const unsigned char* p = gc_caravan_job_type(*object->m_localBase);
+            this->push(object, p ? int(unsigned(p[0]) << 24 | unsigned(p[1]) << 16 | unsigned(p[2]) << 8 | p[3]) : 0);
+            outResult = 0;
+            break;
+        }
+#endif /* TARGET_PC */
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].m_jobType);
+        outResult = 0;
+        break;
+    case -0xB6:
+#if TARGET_PC
+        if (*object->m_localBase >= 9) {   // the console's wrapped write, big-endian
+            if (unsigned char* p = gc_caravan_job_type(*object->m_localBase)) {
+                const unsigned v = object->m_localBase[1];
+                p[0] = (unsigned char)(v >> 24), p[1] = (unsigned char)(v >> 16), p[2] = (unsigned char)(v >> 8), p[3] = (unsigned char)v;
+            }
+            this->push(object, 0);
+            outResult = 0;
+            break;
+        }
+#endif /* TARGET_PC */
+        Game.m_caravanWorkArr[*object->m_localBase].m_jobType = object->m_localBase[1];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xB8: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        Sound.ChangeSe3DPos(
+            *object->m_localBase, CVector(localFloats[1], localFloats[2], localFloats[3]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xB9:
+        CharaPcs.m_overlapEnabled = *object->m_localBase;
+        CharaPcs.m_overlapAlpha = object->m_localBase[1];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xBA:
+        m_cameraScriptTargetMode = *object->m_localBase;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xBE: {
+        CRomLetterWork* romLetterWork[8];
+#if TARGET_PC
+        Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].SearchRomLetterWork(romLetterWork, 8);
+#else
+        Game.m_caravanWorkArr[*object->m_localBase].SearchRomLetterWork(romLetterWork, 8);
+#endif /* TARGET_PC */
+
+        for (int i = 0; i < 8; i++) {
+            CRomLetterWork** slot = &romLetterWork[i];
+            int dstOffs = i * 4;
+            for (int j = 0; j < 12; j++) {
+                if (*slot != 0) {
+                    *reinterpret_cast<int*>(object->m_localBase[1 + j] + dstOffs) =
+                        reinterpret_cast<const unsigned short*>(*slot)[j];
+                } else {
+                    *reinterpret_cast<int*>(object->m_localBase[1 + j] + dstOffs) = -1;
+                }
+            }
+            if (*slot != 0) {
+                int letterIndex = (reinterpret_cast<int>(*slot) - reinterpret_cast<int>(Game.m_romLetterWork)) /
+                                  static_cast<int>(sizeof(CRomLetterWork));
+                *reinterpret_cast<int*>(object->m_localBase[13] + dstOffs) = letterIndex;
+            } else {
+                *reinterpret_cast<int*>(object->m_localBase[13] + dstOffs) = -1;
+            }
+        }
+
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xBF:
+        if (*reinterpret_cast<int*>(object->m_localBase + 2) != 0) {
+            g_MapMng.ShowMapObjChildID(*object->m_localBase, object->m_localBase[1]);
+        } else {
+            g_MapMng.ShowMapObjID(*object->m_localBase, object->m_localBase[1]);
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xC0: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        CharaPcs.SetTexShadowPos(CVector(localFloats[0], localFloats[1], localFloats[2]));
+        CharaPcs.SetTexShadowColor(CColor(
+            static_cast<u8>(object->m_localBase[3]),
+            static_cast<u8>(object->m_localBase[4]),
+            static_cast<u8>(object->m_localBase[5]),
+            static_cast<u8>(object->m_localBase[6])));
+        CharaPcs.SetTexShadowRadius(reinterpret_cast<float*>(object->m_localBase)[7]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xC1:
+#if TARGET_PC
+        this->push(object, Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].GetFoodRank(object->m_localBase[1]));
+        outResult = 0;
+        break;
+    case -0xC2:
+        Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_progressValue =
+#else
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].GetFoodRank(object->m_localBase[1]));
+        outResult = 0;
+        break;
+    case -0xC2:
+        Game.m_caravanWorkArr[*object->m_localBase].m_progressValue =
+#endif /* TARGET_PC */
+            static_cast<unsigned short>(object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xC3:
+#if TARGET_PC
+        this->push(object, Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].m_progressValue);
+#else
+        this->push(object, Game.m_caravanWorkArr[*object->m_localBase].m_progressValue);
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    case -0xC4:
+        GXSetDispCopyGamma(static_cast<_GXGamma>(object->m_localBase[0]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xC5: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        g_MapMng.SetMapObjWorldMapLightID(
+            *object->m_localBase,
+            CColor(
+                static_cast<u8>(object->m_localBase[1]),
+                static_cast<u8>(object->m_localBase[2]),
+                static_cast<u8>(object->m_localBase[3]),
+                0xFF),
+            CVector(localFloats[4], localFloats[5], localFloats[6]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xC6:
+        MenuPcs.m_battleHud.m_visible = *object->m_localBase;
+        MenuPcs.m_battleHud.m_fadeCounter = 0x40;
+        MenuPcs.m_battleHud.m_width = object->m_localBase[1];
+        MenuPcs.m_battleHud.m_gaugeMax = MenuPcs.m_battleHud.m_gaugeTarget =
+            MenuPcs.m_battleHud.m_gaugeValue = object->m_localBase[2];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xC7: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        MenuPcs.m_battleHud.m_worldPos[0] = localFloats[0];
+        MenuPcs.m_battleHud.m_worldPos[1] = localFloats[1];
+        MenuPcs.m_battleHud.m_worldPos[2] = localFloats[2];
+        int gaugeTarget = object->m_localBase[3];
+        if (gaugeTarget < MenuPcs.m_battleHud.m_gaugeTarget) {
+            MenuPcs.m_battleHud.m_gaugeCounter = 0x10;
+        }
+        MenuPcs.m_battleHud.m_gaugeTarget = gaugeTarget;
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xC8:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347cancelWaveAsync\202\265\202\334\202\265\202\275\201B\n"));
+        }
+        Sound.CancelLoadWaveASync();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xC9: {
+        int mapObjIndex = g_MapMng.GetMapObjIdx(static_cast<unsigned short>(*object->m_localBase));
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        g_MapMng.SetMapObjTransRate(
+            mapObjIndex, localFloats[1], localFloats[2], localFloats[3]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xCA: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        int result = Sound.PlaySe3D(
+            *object->m_localBase, CVector(localFloats[1], localFloats[2], localFloats[3]),
+            localFloats[4], localFloats[5], object->m_localBase[6]);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0xCB:
+        CameraPcs.SetShadowAuto(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xCC:
+#if TARGET_PC
+        MenuPcs.LoadExtraFont(*object->m_localBase, this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[1])]);
+#else
+        MenuPcs.LoadExtraFont(*object->m_localBase, this->m_strBlob + this->m_strOffsets[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xCD:
+        reinterpret_cast<CFlatRuntime&>(CFlat).ClearParmanent();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xCE:
+        Game.m_gameWork.ClearEvtWork();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xCF:
+#if TARGET_PC
+        Game.m_caravanWorkArr[gc_idx(*object->m_localBase)].ClearEvtWork();
+#else
+        Game.m_caravanWorkArr[*object->m_localBase].ClearEvtWork();
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD0: {
+        enum
+        {
+            kMaxCcClass2DResults = 4,
+        };
+
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        CGObject* foundObjects[kMaxCcClass2DResults];
+        int maxCount = object->m_localBase[7];
+
+        int foundCount = this->CcClass2D(
+            *object->m_localBase, object->m_localBase[1],
+            CVector(localFloats[2], localFloats[3], localFloats[4]), localFloats[5],
+            localFloats[6], maxCount, foundObjects);
+        for (int i = 0; i < foundCount; i++) {
+            reinterpret_cast<int*>(object->m_localBase[8])[i] =
+                reinterpret_cast<CFlatRuntime::CObject*>(foundObjects[i])->m_particleId;
+        }
+
+        this->push(object, foundCount);
+        outResult = 0;
+        break;
+    }
+    case -0xD1:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347crossPlayBgm\202\360\215\304\220\266\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.CrossPlayBgm(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD2: {
+        if (*reinterpret_cast<int*>(object->m_localBase) != 0) {
+            memcpy(m_savedNextScript, Game.m_currentScriptName, sizeof(m_savedNextScript));
+        } else {
+            CGame::CNextScript nextScript;
+#if TARGET_PC
+            memset(&nextScript, 0, sizeof(nextScript));   // no host stack leftovers past the NUL (above)
+#endif /* TARGET_PC */
+            strcpy(nextScript.m_name, m_savedNextScript);
+            Game.SetNextScript(&nextScript);
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xD3:
+        if (*reinterpret_cast<int*>(object->m_localBase + 1) != 0) {
+            g_MapMng.SetMeshCameraSemiTransAlpha(static_cast<unsigned short>(*object->m_localBase), 0x80, 0x3C);
+        } else {
+            g_MapMng.SetMeshCameraSemiTransAlpha(static_cast<unsigned short>(*object->m_localBase), 0, 0x3C);
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD4:
+        if (*reinterpret_cast<int*>(object->m_localBase) != 0) {
+            g_MapMng.SetDrawRangeOctTree(*reinterpret_cast<float*>(object->m_localBase + 1));
+        } else {
+            g_MapMng.SetDrawRangeMapObj(*reinterpret_cast<float*>(object->m_localBase + 1));
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD5:
+#if TARGET_PC
+        this->loadLayer(*object->m_localBase, this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[1])]);
+#else
+        this->loadLayer(*object->m_localBase, this->m_strBlob + this->m_strOffsets[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD6: {
+        const unsigned int* localBase = object->m_localBase;
+        const float* localFloats = reinterpret_cast<const float*>(localBase);
+        int a7 = localBase[7];
+        unsigned char value = static_cast<u8>(255.0f * localFloats[10]);
+        unsigned char alpha = static_cast<u8>(255.0f * localFloats[11]);
+        char* layerName = this->m_strBlob + this->m_strOffsets[localBase[1]];
+        int a2 = localBase[2];
+        int a3 = localBase[3];
+        int a4 = localBase[4];
+        int a5 = localBase[5];
+        int a6 = localBase[6];
+        float f8 = localFloats[8];
+        float f9 = localFloats[9];
+        int a12 = localBase[12];
+        _GXColor color;
+        color.r = value;
+        color.g = value;
+        color.b = value;
+        color.a = alpha;
+        this->drawLayer(
+            *object->m_localBase, layerName, a2, a3, a4, a5, a6, a7,
+            f8, f9, &color, a12);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xD7:
+#if TARGET_PC
+        this->loadLayerASync(*object->m_localBase, this->m_strBlob + this->m_strOffsets[gc_idx(object->m_localBase[1])]);
+#else
+        this->loadLayerASync(*object->m_localBase, this->m_strBlob + this->m_strOffsets[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xD8:
+        this->push(object, this->isLoadLayerASyncCompleted(*object->m_localBase));
+        outResult = 0;
+        break;
+    case -0xD9:
+        this->push(object, 1);
+        outResult = 0;
+        break;
+    case -0xDA:
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xDB:
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xDC: {
+        CRomLetterWork* letters = Game.m_romLetterWork;
+#if TARGET_PC
+        this->push(object, reinterpret_cast<const unsigned short*>(&letters[gc_idx(*object->m_localBase)])[gc_idx(object->m_localBase[1])]);
+#else
+        this->push(object, reinterpret_cast<const unsigned short*>(&letters[*object->m_localBase])[object->m_localBase[1]]);
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    }
+    case -0xDD:
+        Sound.FadeOutSe(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xDE:
+        this->SysControl(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xDF:
+        switch (*reinterpret_cast<int*>(object->m_localBase)) {
+        case 0:
+            if (*reinterpret_cast<int*>(object->m_localBase + 1) != 0) {
+                PartPcs.StartLocationTitle();
+            } else {
+                PartPcs.EndLocationTitle();
+            }
+            break;
+        case 1:
+            if (*reinterpret_cast<int*>(object->m_localBase + 1) != 0) {
+                PartPcs.StartMiruraEvent();
+            } else {
+                PartPcs.EndMiruraEvent();
+            }
+            break;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xE0:
+        g_MapMng.SetMapObjPrioID(*object->m_localBase, static_cast<unsigned char>(object->m_localBase[1]));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xE2:
+        MiniGamePcs.SetMiniGameParam(*object->m_localBase, object->m_localBase[1]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xE1:
+        this->push(object, MiniGamePcs.GetMiniGameParam(*object->m_localBase));
+        outResult = 0;
+        break;
+    case -0xE3: {
+#if TARGET_PC
+        CCaravanWork* work = &Game.m_caravanWorkArr[gc_idx(object->m_localBase[0])];
+#else
+        CCaravanWork* work = &Game.m_caravanWorkArr[object->m_localBase[0]];
+#endif /* TARGET_PC */
+        int item = object->m_localBase[2];
+        unsigned int flags = 0;
+        if ((object->m_localBase[1] & 2) != 0) {
+            flags = (work->FindItem(item) >= 0) ? 2 : 0;
+        }
+        this->push(object, flags);
+        outResult = 0;
+        break;
+    }
+    case -0xE4: {
+#if TARGET_PC
+        CCaravanWork* work = &Game.m_caravanWorkArr[gc_idx(object->m_localBase[0])];
+#else
+        CCaravanWork* work = &Game.m_caravanWorkArr[object->m_localBase[0]];
+#endif /* TARGET_PC */
+        switch (static_cast<int>(object->m_localBase[1])) {
+        case 1:
+            work->DeleteItem(object->m_localBase[2], 1);
+            break;
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xE5: {
+#if TARGET_PC
+        CCaravanWork& work = Game.m_caravanWorkArr[gc_idx(*object->m_localBase)];
+#else
+        CCaravanWork& work = Game.m_caravanWorkArr[*object->m_localBase];
+#endif /* TARGET_PC */
+        this->push(object, work.m_gil);
+        outResult = 0;
+        break;
+    }
+    case -0xE6: {
+#if TARGET_PC
+        CCaravanWork& work = Game.m_caravanWorkArr[gc_idx(*object->m_localBase)];
+#else
+        CCaravanWork& work = Game.m_caravanWorkArr[*object->m_localBase];
+#endif /* TARGET_PC */
+        this->push(object, static_cast<unsigned int>(work.m_inventoryItemCount));
+        outResult = 0;
+        break;
+    }
+    case -0xE7:
+        CharaPcs.m_texShadowSize = *object->m_localBase;
+        CharaPcs.m_texShadowDistance =
+            static_cast<int>(*reinterpret_cast<float*>(object->m_localBase + 1));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xE8:
+        MenuPcs.SetExtraFontTlut(*object->m_localBase,
+                                 CColor(static_cast<u8>(object->m_localBase[1]),
+                                        static_cast<u8>(object->m_localBase[2]),
+                                        static_cast<u8>(object->m_localBase[3]), 0xFF));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xE9: {
+        _GXTexObj backTexObj;
+        if (*reinterpret_cast<int*>(object->m_localBase) != 0) {
+            Graphic.GetBackBufferRect2(
+                Graphic.GetTmpFrameBuffer(), 0, 0, 0, 0x280, 0x1C0, 0, GX_NEAR, GX_TF_RGB565, 0);
+        } else {
+            GXInitTexObj(
+                &backTexObj, Graphic.GetTmpFrameBuffer(), 0x280, 0x1C0, GX_TF_RGB565, GX_CLAMP, GX_CLAMP,
+                GX_FALSE);
+            GXInitTexObjLOD(&backTexObj, GX_NEAR, GX_NEAR, 0.0f, 0.0f,
+                0.0f, GX_FALSE, GX_FALSE, GX_ANISO_1);
+            Util.RenderTextureQuad(
+                0.0f, 0.0f, 640.0f, 448.0f, &backTexObj, 0, 0,
+                CColor(0xFF, 0xFF, 0xFF, static_cast<u8>(object->m_localBase[1])),
+                GX_BL_SRCALPHA, GX_BL_INVSRCALPHA);
+        }
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xEA:
+        CharaPcs.SetSpecularAlpha(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xEB:
+        CGPartyObj::SetBonusCondition(
+            *object->m_localBase, object->m_localBase[1], object->m_localBase[2], object->m_localBase[3],
+            object->m_localBase[4]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA3:
+        GbaPcs.SetFirstZone();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xEC: {
+#if TARGET_PC
+        int padType = PortJoybus(*object->m_localBase).GetPadType(PortJoybusChan(*object->m_localBase));
+#else
+        int padType = Joybus.GetPadType(*object->m_localBase);
+#endif /* TARGET_PC */
+        this->push(object, padType == 0x40000);
+        outResult = 0;
+        break;
+    }
+    case -0xED: {
+        CVector hitPosition;
+        hitPosition.x = reinterpret_cast<float*>(object->m_localBase)[0];
+        hitPosition.y = reinterpret_cast<float*>(object->m_localBase)[1];
+        hitPosition.z = reinterpret_cast<float*>(object->m_localBase)[2];
+        if (MapPcs.CheckHitCylinderNear(hitPosition, CVector(0.0f, -1000.0f, 0.0f), 0.0f, object->m_localBase[3]) != 0) {
+            MapPcs.CalcHitPosition(hitPosition);
+            *reinterpret_cast<float*>(object->m_localBase[4]) = hitPosition.y;
+            this->push(object, 1);
+            outResult = 0;
+            break;
+        } else {
+            this->push(object, 0);
+        }
+        outResult = 0;
+        break;
+    }
+    case -0xEE: {
+        const float* localFloats = reinterpret_cast<float*>(object->m_localBase);
+        AStar.addAstar(
+            localFloats[0],
+            localFloats[1],
+            localFloats[2],
+            object->m_localBase[3],
+            object->m_localBase[4]);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xEF:
+        AStar.calcAStar();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xF0: {
+        this->push(
+            object,
+#if TARGET_PC
+            static_cast<int>(m_spawnBits[gc_idx(*object->m_localBase)] & (1ULL << object->m_localBase[1])));
+#else
+            static_cast<int>(m_spawnBits[*object->m_localBase] & (1ULL << object->m_localBase[1])));
+#endif /* TARGET_PC */
+        outResult = 0;
+        break;
+    }
+    case -0xF1:
+        this->resetSpawnBit(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xF3: {
+        int result = this->GetSysControl(*object->m_localBase);
+        this->push(object, result);
+        outResult = 0;
+        break;
+    }
+    case -0xF4:
+        PartPcs.pppSetDebugHide(static_cast<unsigned char>(*object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        // fallthrough
+    case -0xF5:
+        Sound.SeMaxVolume(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xF6: {
+#if TARGET_PC
+        CCaravanWork& work = Game.m_caravanWorkArr[gc_idx(*object->m_localBase)];
+#else
+        CCaravanWork& work = Game.m_caravanWorkArr[*object->m_localBase];
+#endif /* TARGET_PC */
+        work.m_gil = object->m_localBase[1];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    }
+    case -0xF7:
+        MenuPcs.GetFont22()->SetTlutColor(*object->m_localBase + 0xB, object->m_localBase[1],
+                                          CColor(static_cast<u8>(object->m_localBase[2]),
+                                                 static_cast<u8>(object->m_localBase[3]),
+                                                 static_cast<u8>(object->m_localBase[4]),
+                                                 static_cast<u8>(object->m_localBase[5])));
+        MenuPcs.GetFont22()->FlushTlutColor();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xF8:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347addNoFreeSeGroup\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.AddNoFreeSeGroup(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x93:
+        if (System.GetErrorLevel() >= 3U) {
+            System.Printf(const_cast<char*>("\201\254\201\254\203X\203N\203\212\203v\203g\202\251\202\347addNoFreeWave\202\265\202\334\202\265\202\275\201B%d\n"), *object->m_localBase);
+        }
+        Sound.AddNoFreeWave(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xF9:
+        CameraPcs.SetFullScreenShadowCamLen(*reinterpret_cast<float*>(object->m_localBase));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xFA:
+        CGItemObj::ItemJump(*object->m_localBase, *reinterpret_cast<float*>(object->m_localBase + 1));
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xFB:
+        Game.SetNextScriptNewGame();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xFC:
+        AStar.m_flags = *object->m_localBase;
+        AStar.m_hitAttributeMask = object->m_localBase[1];
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0x30:
+        this->push(object, GraphicPcs.GetScreenFadeExecutingBit());
+        outResult = 0;
+        break;
+    case -0x31:
+        CGItemObj::DeleteAllFieldItem();
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA1:
+        CGItemObj::DispAllFieldItem(*object->m_localBase);
+        this->push(object, 0);
+        outResult = 0;
+        break;
+    case -0xA2:
+        this->push(object, static_cast<int>(OSTicksToMilliseconds(OSGetTick())));
+        outResult = 0;
+        break;
+    default:
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800B2F80
+ * PAL Size: 912b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CFlatRuntime::CStack* CFlatRuntime2::onSystemVal(CFlatRuntime::CObject*, int systemValue)
+{
+    CGame::CGameWork& gameWork = Game.m_gameWork;
+
+#if TARGET_PC
+    if (systemValue == kPortSysSeatCount) {
+        static CFlatRuntime::CStack s_seatCount;
+        s_seatCount.m_int = port_cflat_seat_count();
+        return &s_seatCount;
+    }
+    if (systemValue == kPortSysCameraScale) {
+        static CFlatRuntime::CStack s_cameraScale;
+        s_cameraScale.m_float = port_party_camera_scale();
+        return &s_cameraScale;
+    }
+    if (systemValue == kPortSysMogSeat) {
+        static CFlatRuntime::CStack s_mogSeat;
+        s_mogSeat.m_int = port_mog_script_seat();
+        return &s_mogSeat;
+    }
+    if (systemValue == kPortSysMogCounted) {
+        static CFlatRuntime::CStack s_mogCounted;
+        s_mogCounted.m_int = port_mog_script_counted();
+        return &s_mogCounted;
+    }
+#endif /* TARGET_PC */
+    if (systemValue <= -0x1000) {
+        int valueIndex = -0x1000 - systemValue;
+        unsigned int result = 0;
+        const unsigned short* row =
+            reinterpret_cast<const unsigned short*>(Game.m_itemTable) +
+            (0x5FF - valueIndex % 0x600) * 0x24;
+
+        switch (valueIndex / 0x600) {
+        case 0: result = row[0]; break;
+        case 1: result = row[1]; break;
+        case 2: result = row[2]; break;
+        case 3: result = row[3]; break;
+        case 4: result = row[4]; break;
+        case 5: result = row[5]; break;
+        case 6: result = row[6]; break;
+        case 7: result = row[7]; break;
+        case 8: result = row[8]; break;
+        case 9: result = row[9]; break;
+        case 10: result = row[10]; break;
+        case 0xB: result = row[0xB]; break;
+        case 0xC: result = row[0xC]; break;
+        case 0xD: result = row[0xD]; break;
+        case 0xE: result = row[0xE]; break;
+        case 0xF: result = row[0xF]; break;
+        case 0x10: result = row[0x10]; break;
+        case 0x11: result = row[0x11]; break;
+        case 0x12: result = row[0x12]; break;
+        case 0x13: result = row[0x13]; break;
+        case 0x14: result = row[0x14]; break;
+        case 0x15: result = row[0x15]; break;
+        case 0x16: result = row[0x16]; break;
+        case 0x17: result = row[0x17]; break;
+        case 0x18: result = row[0x18]; break;
+        case 0x19: result = row[0x19]; break;
+        case 0x1A: result = row[0x1A]; break;
+        case 0x1B: result = row[0x1B]; break;
+        case 0x1C: result = row[0x1C]; break;
+        case 0x1D: result = row[0x1D]; break;
+        case 0x1E: result = row[0x1E]; break;
+        case 0x1F: result = row[0x1F]; break;
+        case 0x20: result = row[0x20]; break;
+        case 0x21: result = row[0x21]; break;
+        case 0x22: result = row[0x22]; break;
+        case 0x23: result = row[0x23]; break;
+        default:
+            break;
+        }
+        m_nullVal.m_word = result;
+    } else if (systemValue <= -500) {
+        m_nullVal.m_word = Game.GetEvtFlag(systemValue + 0x9F3);
+
+    } else if (systemValue <= -200) {
+        int workIndex = systemValue + 0x1C7;
+        m_nullVal.m_word = static_cast<unsigned int>(static_cast<int>(gameWork.m_eventWork[workIndex]));
+    } else {
+        switch (systemValue) {
+        case -0x40:
+            m_nullVal.m_word = gameWork.m_scriptSysVal0;
+            break;
+        case -0x41:
+            m_nullVal.m_word = gameWork.m_timerA;
+            break;
+        case -0x42:
+            m_nullVal.m_word = gameWork.m_scriptGlobalTime;
+            break;
+        case -0x43:
+            m_nullVal.m_word = gameWork.m_frameCounter;
+            break;
+        case -0x47:
+        case -0x46:
+        case -0x45:
+        case -0x44:
+            {
+                int index = systemValue + 0x47;
+                m_nullVal.m_word = gameWork.m_wmBackupParams[index];
+            }
+            break;
+        case -0x56:
+        case -0x55:
+        case -0x54:
+        case -0x53:
+        case -0x52:
+        case -0x51:
+        case -0x50:
+        case -0x4F:
+        case -0x4E:
+        case -0x4D:
+        case -0x4C:
+        case -0x4B:
+        case -0x4A:
+        case -0x49:
+        case -0x48:
+            {
+                int index = systemValue + 0x56;
+                m_nullVal.m_word = gameWork.m_bossArtifactStageTable[index];
+            }
+            break;
+        case -0x65:
+        case -100:
+        case -99:
+        case -0x62:
+        case -0x61:
+        case -0x60:
+        case -0x5F:
+        case -0x5E:
+        case -0x5D:
+        case -0x5C:
+        case -0x5B:
+        case -0x5A:
+        case -0x59:
+        case -0x58:
+        case -0x57:
+            {
+                int index = systemValue + 0x65;
+                m_nullVal.m_word = gameWork.m_unkStageTable[index];
+            }
+            break;
+        case -0x66:
+            m_nullVal.m_word = gameWork.m_chaliceElement;
+            break;
+        case -0x6B:
+        case -0x6A:
+        case -0x69:
+        case -0x68:
+        case -0x67:
+            {
+                int index = systemValue + 0x6B;
+                m_nullVal.m_word = gameWork.m_eventHeader[index];
+            }
+            break;
+        case -0x73:
+        case -0x72:
+        case -0x71:
+        case -0x70:
+        case -0x6F:
+        case -0x6E:
+        case -0x6D:
+        case -0x6C: {
+            int index = systemValue + 0x73;
+            unsigned int charaValue;
+            if (Game.m_caravanWorkArr[index].m_shopState != 0) {
+                charaValue = Game.m_caravanWorkArr[index].m_id;
+            } else {
+                charaValue = 0;
+            }
+            m_nullVal.m_word = charaValue;
+            break;
+        }
+        case -0x76:
+            m_nullVal.m_word = gameWork.m_menuStageMode;
+            break;
+        case -0x78:
+            m_nullVal.m_word = gameWork.m_gameOverFlag;
+            break;
+#ifdef VERSION_GCCJGC
+        case -0x74:
+            break;
+#else
+        case -0x7A: {
+            unsigned int languageValue = 1;
+            switch (Game.m_gameWork.m_languageId) {
+            case 0:
+                languageValue = 1;
+                break;
+            case 1:
+#ifdef VERSION_GCCE01
+                languageValue = 2;
+#else
+                languageValue = 3;
+#endif
+                break;
+            case 2:
+                languageValue = 5;
+                break;
+            case 3:
+                languageValue = 6;
+                break;
+            case 4:
+                languageValue = 4;
+                break;
+            case 5:
+                languageValue = 7;
+                break;
+            default:
+                break;
+            }
+            m_nullVal.m_word = languageValue;
+            break;
+        }
+#endif
+        default:
+            break;
+        }
+    }
+
+    return &m_nullVal;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800BBDDC
+ * PAL Size: 1680b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CFlatRuntime2::onSetSystemVal(int systemValue, CFlatRuntime::CStack* stack, int setMode)
+{
+    CGame::CGameWork* gameWork = &Game.m_gameWork;
+#if TARGET_PC
+    if (systemValue <= -0x20000 && systemValue > -0x20004) {
+        s32* seat = port_wm_backup_seat(4 + (-0x20000 - systemValue));
+        stack[-1].m_word = *seat;
+        switch (setMode) {
+        case -1:
+            *seat = *seat - stack->m_word;
+            break;
+        case 0:
+            *seat = stack->m_word;
+            break;
+        case 1:
+            *seat = *seat + stack->m_word;
+            break;
+        }
+        return;
+    }
+#endif /* TARGET_PC */
+    if (systemValue > -0x1000) {
+        if (systemValue <= -500) {
+            int flagIndex = systemValue + 0x9F3;
+            int value = Game.GetEvtFlag(flagIndex);
+            stack[-1].m_word = value;
+
+            switch (setMode) {
+            case -1:
+                value = value - stack->m_word;
+                break;
+            case 0:
+                value = stack->m_word;
+                break;
+            case 1:
+                value = value + stack->m_word;
+                break;
+            }
+
+            Game.SetEvtFlag(flagIndex, value);
+        } else if (systemValue <= -200) {
+            int workIndex = systemValue + 0x1C7;
+            stack[-1].m_word = gameWork->m_eventWork[workIndex];
+            switch (setMode) {
+            case -1:
+                gameWork->m_eventWork[workIndex] =
+                    static_cast<short>(gameWork->m_eventWork[workIndex] - stack->m_word);
+                break;
+            case 0:
+                gameWork->m_eventWork[workIndex] = static_cast<short>(stack->m_word);
+                break;
+            case 1:
+                gameWork->m_eventWork[workIndex] =
+                    static_cast<short>(gameWork->m_eventWork[workIndex] + stack->m_word);
+                break;
+            }
+        } else {
+            switch (systemValue) {
+            case -0x40:
+                stack[-1].m_word = gameWork->m_scriptSysVal0;
+                switch (setMode) {
+                case -1:
+                    gameWork->m_scriptSysVal0 = gameWork->m_scriptSysVal0 - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_scriptSysVal0 = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_scriptSysVal0 = gameWork->m_scriptSysVal0 + stack->m_word;
+                    break;
+                }
+                break;
+            case -0x41:
+                stack[-1].m_word = gameWork->m_timerA;
+                switch (setMode) {
+                case -1:
+                    gameWork->m_timerA = gameWork->m_timerA - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_timerA = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_timerA = gameWork->m_timerA + stack->m_word;
+                    break;
+                }
+                break;
+            case -0x42:
+                stack[-1].m_word = gameWork->m_scriptGlobalTime;
+                switch (setMode) {
+                case -1:
+                    gameWork->m_scriptGlobalTime = gameWork->m_scriptGlobalTime - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_scriptGlobalTime = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_scriptGlobalTime = gameWork->m_scriptGlobalTime + stack->m_word;
+                    break;
+                }
+                break;
+            case -0x43:
+                stack[-1].m_word = gameWork->m_frameCounter;
+                switch (setMode) {
+                case -1:
+                    gameWork->m_frameCounter = gameWork->m_frameCounter - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_frameCounter = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_frameCounter = gameWork->m_frameCounter + stack->m_word;
+                    break;
+                }
+                break;
+            case -0x56:
+            case -0x55:
+            case -0x54:
+            case -0x53:
+            case -0x52:
+            case -0x51:
+            case -0x50:
+            case -0x4F:
+            case -0x4E:
+            case -0x4D:
+            case -0x4C:
+            case -0x4B:
+            case -0x4A:
+            case -0x49:
+            case -0x48: {
+                int workIndex = systemValue + 0x56;
+                stack[-1].m_word = gameWork->m_bossArtifactStageTable[workIndex];
+                switch (setMode) {
+                case -1:
+                    gameWork->m_bossArtifactStageTable[workIndex] = gameWork->m_bossArtifactStageTable[workIndex] - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_bossArtifactStageTable[workIndex] = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_bossArtifactStageTable[workIndex] = gameWork->m_bossArtifactStageTable[workIndex] + stack->m_word;
+                    break;
+                }
+                break;
+            }
+            case -0x65:
+            case -100:
+            case -99:
+            case -0x62:
+            case -0x61:
+            case -0x60:
+            case -0x5F:
+            case -0x5E:
+            case -0x5D:
+            case -0x5C:
+            case -0x5B:
+            case -0x5A:
+            case -0x59:
+            case -0x58:
+            case -0x57: {
+                int workIndex = systemValue + 0x65;
+                stack[-1].m_word = gameWork->m_unkStageTable[workIndex];
+                switch (setMode) {
+                case -1:
+                    gameWork->m_unkStageTable[workIndex] = gameWork->m_unkStageTable[workIndex] - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_unkStageTable[workIndex] = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_unkStageTable[workIndex] = gameWork->m_unkStageTable[workIndex] + stack->m_word;
+                    break;
+                }
+                break;
+            }
+            case -0x66:
+                stack[-1].m_word = gameWork->m_chaliceElement;
+                switch (setMode) {
+                case -1:
+                    gameWork->m_chaliceElement = gameWork->m_chaliceElement - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_chaliceElement = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_chaliceElement = gameWork->m_chaliceElement + stack->m_word;
+                    break;
+                }
+                break;
+            case -0x6B:
+            case -0x6A:
+            case -0x69:
+            case -0x68:
+            case -0x67: {
+                int workIndex = systemValue + 0x6B;
+                stack[-1].m_word = gameWork->m_eventHeader[workIndex];
+                switch (setMode) {
+                case -1:
+                    gameWork->m_eventHeader[workIndex] = gameWork->m_eventHeader[workIndex] - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_eventHeader[workIndex] = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_eventHeader[workIndex] = gameWork->m_eventHeader[workIndex] + stack->m_word;
+                    break;
+                }
+                break;
+            }
+            case -0x47:
+            case -0x46:
+            case -0x45:
+            case -0x44: {
+                int workIndex = systemValue + 0x47;
+                stack[-1].m_word = gameWork->m_wmBackupParams[workIndex];
+                switch (setMode) {
+                case -1:
+                    gameWork->m_wmBackupParams[workIndex] = gameWork->m_wmBackupParams[workIndex] - stack->m_word;
+                    break;
+                case 0:
+                    gameWork->m_wmBackupParams[workIndex] = stack->m_word;
+                    break;
+                case 1:
+                    gameWork->m_wmBackupParams[workIndex] = gameWork->m_wmBackupParams[workIndex] + stack->m_word;
+                    break;
+                }
+                break;
+            }
+            case -0x75:
+                stack[-1].m_word = static_cast<int>(Game.m_gameWork.m_bossArtifactStageIndex);
+                switch (setMode) {
+                case -1:
+                    Game.m_gameWork.m_bossArtifactStageIndex =
+                        static_cast<short>(Game.m_gameWork.m_bossArtifactStageIndex - stack->m_word);
+                    break;
+                case 0:
+                    Game.m_gameWork.m_bossArtifactStageIndex = static_cast<short>(stack->m_word);
+                    break;
+                case 1:
+                    Game.m_gameWork.m_bossArtifactStageIndex =
+                        static_cast<short>(Game.m_gameWork.m_bossArtifactStageIndex + stack->m_word);
+                    break;
+                }
+                break;
+            case -0x76: {
+                unsigned int value = static_cast<unsigned int>(gameWork->m_menuStageMode);
+                stack[-1].m_word = value;
+                switch (setMode) {
+                case -1:
+                    value = value - stack->m_word;
+                    break;
+                case 0:
+                    value = stack->m_word;
+                    break;
+                case 1:
+                    value = value + stack->m_word;
+                    break;
+                }
+                MenuPcs.ChgPlayModeFromScript(value != 0);
+                break;
+            }
+            case -0x77:
+                stack[-1].m_word = static_cast<unsigned int>(Game.m_gameWork.m_soundOptionFlag);
+                switch (setMode) {
+                case -1:
+                    Game.m_gameWork.m_soundOptionFlag =
+                        static_cast<unsigned char>(Game.m_gameWork.m_soundOptionFlag - stack->m_word);
+                    break;
+                case 0:
+                    Game.m_gameWork.m_soundOptionFlag = static_cast<unsigned char>(stack->m_word);
+                    break;
+                case 1:
+                    Game.m_gameWork.m_soundOptionFlag =
+                        static_cast<unsigned char>(Game.m_gameWork.m_soundOptionFlag + stack->m_word);
+                    break;
+                }
+                break;
+            case -0x79: {
+                short* optionValue = reinterpret_cast<short*>(&Game.m_gameWork.m_optionValue);
+                stack[-1].m_word = *optionValue;
+                switch (setMode) {
+                case -1:
+                    *optionValue = static_cast<short>(*optionValue - stack->m_word);
+                    break;
+                case 0:
+                    *optionValue = static_cast<short>(stack->m_word);
+                    break;
+                case 1:
+                    *optionValue = static_cast<short>(*optionValue + stack->m_word);
+                    break;
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+}

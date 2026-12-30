@@ -1,0 +1,112 @@
+#include "ffcc/pppYmLookOn.h"
+#include "global.h"
+#include "ffcc/gobject.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include <dolphin/mtx.h>
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d88c8
+ * PAL Size: 476b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppFrameYmLookOn(pppYmLookOn* lookOn, struct pppYmLookOnStep* step, struct _pppCtrlTable* ctrl)
+{
+    struct _pppMngSt* pppMngSt;
+    CGObject* owner;
+#if TARGET_PC
+    GCPtr<CGObject>* work; // the GameCube's 4-byte work slot (see pppConstructYmLookOn)
+#else
+    CGObject** work;
+#endif /* TARGET_PC */
+    Vec toEffect;
+    Vec axisX;
+    Vec axisY;
+    Vec axisZ;
+    Vec targetPos;
+    Vec effectPos;
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    pppMngSt = ppvMng;
+    owner = pppMngSt->m_lookTarget;
+#if TARGET_PC
+    work = (GCPtr<CGObject>*)(lookOn->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#else
+    work = (CGObject**)(lookOn->m_workArea + ctrl->m_serializedDataOffsets[0]);
+#endif /* TARGET_PC */
+    if (owner == nullptr) {
+        if (*work == nullptr) {
+            return;
+        }
+    }
+    *work = owner;
+    if (owner == nullptr) {
+        owner = *work;
+    }
+
+    targetPos = owner->m_worldPosition;
+    targetPos.y += step->m_dataValIndex;
+    effectPos.x = ppvMng->m_matrix.value[0][3];
+    effectPos.y = ppvMng->m_matrix.value[1][3];
+    effectPos.z = ppvMng->m_matrix.value[2][3];
+    PSVECSubtract(&effectPos, &targetPos, &toEffect);
+
+    f32 initialZero = 0.0f;
+    if (((initialZero != toEffect.x) || (initialZero != toEffect.y)) || (initialZero != toEffect.z)) {
+        PSVECNormalize(&toEffect, &axisZ);
+        axisX.x = axisZ.z;
+        axisX.y = 0.0f;
+        axisX.z = -axisZ.x;
+        f32 zero = 0.0f;
+        if ((zero == axisZ.z) && (zero == axisX.z)) {
+            axisX.x = 1.0f;
+            axisX.y = 0.0f;
+            axisX.z = 0.0f;
+            axisY.x = 0.0f;
+            axisY.y = 0.0f;
+            axisY.z = 1.0f;
+        } else {
+            PSVECNormalize(&axisX, &axisX);
+            PSVECCrossProduct(&axisZ, &axisX, &axisY);
+            PSVECNormalize(&axisY, &axisY);
+        }
+        ppvMng->m_matrix.value[0][0] = axisX.x;
+        ppvMng->m_matrix.value[1][0] = axisX.y;
+        ppvMng->m_matrix.value[2][0] = axisX.z;
+        ppvMng->m_matrix.value[0][1] = axisY.x;
+        ppvMng->m_matrix.value[1][1] = axisY.y;
+        ppvMng->m_matrix.value[2][1] = axisY.z;
+        ppvMng->m_matrix.value[0][2] = axisZ.x;
+        ppvMng->m_matrix.value[1][2] = axisZ.y;
+        ppvMng->m_matrix.value[2][2] = axisZ.z;
+        pppSetFpMatrix(pppMngSt);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d8aa4
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppConstructYmLookOn(pppYmLookOn* lookOn, struct _pppCtrlTable* ctrl)
+{
+#if TARGET_PC
+    // the work slot is 4 bytes on the GameCube; written as an 8-byte CGObject* (here and
+    // in pppFrameYmLookOn) it zeroed the next 4 bytes, the object's first per-stage step slot
+    // (m_workBaseOffset): desert_1's null step in pppFrameYmLookOn (0x4) and _pppDeadPart (0x8)
+    *(GCPtr<CGObject>*)(lookOn->m_workArea + ctrl->m_serializedDataOffsets[0]) = 0;
+#else
+    *(CGObject**)(lookOn->m_workArea + ctrl->m_serializedDataOffsets[0]) = 0;
+#endif /* TARGET_PC */
+}

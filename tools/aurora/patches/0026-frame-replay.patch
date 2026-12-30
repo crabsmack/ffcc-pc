@@ -1,0 +1,435 @@
+ffcc-pc patch 0026: frame replay for the port's high frame rate
+
+Why: the high frame rate
+draws the frames between two logic frames without running game code again: the port records each
+frame's FIFO bytes and parses them again with blended matrices. The game logic stays at 29.97 Hz.
+
+What (include/aurora/frame_replay.h; nothing changes unless the app uses it):
+- aurora_set_fifo_tap: every chunk of FIFO bytes the processor parsed, handed over in stream order
+  on the processing thread (lib/gx/fifo.cpp process_to).
+- GXAuroraPortTag(id): a GX_AURORA sub-command 0x0F00 + u32, a no-op when processed live; not
+  written while a display list is being built.
+- aurora_replay(data, size, hooks): parses a recorded stream in the current frame on the calling
+  thread when the FIFO is idle; the hooks see the tags and may rewrite XF writes (matrices,
+  projection registers), GX_AURORA_LOAD_PROJECTION_FULL and vertex array bases. In a replay the
+  destroy commands, readback captures and draw-done callback are skipped, and the EFB copies it
+  makes go to keys of their own (the address with bit 62 set; a copy writes no RAM): a live frame
+  never reads a replay's copy, a replay reads its own copy of an address when one exists.
+- aurora_set_frame_silent: the frame being recorded neither updates the held XFB (patch 0013) nor
+  presents; aurora_last_frame_content: whether the last finished frame drew or made a display copy.
+
+
+
+diff --git a/include/aurora/frame_replay.h b/include/aurora/frame_replay.h
+new file mode 100644
+index 0000000..95293a9
+--- /dev/null
++++ b/include/aurora/frame_replay.h
+@@ -0,0 +1,59 @@
++#ifndef AURORA_FRAME_REPLAY_H
++#define AURORA_FRAME_REPLAY_H
++
++/*
++ * ffcc-pc patch 0026: frame replay (the port's high frame rate).
++ *
++ * - A FIFO tap: every chunk of FIFO bytes the processor has parsed (live frames only, never a
++ *   replay) is handed to the tap, on the processing thread, in stream order.
++ * - Port tags: GXAuroraPortTag(id) writes a no-op command (GX_AURORA sub-command 0x0F00 + u32) into
++ *   the FIFO; nothing is written while a display list is being built (the game's buffer is never
++ *   touched). The processor ignores it, except that a replay hands it to the hooks.
++ * - aurora_replay(data, size, hooks): parses a recorded stream again inside the current frame, on
++ *   the calling thread (the FIFO must be drained: call between aurora_begin_frame and
++ *   aurora_end_frame with no GX work pending). The hooks see each tag, may rewrite each XF write to
++ *   matrix memory or the projection (big-endian words, as in the FIFO) and each vertex array base.
++ *   In a replay the texture/TLUT/copy destroys, the readback captures and the draw-done callback
++ *   are skipped (they happened when the stream was live).
++ * - aurora_set_frame_silent(on): the frame being recorded neither updates the held XFB (patch
++ *   0013) nor presents; its GPU work still runs (EFB copies, readbacks).
++ * - aurora_last_frame_content(): whether the last finished frame drew or made a display copy.
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#else
++#include <stdbool.h>
++#endif
++
++typedef void (*AuroraFifoTap)(const uint8_t* data, uint32_t size, void* user);
++void aurora_set_fifo_tap(AuroraFifoTap tap, void* user);
++
++void GXAuroraPortTag(uint32_t id);
++
++typedef struct AuroraReplayHooks {
++  void (*tag)(uint32_t id, void* user);
++  /* an XF write: addr as in the FIFO, count words, data big-endian; return a replacement (count
++     big-endian words) or NULL to keep it */
++  const uint8_t* (*xf)(uint32_t addr, uint32_t count, const uint8_t* data, void* user);
++  /* GX_AURORA_LOAD_PROJECTION_FULL: m row-major, host floats; rewrite in place */
++  void (*projection)(float m[16], void* user);
++  /* GX_AURORA_LOAD_ARRAYBASE: attr GX_VA_*; rewrite *addr (same size) or leave it */
++  void (*array_base)(uint32_t attr, uint64_t* addr, uint32_t size, void* user);
++  void* user;
++} AuroraReplayHooks;
++
++/* returns false when the FIFO had pending work (nothing replayed) */
++bool aurora_replay(const uint8_t* data, uint32_t size, const AuroraReplayHooks* hooks);
++bool aurora_in_replay(void);
++
++void aurora_set_frame_silent(bool silent);
++bool aurora_last_frame_content(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+index 60a64be..fe106bf 100644
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -151,6 +151,12 @@ extern "C" {
+  */
+ #define GX_AURORA_CLEAR 0x0052
+ 
++/**
++ * ffcc-pc patch 0026: a port tag (aurora/frame_replay.h), followed by a u32 id. A no-op when
++ * processed live; a replay hands the id to its hooks.
++ */
++#define GX_AURORA_PORT_TAG 0x0F00
++
+ #define GX2_SET_POLYGON_OFFSET 0x1000
+ 
+ /*
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+index 6cfb354..a2b3e33 100644
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -56,6 +56,16 @@ void AuroraSetDrawsBlocking(bool blocking) {
+   GX_WRITE_U8(blocking);
+ }
+ 
++// ffcc-pc patch 0026: a no-op tag in the FIFO for the port's frame replay (aurora/frame_replay.h);
++// never into a display list the game is building
++extern "C" void GXAuroraPortTag(uint32_t id) {
++  if (aurora::gx::fifo::in_display_list()) {
++    return;
++  }
++  GX_WRITE_AURORA(GX_AURORA_PORT_TAG);
++  GX_WRITE_U32(id);
++}
++
+ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
+   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
+   GX_WRITE_F32(left);
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index ba5ac39..eb5f082 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -21,6 +21,7 @@
+ #include "../window.hpp"
+ #include "../internal.hpp"
+ #include <aurora/present_hold.h>
++#include <aurora/frame_replay.h>
+ 
+ #include <array>
+ #include <atomic>
+@@ -38,6 +39,7 @@
+ 
+ namespace aurora::gfx {
+ using namespace detail;
++extern bool g_frameSilent;   // ffcc-pc patch 0026 (below, with the present hold)
+ 
+ namespace {
+ constexpr Module Log{"aurora::gfx"};
+@@ -703,6 +705,9 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   // ffcc-pc patch 0012: a present stream's item is taken the same way (one per primary present);
+   // its info is the present's sequence number and whether this frame made a display copy
+   static uint64_t s_presentSeq = 0;
++  if (g_frameSilent) {   // ffcc-pc patch 0026: no present (and no readback or stream item taken)
++    return;
++  }
+   const uint64_t seq = s_presentSeq++;
+   present::TargetSnapshot target = efb.xfb;
+   bool stream = false;
+@@ -1496,6 +1501,9 @@ PipelineRef pipeline_ref(const rmlui::PipelineConfig& config) {
+ // ffcc-pc patch 0013: the present hold (include/aurora/present_hold.h)
+ static std::atomic_bool g_presentHold{false};
+ static bool g_frameDisplayCopy = false;   // a GXCopyDisp in the frame being recorded
++// ffcc-pc patch 0026 (aurora/frame_replay.h): a silent frame neither updates the XFB nor presents
++bool g_frameSilent = false;
++bool g_lastFrameContent = false;
+ 
+ void note_display_copy() noexcept { g_frameDisplayCopy = true; }
+ 
+@@ -1511,8 +1519,9 @@ void finish() {
+   // last picture instead of the EFB the frame start cleared
+   const bool content = g_recorder.drawCallCount > 0 || g_frameDisplayCopy;
+   g_frameDisplayCopy = false;
++  g_lastFrameContent = content;   // ffcc-pc patch 0026
+   if (g_recorder.currentRenderPass != UINT32_MAX && content && !g_config.emulateXfb &&
+-      g_presentHold.load(std::memory_order_relaxed)) {
++      g_presentHold.load(std::memory_order_relaxed) && !g_frameSilent) {
+     const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+     const auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
+     if (color.view && color.view.Get() == current_frame_packet().efb.color.view.Get() && color.size.width &&
+@@ -1633,3 +1642,7 @@ void pop_debug_group() {
+ // ffcc-pc patch 0013: C API (include/aurora/present_hold.h)
+ void aurora_set_present_hold(bool on) { aurora::gfx::g_presentHold.store(on, std::memory_order_relaxed); }
+ bool aurora_get_present_hold(void) { return aurora::gfx::g_presentHold.load(std::memory_order_relaxed); }
++
++// ffcc-pc patch 0026: C API (include/aurora/frame_replay.h)
++void aurora_set_frame_silent(bool silent) { aurora::gfx::g_frameSilent = silent; }
++bool aurora_last_frame_content(void) { return aurora::gfx::g_lastFrameContent; }
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+index e846a89..72b1666 100644
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -1,5 +1,8 @@
+ #include "command_processor.hpp"
+ 
++#include <aurora/frame_replay.h>
++#include "fifo.hpp"
++
+ #include "../gfx/recording.hpp"
+ #include "../internal.hpp"
+ #include "dolphin/gd/GDGeometry.h"
+@@ -213,6 +216,24 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
+ static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
+ static void handle_aurora(ByteReader& reader) noexcept;
+ 
++// ffcc-pc patch 0026: the hooks of the replay running on this thread (aurora/frame_replay.h)
++static const AuroraReplayHooks* sReplay = nullptr;
++
++// A replay's EFB copies go to their own keys (the address with bit 62 set, never dereferenced: a copy
++// writes no RAM), so the live frames never read a copy a replay made, and a replay reads its own
++// copy of an address when one exists (made earlier in it, or by the replay before: the previous
++// picture shown, which is what an effect sampling last frame's copy wants), else the live one.
++static const void* replay_key(const void* p) noexcept {
++  return reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(p) ^ (uintptr_t{1} << 62));
++}
++static const void* replay_copy_src(const void* p) noexcept {
++  if (sReplay == nullptr || p == nullptr) {
++    return p;
++  }
++  const void* k = replay_key(p);
++  return g_gxState.copyTextures.contains(k) ? k : p;
++}
++
+ ProcessResult process(const u8* data, u32 size) noexcept {
+   ZoneScoped;
+   ByteReader reader{{data, size}};
+@@ -244,7 +265,14 @@ ProcessResult process(const u8* data, u32 size) noexcept {
+       const u32 header = reader.read<u32>();
+       const u32 count = ((header >> 16) & 0xFFFF) + 1;
+       const u16 addr = header & 0xFFFF;
+-      handle_xf(addr, reader.take(count * sizeof(u32)));
++      const auto xfData = reader.take(count * sizeof(u32));
++      if (sReplay != nullptr && sReplay->xf != nullptr) {   // ffcc-pc patch 0026
++        if (const u8* repl = sReplay->xf(addr, count, xfData.data(), sReplay->user); repl != nullptr) {
++          handle_xf(addr, std::span<const u8>{repl, count * sizeof(u32)});
++          break;
++        }
++      }
++      handle_xf(addr, xfData);
+       break;
+     }
+ 
+@@ -606,9 +634,16 @@ void handle_aurora(ByteReader& reader) noexcept {
+     set_render_scissor({left, top, width, height});
+   } else if (subCmd == GX_AURORA_LOAD_PROJECTION_FULL) {
+     auto& proj = g_gxState.proj;
++    float full[16];
++    for (int i = 0; i < 16; ++i) {
++      full[i] = reader.read<f32>();
++    }
++    if (sReplay != nullptr && sReplay->projection != nullptr) {   // ffcc-pc patch 0026
++      sReplay->projection(full, sReplay->user);
++    }
+     for (int r = 0; r < 4; ++r) {
+       for (int c = 0; c < 4; ++c) {
+-        proj[r][c] = reader.read<f32>();
++        proj[r][c] = full[r * 4 + c];
+       }
+     }
+     // Invalidate projection XF regs
+@@ -618,9 +653,12 @@ void handle_aurora(ByteReader& reader) noexcept {
+     g_gxState.dirty |= DirtyUniform;
+   } else if (subCmd >= GX_AURORA_LOAD_ARRAYBASE && subCmd <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
+     const u32 attrIdx = subCmd - GX_AURORA_LOAD_ARRAYBASE + GX_VA_POS;
+-    const u64 arrayAddr = reader.read<u64>();
++    u64 arrayAddr = reader.read<u64>();
+     const u32 arraySize = reader.read<u32>();
+     const bool le = reader.read<u8>() == 1;
++    if (sReplay != nullptr && sReplay->array_base != nullptr) {   // ffcc-pc patch 0026
++      sReplay->array_base(attrIdx, &arrayAddr, arraySize, sReplay->user);
++    }
+ 
+     auto& array = g_gxState.arrays[attrIdx];
+     const auto newData = reinterpret_cast<void*>(arrayAddr);
+@@ -639,7 +677,7 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const auto texMapId = reader.read<u8>();
+     CHECK(texMapId < MaxTextures, "invalid texture map id {}", texMapId);
+     auto& slot = g_gxState.loadedTextures[texMapId];
+-    const auto newData = reinterpret_cast<const void*>(reader.read<u64>());
++    const auto newData = replay_copy_src(reinterpret_cast<const void*>(reader.read<u64>()));
+     const u32 newWidth = reader.read<u32>();
+     const u32 newHeight = reader.read<u32>();
+     const auto newFormat = static_cast<GXTexFmt>(reader.read<u32>());
+@@ -669,7 +707,7 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const auto texMapId = reader.read<u8>();
+     CHECK(texMapId < MaxTextures, "invalid texture map id {}", texMapId);
+     auto& slot = g_gxState.loadedTextures[texMapId];
+-    const auto newData = reinterpret_cast<const void*>(reader.read<u64>());
++    const auto newData = replay_copy_src(reinterpret_cast<const void*>(reader.read<u64>()));
+     if (slot.data != newData) {
+       slot.data = newData;
+       slot.texObjId = 0;
+@@ -734,6 +772,9 @@ void handle_aurora(ByteReader& reader) noexcept {
+     g_gxState.texCopyDstWide = true;
+   } else if (subCmd == GX_AURORA_LOAD_COPY_DEST) {
+     g_gxState.texCopyDest = reinterpret_cast<const void*>(reader.read<u64>());
++    if (sReplay != nullptr) {   // ffcc-pc patch 0026: a replay's EFB copies are its own (replay_copy_src)
++      g_gxState.texCopyDest = replay_key(g_gxState.texCopyDest);
++    }
+   } else if (subCmd == GX_AURORA_LOAD_DISP_COPY_SRC) {
+     const s32 left = reader.read<s32>();
+     const s32 top = reader.read<s32>();
+@@ -751,11 +792,25 @@ void handle_aurora(ByteReader& reader) noexcept {
+   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
+     gfx::end_offscreen();
+   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
+-    evict_texture_object(reader.read<u32>());
++    const u32 id = reader.read<u32>();
++    if (sReplay == nullptr) {   // ffcc-pc patch 0026: a replay leaves what the live stream destroyed
++      evict_texture_object(id);
++    }
+   } else if (subCmd == GX_AURORA_DESTROY_TLUT) {
+-    evict_tlut_object(reader.read<u32>());
++    const u32 id = reader.read<u32>();
++    if (sReplay == nullptr) {
++      evict_tlut_object(id);
++    }
+   } else if (subCmd == GX_AURORA_DESTROY_COPY_TEX) {
+-    evict_copy_texture(reinterpret_cast<const void*>(reader.read<u64>()));
++    const auto* dest = reinterpret_cast<const void*>(reader.read<u64>());
++    if (sReplay == nullptr) {
++      evict_copy_texture(dest);
++    }
++  } else if (subCmd == GX_AURORA_PORT_TAG) {   // ffcc-pc patch 0026
++    const u32 id = reader.read<u32>();
++    if (sReplay != nullptr && sReplay->tag != nullptr) {
++      sReplay->tag(id, sReplay->user);
++    }
+   } else if (subCmd == GX_AURORA_DRAW_SIZED) {
+     const u8 cmd = reader.read<u8>();
+     const u32 byteLen = reader.read<u32>();
+@@ -833,3 +888,26 @@ void clear_draw_cache() noexcept {
+ }
+ 
+ } // namespace aurora::gx::fifo
++
++// ffcc-pc patch 0026: a recorded stream parsed again in the current frame (aurora/frame_replay.h)
++bool aurora_replay(const uint8_t* data, uint32_t size, const AuroraReplayHooks* hooks) {
++  using namespace aurora::gx::fifo;
++  if (!idle()) {
++    return false;
++  }
++  sReplay = hooks;
++  g_inReplay = true;
++  uint32_t off = 0;
++  while (off < size) {
++    const ProcessResult r = process(data + off, size - off);   // a draw-done stops a pass: go on, no callback
++    if (r.bytesProcessed == 0) {
++      break;
++    }
++    off += r.bytesProcessed;
++  }
++  g_inReplay = false;
++  sReplay = nullptr;
++  return true;
++}
++
++bool aurora_in_replay(void) { return aurora::gx::fifo::g_inReplay; }
+diff --git a/lib/gx/fifo.cpp b/lib/gx/fifo.cpp
+index 3c62a6d..e081c1f 100644
+--- a/lib/gx/fifo.cpp
++++ b/lib/gx/fifo.cpp
+@@ -11,7 +11,18 @@
+ 
+ #include <tracy/Tracy.hpp>
+ 
++#include <aurora/frame_replay.h>
++
++// ffcc-pc patch 0026: the FIFO tap (aurora/frame_replay.h)
++static std::atomic<AuroraFifoTap> sTap{nullptr};
++static void* sTapUser = nullptr;
++void aurora_set_fifo_tap(AuroraFifoTap tap, void* user) {
++  sTapUser = user;
++  sTap.store(tap, std::memory_order_release);
++}
++
+ namespace aurora::gx::fifo {
++bool g_inReplay = false;
+ namespace detail {
+ uint8_t* sBufferData = nullptr;
+ uint32_t sBufferSize = 0;
+@@ -60,6 +71,10 @@ void process_to(uint64_t target, std::memory_order order) noexcept {
+       const auto start = static_cast<uint32_t>(processed - sStreamBase);
+       const auto size = static_cast<uint32_t>(target - processed);
+       result = process(detail::sBufferData + start, size);
++      // ffcc-pc patch 0026: the parsed bytes to the port's tap, in stream order
++      if (const auto tap = sTap.load(std::memory_order_acquire); tap != nullptr && result.bytesProcessed > 0) {
++        tap(detail::sBufferData + start, result.bytesProcessed, sTapUser);
++      }
+     }
+     AURORA_ASSERT(result.bytesProcessed > 0 && result.bytesProcessed <= target - processed,
+                   "FIFO processor made invalid progress: processed {} of {} remaining bytes", result.bytesProcessed,
+@@ -282,4 +297,9 @@ void clear_buffer() {
+   sPendingDraws = 0;
+ }
+ 
++bool idle() noexcept {
++  return detail::sBufferSize == 0 && !detail::sInDisplayList &&
++         sPublished.load(std::memory_order_acquire) == sProcessed.load(std::memory_order_acquire);
++}
++
+ } // namespace aurora::gx::fifo
+diff --git a/lib/gx/fifo.hpp b/lib/gx/fifo.hpp
+index c7a319a..b04c63f 100644
+--- a/lib/gx/fifo.hpp
++++ b/lib/gx/fifo.hpp
+@@ -112,4 +112,8 @@ const uint8_t* get_buffer_data();
+ uint32_t get_buffer_size();
+ void clear_buffer();
+ 
++// ffcc-pc patch 0026 (aurora/frame_replay.h): nothing buffered or in flight; a replay is running
++bool idle() noexcept;
++extern bool g_inReplay;
++
+ } // namespace aurora::gx::fifo
+diff --git a/lib/gx/readback.cpp b/lib/gx/readback.cpp
+index 4a97a4e..e79f6b2 100644
+--- a/lib/gx/readback.cpp
++++ b/lib/gx/readback.cpp
+@@ -198,6 +198,9 @@ void handle_capture_peeks(ByteReader& reader) {
+     color |= isColor;
+   }
+ 
++  if (fifo::g_inReplay) {   // ffcc-pc patch 0026: captured when the stream was live
++    return;
++  }
+   const auto capture = gfx::readback_capture();
+   if (!capture.active) {
+     fail("no active frame to capture");
+@@ -257,6 +260,9 @@ void handle_capture_copies(ByteReader& reader) {
+     key = reader.read<u64>();
+     source = reinterpret_cast<const void*>(reader.read<u64>());
+   }
++  if (fifo::g_inReplay) {   // ffcc-pc patch 0026: captured when the stream was live
++    return;
++  }
+ 
+   std::vector<Output> outputs;
+   std::vector<std::pair<gfx::TextureHandle, CopyPackParams>> packs;

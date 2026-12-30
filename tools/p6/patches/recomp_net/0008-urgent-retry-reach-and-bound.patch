@@ -1,0 +1,71 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index e37e618..0465abd 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -223,6 +223,10 @@ struct RNetRbDriver {
+     /* ffcc-pc: set while an owed correction is retried past the
+      * cooldown because it is about to leave the snapshot ring (rb_owed_urgent). */
+     int      owed_urgent;
++    /* 0008: the owed tick (+1; 0 = none) being retried urgently, and how often */
++    uint32_t urgent_tick;
++    uint32_t urgent_tries;
++#define RB_URGENT_TRIES 4u
+ 
+     /* Live-tip restore. Loading the baseline rewinds the engine; an abort
+      * after that (baseline fork, missing row) used to leave it on the load
+@@ -3560,7 +3564,25 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+         if (rb_owed_first(d, &t0, &s0) && d->sim > t0) {
+             uint32_t reach = d->cfg.snap_depth * (d->snap_interval ? d->snap_interval : 1u);
+             uint32_t ahead = (uint32_t)d->prediction_cap + (uint32_t)rb_input_delay(d) + 2u;
+-            uint32_t lim = reach > ahead + 2u ? reach - ahead : 2u;
++            uint32_t lim;
++            /* 0008: how far ahead the peers really run (their tips less D, plus
++             * the round trip in ticks): at 4 seats, 60 ms + 5 % loss they ran
++             * 14 ahead and refused an urgent retry the static P + D + 2 allowed
++             * ("no snapshot at load tick (ring oldest=2860, our sim=2892)"). */
++            {
++                RNetSession *ss = rb_session(d);
++                int sl, nsl = rb_slot_count(d), loc = rb_local_slot(d);
++                uint32_t D = (uint32_t)rb_input_delay(d), rtt_t = d->rtt_ema_ms / 16u + 1u;
++                for (sl = 0; ss && sl < nsl; ++sl) {
++                    rnet_u32 tip;
++                    if (sl == loc || !(rb_expect_mask(d) & (1u << sl)) ||
++                        !rnet_session_remote_tip(ss, sl, &tip))
++                        continue;
++                    if (tip > d->sim + D && tip - D - d->sim + rtt_t + 2u > ahead)
++                        ahead = tip - D - d->sim + rtt_t + 2u;
++                }
++            }
++            lim = reach > ahead + 2u ? reach - ahead : 2u;
+             if (d->sim - t0 >= lim)
+                 urgent = 1;
+         }
+@@ -3606,6 +3628,28 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+                 rb_owed_clear_span(d, t, t);
+                 return;
+             }
++            /* 0008: an urgent retry the peers keep refusing (their snapshots no
++             * longer reach the load tick) became an abort storm: 4 seats, 60 ms
++             * + 5 % loss, seat 3 reopened load=2851 every few ticks, ~2,200
++             * aborts, no tick confirmed for 120 s. Bounded: after
++             * RB_URGENT_TRIES refused urgent opens of one tick the correction is
++             * declared LOST (said so; the chain then names any fork it leaves). */
++            if (urgent) {
++                if (d->urgent_tick != t + 1u) {
++                    d->urgent_tick = t + 1u;
++                    d->urgent_tries = 0u;
++                }
++                if (++d->urgent_tries > RB_URGENT_TRIES) {
++                    rb_log(d, "RB correction LOST tick=%u slot=%d — %u urgent "
++                              "retries refused: the peers' snapshots no longer "
++                              "reach it. This peer ran that tick on input its "
++                              "owner never sent; unless the guest ignored that "
++                              "input, the peers now differ.\n",
++                           (unsigned)t, oslot, (unsigned)RB_URGENT_TRIES);
++                    rb_owed_clear_span(d, t, t);
++                    return;
++                }
++            }
+             rb_log(d, "RB correction retried tick=%u slot=%d — the episode "
+                       "that should have applied it did not commit%s\n",
+                    (unsigned)t, oslot,

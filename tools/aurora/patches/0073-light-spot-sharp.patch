@@ -1,0 +1,50 @@
+ffcc-pc patch 0073: GXInitLightSpot's SHARP and RING1 angle terms as the SDK computes them
+
+Why: Mushroom Forest's floors and mushrooms were burnt out to white
+(Dolphin draws them normally). The game's spot lights use GX_SP_SHARP. The SDK (GXLight.c) has d = 1 / (1 - cr)^2 and
+a0 = d * cr * (cr - 2), a1 = 2 * d, a2 = -d, so a light is 1 on its axis and 0 at the cutoff. Here a0 lacked the
+division: every such light was far too strong and did not end at its cutoff.
+RING1's a0 is -4 * cr * d in the SDK (a2 * cr); here its sign was wrong. The game doesn't use it.
+AURORA_GX_PLANT_SPOT_SHARP (include/aurora/gx_plant.h; the port: FFCC_PLANT=spot_sharp) brings upstream's SHARP back.
+
+diff --git a/include/aurora/gx_plant.h b/include/aurora/gx_plant.h
+--- a/include/aurora/gx_plant.h
++++ b/include/aurora/gx_plant.h
+@@ -21,6 +21,8 @@
+ /* patch 0063: GXInvalidateTexAll a no-op and a TLUT object's load not re-read (upstream): a texture or
+  * palette the CPU rewrote in place stays as first uploaded */
+ #define AURORA_GX_PLANT_TEX_STALE 0x8u
++/* patch 0073: GXInitLightSpot's GX_SP_SHARP without a0's division by (1 - cr)^2 (upstream) */
++#define AURORA_GX_PLANT_SPOT_SHARP 0x10u
+ 
+ void aurora_set_gx_plant(unsigned int flags);
+ unsigned int aurora_get_gx_plant(void);
+diff --git a/lib/dolphin/gx/GXLighting.cpp b/lib/dolphin/gx/GXLighting.cpp
+--- a/lib/dolphin/gx/GXLighting.cpp
++++ b/lib/dolphin/gx/GXLighting.cpp
+@@ -1,5 +1,7 @@
+ #include "gx.hpp"
+ #include "__gx.h"
++
++#include <aurora/gx_plant.h>
+ 
+ #include <atomic>
+ 
+@@ -71,14 +73,15 @@
+     break;
+   case GX_SP_SHARP: {
+     const float d = (1.f - cr) * (1.f - cr);
+-    a0 = cr * (cr - 2.f);
++    // ffcc-pc patch 0073: the SDK's a0 is divided too; the planted control brings upstream's back
++    a0 = cr * (cr - 2.f) / ((aurora_get_gx_plant() & AURORA_GX_PLANT_SPOT_SHARP) != 0 ? 1.f : d);
+     a1 = 2.f / d;
+     a2 = -1.f / d;
+     break;
+   }
+   case GX_SP_RING1: {
+     const float d = (1.f - cr) * (1.f - cr);
+-    a0 = 4.f * cr / d;
++    a0 = -4.f * cr / d; // ffcc-pc patch 0073: the SDK's sign (a2 * cr)
+     a1 = 4.f * (1.f + cr) / d;
+     a2 = -4.f / d;
+     break;

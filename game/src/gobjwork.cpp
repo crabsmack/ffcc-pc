@@ -1,0 +1,2748 @@
+#include "ffcc/gobjwork.h"
+#include "ffcc/itemobj.h"
+#include "ffcc/cflat_runtime2.h"
+#include "ffcc/gbaque.h"
+#include "ffcc/joybus.h"
+#include "ffcc/linkage.h"
+#include "ffcc/partyobj.h"
+#include "ffcc/mes.h"
+#include "ffcc/game.h"
+#include "ffcc/p_menu.h"
+#include "ffcc/system.h"
+#include "ffcc/joybusconst.h"
+#ifdef VERSION_GCCP01
+#include "ffcc/cardconst.h"
+#endif
+#include <PowerPC_EABI_Support/Runtime/New.h>
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+#if TARGET_PC
+#include "ffcc/memory.h"
+#include "../../port/dm/console_wild.h"
+
+extern "C" int port_player_hp_percent(int numPlayer, int row32, int row33);       // port/p7/players.cpp
+extern "C" void port_player_hp_note(int numPlayer, unsigned before, unsigned after);
+
+namespace {
+// Game.m_bossArtifactBase's halfword at p as the console reads it.
+// Inside the table (m_cFlatDataArr[3]'s DATA block 3, swapped to native at load): the port's
+// value. Past it: the heap block holding p, found along the chain from the table's own block, and
+// served by console_wild_owner_u16's owner table; an owner it doesn't describe, a header, or no
+// block on the chain: counted unmapped, and the original native read runs.
+unsigned short console_wild_heap_u16(const char* what, const unsigned short* p) {
+	typedef CMemory::CStage::CBlock Block;
+	const unsigned char* const base = reinterpret_cast<const unsigned char*>(Game.m_bossArtifactBase);
+	const unsigned char* const at = reinterpret_cast<const unsigned char*>(p);
+	const unsigned int size = Game.m_cFlatDataArr[3].m_data[3].m_size;
+	if (at >= base && at + 2 <= base + size) return *p;
+	const Block* const first = reinterpret_cast<const Block*>(base - sizeof(Block));
+	const Block* b = first;
+	for (int steps = 0; b && steps < 4096; ++steps) {
+		if (b->m_magicStart != first->m_magicStart || b->m_magicEnd != first->m_magicEnd) break;
+		const unsigned char* const payload = reinterpret_cast<const unsigned char*>(b) + sizeof(Block);
+		if (at >= payload && at < payload + b->m_size) {
+			char source[sizeof b->m_source + 1];
+			memcpy(source, b->m_source, sizeof b->m_source);
+			source[sizeof b->m_source] = 0;
+			unsigned short v;
+			if (console_wild_owner_u16(what, GCAddr(p), source, b->m_line, payload, b->m_size,
+			                           static_cast<unsigned int>(at - payload), &v)) {
+				return v;
+			}
+			return *p;   // the original access
+		}
+		const Block* const next = b->m_next;
+		if (next <= b) break;
+		b = next;
+	}
+	port_console_wild(what, GCAddr(p), "unmapped", 0);
+	return *p;   // the original access
+}
+}  // namespace
+#endif /* TARGET_PC */
+
+inline int CSystem::GetErrorLevel()
+{
+	return m_execParam;
+}
+
+STATIC_ASSERT(offsetof(CRomLetterWork, m_priorityFlags) == 0x06);
+STATIC_ASSERT(offsetof(CRomLetterWork, m_personalConditions) == 0x18);
+STATIC_ASSERT(offsetof(CRomLetterWork, m_linkConditions) == 0x1A);
+STATIC_ASSERT(offsetof(CRomLetterWork, m_linkValueConditions) == 0x1C);
+STATIC_ASSERT(offsetof(CRomLetterWork, m_compareRules) == 0x1E);
+STATIC_ASSERT(offsetof(CRomLetterWork, m_eventRules) == 0x2E);
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2d8c
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CGObjWork::~CGObjWork()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2ca8
+ * PAL Size: 228b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGObjWork::Init(int baseDataIndex, CRomWork* romWork, int idOffset)
+{
+	m_baseDataIndex = baseDataIndex;
+	m_id = romWork->m_id + idOffset;
+	m_param1 = romWork->m_param1;
+	m_param2 = romWork->m_param2;
+	m_maxHp = romWork->m_maxHp;
+	m_strength = romWork->m_strength;
+	m_magic = romWork->m_magic;
+	m_defense = romWork->m_defense;
+	m_romWork = &romWork->m_data;
+
+	memcpy(m_elementResistances, m_romWork->m_elementResistances, RomStatusBlockHalfwordCount * sizeof(unsigned short));
+	memset(m_statusTimers, 0, sizeof(m_statusTimers));
+	for (int i = 0; i < 16; i++) {
+		m_statusValues[i] = 0xFFFF;
+	}
+	m_hp = m_maxHp;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 472b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CGObjWork::CalcStatus()
+{
+	if (m_statusTimers[6] != 0) {
+		m_strength = (unsigned short)((float)m_strength * (((float)Game.m_battleParams[0x1C] * 0.01f) + 0.0000001f));
+		m_magic = (unsigned short)((float)m_magic * (((float)Game.m_battleParams[0x1C] * 0.01f) + 0.0000001f));
+		m_defense = (unsigned short)((float)m_defense * (((float)Game.m_battleParams[0x1C] * 0.01f) + 0.0000001f));
+	}
+	if (m_statusTimers[1] != 0) {
+		m_defense = (unsigned short)((float)m_defense * (((float)Game.m_battleParams[0x1F] * 0.01f) + 0.0000001f));
+	}
+	if (m_statusTimers[3] != 0) {
+		m_defense = (unsigned short)((float)m_defense * (((float)Game.m_battleParams[0x22] * 0.01f) + 0.0000001f));
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2bf8
+ * PAL Size: 176b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CCaravanWork::CCaravanWork()
+{
+	LoadInit();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2b9c
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CCaravanWork::~CCaravanWork()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2a64
+ * PAL Size: 312b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::clearCaravanWork()
+{
+	m_letterCount = 0;
+	m_gil = 0;
+	unk_0x3c8 = 0;
+	m_equipment[0] = -1;
+	m_equipment[1] = -1;
+	m_equipment[2] = -1;
+	m_equipment[3] = -1;
+	m_inventoryItemCount = 0;
+	memset(m_inventoryItems, 0xFF, sizeof(m_inventoryItems));
+	memset(m_evtFlags, 0, sizeof(m_evtFlags));
+	memset(m_evtWordArr, 0, sizeof(m_evtWordArr));
+	m_tempStatBuffTimer = 0;
+	m_tempStatBuffId = 0;
+	unk_0x3e6 = 0;
+	m_evtState0 = 0;
+	m_evtState1 = 0;
+	memset(m_commandListInventorySlotRef, 0xFF, sizeof(m_commandListInventorySlotRef));
+	memset(m_commandListExtra, 0, sizeof(m_commandListExtra));
+	memset(&m_bonusCondition, 0, 1);
+	memset(m_equipEffectParams, 0, sizeof(m_equipEffectParams) - sizeof(m_equipEffectParams[0]));
+	memset(&m_shopBusyFlag, 0, 1);
+	memset(&m_caravanLocalFlags, 0, 1);
+	m_inventoryItemCount = 0;
+	memset(m_inventoryItems, 0xFF, sizeof(m_inventoryItems));
+	m_progressValue = 0;
+	m_numCmdListSlots = 4;
+	m_baseCmdListSlots = 4;
+	m_currentCmdListIndex = 0;
+	m_weaponIdx = 0;
+	m_equipEffectFlags = 0;
+	unk_0xc1e = 0;
+	m_shopRandSeed = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a29dc
+ * PAL Size: 136b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::LoadInit()
+{
+	m_shopState = 0;
+	unk_0x3a8 = 0;
+	m_jobType = 0;
+	m_objType = 0;
+	m_joybusCaravanId = -1;
+	sprintf((char*)m_name, "\x81\x69\x82\xC8\x82\xDC\x82\xA6\x82\xC8\x82\xB5\x81\x6A");
+	for (int i = 0; i < 8; i++) {
+		m_letterMeta[i] = 0xFFFF;
+	}
+	clearCaravanWork();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2994
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::ClearEvtWork()
+{
+	memset(m_evtFlags, 0, sizeof(m_evtFlags));
+	memset(m_evtWordArr, 0, sizeof(m_evtWordArr));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a293c
+ * PAL Size: 88b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::LoadFinished()
+{
+	if (m_shopState == 0) {
+		return;
+	}
+
+	m_baseDataIndex = (m_id / 100) - 1;
+	m_romWork = &Game.m_charaRomTable[m_baseDataIndex].m_data;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a27b0
+ * PAL Size: 396b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::Init(int baseDataIndex, CRomWork* romWork, int idOffset)
+{
+	CGObjWork::Init(baseDataIndex, romWork, idOffset);
+	m_shopState = 1;
+	m_tribeId = (m_id - 100) / 200;
+	m_genderFlag = ((m_id - 100) / 100) & 1;
+
+	clearCaravanWork();
+	SetBonusCondition(0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2720
+ * PAL Size: 144b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SetBonusCondition(int bonusCondition)
+{
+	m_bonusCondition = static_cast<unsigned char>(bonusCondition);
+	memset(m_artifactRelated, 0, sizeof(m_artifactRelated));
+#if TARGET_PC
+	// the notes on the game's own bugs: retail does not range-check the stage index against the table
+	// (15 stages); outside it, the console's halfwords (console_wild_heap_u16)
+	const unsigned short* const values =
+		Game.m_bossArtifactBase[Game.m_gameWork.m_bossArtifactStageIndex].m_entryView.m_bonusEntries[bonusCondition]
+			.m_values;
+	m_artifactRelated[3] = console_wild_heap_u16("bonus_value1", &values[1]);
+	m_artifactRelated[4] = console_wild_heap_u16("bonus_value2", &values[2]);
+#else
+	m_artifactRelated[3] =
+		Game.m_bossArtifactBase[Game.m_gameWork.m_bossArtifactStageIndex].m_entryView.m_bonusEntries[bonusCondition]
+			.m_values[1];
+	m_artifactRelated[4] =
+		Game.m_bossArtifactBase[Game.m_gameWork.m_bossArtifactStageIndex].m_entryView.m_bonusEntries[bonusCondition]
+			.m_values[2];
+#endif /* TARGET_PC */
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800A269C
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::IsOutOfShouki()
+{
+	unsigned char result = 0;
+	CGPartyObj* ownerObj = static_cast<CGPartyObj*>(m_ownerObj);
+
+	if (ownerObj->m_targetDist > 0.95f * Game.unkFloat_0xca10) {
+		if (m_hp != 0) {
+			if ((CFlat.m_gameFlagBits.m_flagBit7 != 0 ||
+				 CFlat.m_gameFlagBits.m_flagBit4 != 0) &&
+				ownerObj->m_weaponNodeFlagAll.m_bits1.m_shield != 0) {
+				result = 1;
+			}
+		}
+	}
+
+	return result;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2514
+ * PAL Size: 392b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::AddLetter(int letterType, int senderId, int moneyValue, int hasMoneyFlag, int hasReplyFlag,
+							 int itemA, int itemB, int itemC, int itemD)
+{
+	for (int i = 99; i > 0; i--) {
+		m_letters[i] = m_letters[i - 1];
+	}
+
+	memset(&m_letters[0], 0, sizeof(CLetterWork));
+	m_letters[0].m_messageType = letterType;
+	m_letters[0].m_senderId = senderId;
+	m_letters[0].m_attachmentIsGil = hasMoneyFlag;
+	m_letters[0].m_attachValue = m_letters[0].m_attachmentIsGil ? moneyValue / 100 : moneyValue;
+	m_letters[0].m_opened = 0;
+	m_letters[0].m_attachmentClaimed = 0;
+	m_letters[0].m_replySent = 0;
+	m_letters[0].m_hasReply = hasReplyFlag;
+	m_letters[0].m_tempVars[0] = itemA;
+	m_letters[0].m_tempVars[1] = itemB;
+	m_letters[0].m_tempVars[2] = itemC;
+	m_letters[0].m_tempVars[3] = itemD;
+
+	m_letterCount = (m_letterCount + 1 < 100) ? m_letterCount + 1 : 100;
+
+#if TARGET_PC
+	PortGbaQue(m_joybusCaravanId).SetAddLetter(PortGbaQueChan(m_joybusCaravanId));
+#else
+	GbaQue.SetAddLetter(m_joybusCaravanId);
+#endif /* TARGET_PC */
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a23d8
+ * PAL Size: 316b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::FGLetterOpen(int letterIdx)
+{
+	CFlatRuntime::CStack stack[2];
+
+	stack[0].m_word = m_letters[letterIdx].m_messageType;
+	stack[1].m_word = m_letters[letterIdx].m_senderId;
+	CFlat.SystemCall(
+#if TARGET_PC
+		PortPartyObj(m_joybusCaravanId), 2, 0xF, 2, stack, 0);
+#else
+		Game.m_partyObjArr[m_joybusCaravanId], 2, 0xF, 2, stack, 0);
+#endif /* TARGET_PC */
+
+	for (int i = 0; i < 4; i++) {
+		CMes::SetTempValue(i, m_letters[letterIdx].m_tempVars[i]);
+	}
+	CMes::SetTempValue(4, m_letters[letterIdx].m_messageType);
+	CMes::SetTempValue(5, m_letters[letterIdx].m_senderId);
+
+	int money;
+	if (m_letters[letterIdx].m_attachmentIsGil) {
+		money = 0;
+	} else {
+		money = m_letters[letterIdx].m_attachValue;
+	}
+	CMes::SetTempValue(6, money);
+
+	int gil;
+	if (m_letters[letterIdx].m_attachmentIsGil) {
+		gil = m_letters[letterIdx].m_attachValue * 100;
+	} else {
+		gil = 0;
+	}
+	CMes::SetTempValue(7, gil);
+
+	CMes::SetTempValue(8, m_saveSlot);
+
+	m_letters[letterIdx].m_opened = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2330
+ * PAL Size: 168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::FGLetterReply(int letterIdx, int param3, int param4, int param5)
+{
+	CFlatRuntime::CStack stack[5];
+
+	stack[0].m_word = m_letters[letterIdx].m_messageType;
+	stack[1].m_word = m_letters[letterIdx].m_senderId;
+	stack[2].m_word = param3;
+	stack[3].m_word = param4;
+	stack[4].m_word = param5;
+
+	CFlat.SystemCall(
+#if TARGET_PC
+		PortPartyObj(m_joybusCaravanId), 2, 0x10, 5, stack, 0);
+#else
+		Game.m_partyObjArr[m_joybusCaravanId], 2, 0x10, 5, stack, 0);
+#endif /* TARGET_PC */
+
+	m_letters[letterIdx].m_replySent = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800A2290
+ * PAL Size: 160b
+ * EN Address: 0x800A1B70
+ * EN Size: 148b
+ * JP Address: 0x800A0234
+ * JP Size: 148b
+ */
+void CCaravanWork::FGUseItem(int itemIdx, int updateJoybus)
+{
+	int used = static_cast<CGPartyObj*>(m_ownerObj)->useItem(static_cast<short>(m_inventoryItems[itemIdx]));
+	if ((used != 0)
+#ifdef VERSION_GCCP01
+	    && ((short)m_inventoryItems[itemIdx] != -1)
+#endif
+	) {
+		m_inventoryItems[itemIdx] = 0xFFFF;
+		m_inventoryItemCount--;
+		if (updateJoybus != 0) {
+#if TARGET_PC
+			PortJoybus(m_joybusCaravanId).DelItem(PortJoybusChan(m_joybusCaravanId), static_cast<unsigned char>(itemIdx));
+#else
+			Joybus.DelItem(m_joybusCaravanId, static_cast<unsigned char>(itemIdx));
+#endif /* TARGET_PC */
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800A21F0
+ * PAL Size: 160b
+ * EN Address: 0x800A1ADC
+ * EN Size: 148b
+ * JP Address: 0x800A01A0
+ * JP Size: 148b
+ */
+void CCaravanWork::FGPutItem(int itemIdx, int updateJoybus)
+{
+	int put = static_cast<CGPartyObj*>(m_ownerObj)->putItem(static_cast<short>(m_inventoryItems[itemIdx]));
+	if ((put != 0)
+#ifdef VERSION_GCCP01
+	    && ((short)m_inventoryItems[itemIdx] != -1)
+#endif
+	) {
+		m_inventoryItems[itemIdx] = 0xFFFF;
+		m_inventoryItemCount--;
+		if (updateJoybus != 0) {
+#if TARGET_PC
+			PortJoybus(m_joybusCaravanId).DelItem(PortJoybusChan(m_joybusCaravanId), static_cast<unsigned char>(itemIdx));
+#else
+			Joybus.DelItem(m_joybusCaravanId, static_cast<unsigned char>(itemIdx));
+#endif /* TARGET_PC */
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2164
+ * PAL Size: 140b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::FGPutGil(int gilToRemove)
+{
+	int put = static_cast<CGPartyObj*>(m_ownerObj)->putGil(gilToRemove);
+	if (put != 0) {
+		m_gil += (int)(-gilToRemove);
+		if (m_gil > 99999999) {
+			m_gil -= m_gil - 99999999;
+		} else if (m_gil < 0) {
+			m_gil = 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a2100
+ * PAL Size: 100b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::ChgCmdLst(int commandListIndex, int itemSlot)
+{
+	m_commandListInventorySlotRef[commandListIndex] = itemSlot;
+	if ((itemSlot < 0) && (m_currentCmdListIndex == commandListIndex)) {
+		m_currentCmdListIndex = GetNextCmdListIdx(m_currentCmdListIndex, -1);
+	}
+	CheckAndResetCurrentWeaponIdx(m_weaponIdx);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CCaravanWork::ChgEquipPos(int idx, int equip)
+{
+	m_equipment[idx] = equip;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a20b0
+ * PAL Size: 64b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::CanAddComList(int count)
+{
+	for (int i = 2; i < m_numCmdListSlots; i++) {
+		if ((m_commandListInventorySlotRef[i] == -1) && (--count == 0)) {
+			break;
+		}
+	}
+
+	return count == 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a200c
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::AddComList(int itemSlot, int* cmdListSlotOut)
+{
+	int i = 2;
+
+	for (; i < m_numCmdListSlots; i++) {
+		if (m_commandListInventorySlotRef[i] == -1) {
+			m_commandListInventorySlotRef[i] = itemSlot;
+#if TARGET_PC
+			PortJoybus(m_joybusCaravanId).SetCmdLst(PortJoybusChan(m_joybusCaravanId), i, itemSlot);
+#else
+			Joybus.SetCmdLst(m_joybusCaravanId, i, itemSlot);
+#endif /* TARGET_PC */
+			if (cmdListSlotOut != 0) {
+				*cmdListSlotOut = i;
+			}
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1fbc
+ * PAL Size: 80b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::DeleteCmdList(int commandListIndex, int updateJoybus)
+{
+	short* slot = (short*)m_commandListInventorySlotRef + commandListIndex;
+	*slot = -1;
+	if (updateJoybus != 0) {
+#if TARGET_PC
+		PortJoybus(m_joybusCaravanId).SetCmdLst(PortJoybusChan(m_joybusCaravanId), commandListIndex, -1);
+#else
+		Joybus.SetCmdLst(m_joybusCaravanId, commandListIndex, -1);
+#endif /* TARGET_PC */
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1f08
+ * PAL Size: 180b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::AddItem(int itemId, int* inventorySlotOut)
+{
+	if ((unsigned short)m_inventoryItemCount >= 0x40) {
+		return 0;
+	}
+
+	for (unsigned int i = 0; i < 0x40; i++) {
+		short item = m_inventoryItems[i];
+		if (item == -1) {
+			m_inventoryItems[i] = static_cast<short>(itemId);
+			m_inventoryItemCount = m_inventoryItemCount + 1;
+#if TARGET_PC
+			PortJoybus(m_joybusCaravanId).SetItem(PortJoybusChan(m_joybusCaravanId), static_cast<unsigned char>(i), static_cast<short>(itemId));
+#else
+			Joybus.SetItem(m_joybusCaravanId, static_cast<unsigned char>(i), static_cast<short>(itemId));
+#endif /* TARGET_PC */
+			if (inventorySlotOut != 0) {
+				*inventorySlotOut = i;
+			}
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1ee8
+ * PAL Size: 32b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SetArtifact(int artifactIndex, int enabled)
+{
+	int artifact = -1;
+	if (enabled != 0) {
+		artifact = artifactIndex + 0x9F;
+	}
+	m_itemView.m_artifacts[artifactIndex] = (unsigned short)artifact;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1e8c
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::CanAddTmpArtifact(int numItems)
+{
+	int emptySlots = 0;
+
+	for (int i = 0; i < 4; i++) {
+		if (m_itemView.m_tmpArtifacts[i] == -1) {
+			emptySlots++;
+		}
+	}
+
+	return (numItems <= emptySlots);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1d70
+ * PAL Size: 284b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::FindItem(int itemId)
+{
+	for (int itemIdx = 0; itemIdx < kInventoryCapacity; itemIdx++) {
+		if (m_inventoryItems[itemIdx] != -1 && m_inventoryItems[itemIdx] == itemId) {
+			return itemIdx;
+		}
+	}
+	return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1d0c
+ * PAL Size: 100b
+ * EN Address: 0x800A1604
+ * EN Size: 88b
+ * JP Address: 0x8009FCC8
+ * JP Size: 88b
+ */
+void CCaravanWork::DeleteItemIdx(int itemSlot, int updateJoybus)
+{
+#ifdef VERSION_GCCP01
+	if (m_inventoryItems[itemSlot] != -1) {
+#endif
+		m_inventoryItems[itemSlot] = -1;
+		m_inventoryItemCount = m_inventoryItemCount - 1;
+		if (updateJoybus != 0) {
+#if TARGET_PC
+			PortJoybus(m_joybusCaravanId).DelItem(PortJoybusChan(m_joybusCaravanId), static_cast<unsigned char>(itemSlot));
+#else
+			Joybus.DelItem(m_joybusCaravanId, static_cast<unsigned char>(itemSlot));
+#endif /* TARGET_PC */
+		}
+#ifdef VERSION_GCCP01
+	}
+#endif
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1c7c
+ * PAL Size: 144b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::DeleteItem(int itemIndex, int updateJoybus)
+{
+    int i;
+
+    for (i = 0; i < 0x40; i++) {
+        if (m_inventoryItems[i] != -1 && m_inventoryItems[i] == itemIndex) {
+            m_inventoryItems[i] = 0xFFFF;
+            m_inventoryItemCount = m_inventoryItemCount - 1;
+            if (updateJoybus != 0) {
+#if TARGET_PC
+                PortJoybus(m_joybusCaravanId).DelItem(PortJoybusChan(m_joybusCaravanId), static_cast<unsigned char>(i));
+#else
+                Joybus.DelItem(m_joybusCaravanId, static_cast<unsigned char>(i));
+#endif /* TARGET_PC */
+            }
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1be8
+ * PAL Size: 148b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::AddTmpArtifact(int itemId, int* outIndex)
+{
+    for (int i = 0; i < 4; i++) {
+        if (m_itemView.m_tmpArtifacts[i] == -1) {
+            m_itemView.m_tmpArtifacts[i] = (short)itemId;
+#if TARGET_PC
+            PortJoybus(m_joybusCaravanId).SetTmpArti(PortJoybusChan(m_joybusCaravanId), i, itemId);
+#else
+            Joybus.SetTmpArti(m_joybusCaravanId, i, itemId);
+#endif /* TARGET_PC */
+            if (outIndex != 0) {
+                *outIndex = i;
+            }
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1bb0
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::CanAddGil(int gilAmount)
+{
+	unsigned char canAdd = 0;
+	int totalGil = m_gil + gilAmount;
+	if ((totalGil >= 0) && (totalGil <= 99999999)) {
+		canAdd = 1;
+	}
+	return (canAdd != 0) ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1b5c
+ * PAL Size: 84b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::AddGil(int gilToAdd)
+{
+	int totalGil;
+
+	m_gil = m_gil + gilToAdd;
+	totalGil = m_gil;
+	if (totalGil > 99999999) {
+		int overflow = totalGil - 99999999;
+		m_gil = totalGil - overflow;
+		gilToAdd = gilToAdd - overflow;
+	} else if (totalGil < 0) {
+		gilToAdd = gilToAdd - totalGil;
+		m_gil = 0;
+	}
+	return gilToAdd;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a1ab0
+ * PAL Size: 172b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetFoodRank(int foodIdx)
+{
+	int rank = 0;
+	for (int i = 0; i < 8; i++) {
+		if ((foodIdx != i) && (m_letterMeta[i] > m_letterMeta[foodIdx])) {
+			rank++;
+		}
+	}
+	return rank;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a077c
+ * PAL Size: 4916b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SearchRomLetterWork(CRomLetterWork **romLetterWork, int maxResults)
+{
+	int i;
+	int j;
+	int cmpValue;
+	int letterIdx;
+	int excludeFlag;
+	int evtFlag[3];
+	int foundCount = 0;
+
+	for (i = 0; i < maxResults; i++) {
+		romLetterWork[i] = 0;
+	}
+
+	CRomLetterWork* curLetter = Game.m_romLetterWork;
+	for (letterIdx = 0; letterIdx < 0x200; letterIdx++, curLetter++) {
+		unsigned short condBits = curLetter->m_personalConditions;
+
+		if ((condBits & 0x7FFF) != 0) {
+			excludeFlag = condBits & 0x8000;
+			if ((condBits & 0x0001) != 0) {
+				if (m_tribeId == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0002) != 0) {
+				if (m_tribeId == 1) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0004) != 0) {
+				if (m_tribeId == 2) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0008) != 0) {
+				if (m_tribeId == 3) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0010) != 0) {
+				if (m_genderFlag == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0020) != 0) {
+				if (m_genderFlag == 1) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0040) != 0) {
+				if (GetFoodRank(0) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0080) != 0) {
+				if (GetFoodRank(1) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0100) != 0) {
+				if (GetFoodRank(2) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0200) != 0) {
+				if (GetFoodRank(3) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0400) != 0) {
+				if (GetFoodRank(4) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0800) != 0) {
+				if (GetFoodRank(5) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x1000) != 0) {
+				if (GetFoodRank(6) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x2000) != 0) {
+				if (GetFoodRank(7) == 0) {
+					if (excludeFlag == 0) {
+						goto PassedPersonalConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+
+			if (excludeFlag == 0) {
+				goto NextLetter;
+			}
+		}
+	PassedPersonalConditions:
+
+		condBits = curLetter->m_linkConditions;
+		if ((condBits & 0x7FFF) != 0) {
+			excludeFlag = condBits & 0x8000;
+			if ((condBits & 0x0001) != 0) {
+				if (m_jobType == 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0002) != 0) {
+				if (m_jobType == 1) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0004) != 0) {
+				if (m_jobType == 2) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0008) != 0) {
+				if (m_jobType == 3) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0010) != 0) {
+				if (m_jobType == 4) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0020) != 0) {
+				if (m_jobType == 5) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0040) != 0) {
+				if (m_jobType == 6) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0080) != 0) {
+				if (m_jobType == 7) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0100) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][1] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0200) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][2] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0400) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][3] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0800) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][4] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x1000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][5] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x2000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][6] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x4000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][7] != 0) {
+					if (excludeFlag == 0) {
+						goto PassedLinkConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+
+			if (excludeFlag == 0) {
+				goto NextLetter;
+			}
+		}
+	PassedLinkConditions:
+
+		condBits = curLetter->m_linkValueConditions;
+		if ((condBits & 0x7FFF) != 0) {
+			excludeFlag = condBits & 0x8000;
+			if ((condBits & 0x0001) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][1] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0002) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][2] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0004) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][3] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0008) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][4] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0010) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][5] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0020) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][6] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0040) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][7] >= 0x3D) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0100) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][1] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][1] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0200) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][2] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][2] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0400) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][3] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][3] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x0800) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][4] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][4] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x1000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][5] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][5] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x2000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][6] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][6] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+			if ((condBits & 0x4000) != 0) {
+				if (Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][7] > 0 && Game.m_gameWork.m_linkTable[m_saveSlot][0][m_saveSlot][7] <= 0x28) {
+					if (excludeFlag == 0) {
+						goto PassedLinkValueConditions;
+					}
+				} else if (excludeFlag != 0) {
+					goto NextLetter;
+				}
+			}
+
+			if (excludeFlag == 0) {
+				goto NextLetter;
+			}
+		}
+	PassedLinkValueConditions:
+
+		for (i = 0; i < 4; i++) {
+			unsigned short cmpType = curLetter->m_compareRules[i].m_rule;
+			const int srcType = (cmpType >> 11) & 3;
+
+			if (srcType != 3) {
+				const int sourceIdx = cmpType & 0x7FF;
+				switch (srcType) {
+				case 0:
+					switch (sourceIdx) {
+					case 0:
+						cmpValue = Game.m_gameWork.m_scriptSysVal0;
+						break;
+					case 1:
+						cmpValue = Game.m_gameWork.m_timerA;
+						break;
+					case 2:
+						cmpValue = Game.m_gameWork.m_scriptGlobalTime;
+						break;
+					case 3:
+						cmpValue = Game.m_gameWork.m_frameCounter;
+						break;
+					}
+					break;
+				case 1:
+					cmpValue = Game.m_gameWork.m_eventWork[sourceIdx];
+					break;
+				case 2:
+					cmpValue = m_evtWordArr[sourceIdx];
+					break;
+				}
+
+				const int op = cmpType >> 13;
+				const int compareValue = curLetter->m_compareRules[i].m_value;
+				switch (op) {
+				case 0:
+					if (cmpValue != compareValue) {
+						goto NextLetter;
+					}
+					break;
+				case 1:
+					if (cmpValue == compareValue) {
+						goto NextLetter;
+					}
+					break;
+				case 2:
+					if (cmpValue < compareValue) {
+						goto NextLetter;
+					}
+					break;
+				case 3:
+					if (cmpValue > compareValue) {
+						goto NextLetter;
+					}
+					break;
+				case 4:
+					if (cmpValue <= compareValue) {
+						goto NextLetter;
+					}
+					break;
+				case 5:
+					if (cmpValue >= compareValue) {
+						goto NextLetter;
+					}
+					break;
+				}
+			}
+		}
+
+		{
+			for (j = 0; j < 8; j++) {
+				condBits = curLetter->m_eventRules[j];
+				const int sourceType = (condBits >> 11) & 3;
+
+				if (sourceType == 3) {
+					continue;
+				}
+
+				int sourceIdx = condBits & 0x7FF;
+
+				switch (sourceType) {
+				case 1:
+					evtFlag[0] = Game.GetEvtFlag(sourceIdx);
+					evtFlag[1] = Game.GetEvtFlag(sourceIdx + 1);
+					evtFlag[2] = Game.GetEvtFlag(sourceIdx + 2);
+					break;
+				case 2:
+					evtFlag[0] = GetEvtFlag(sourceIdx);
+					evtFlag[1] = GetEvtFlag(sourceIdx + 1);
+					evtFlag[2] = GetEvtFlag(sourceIdx + 2);
+					break;
+				}
+
+				switch ((condBits >> 13) & 7) {
+				case 0:
+					if (evtFlag[0] != 0) {
+						goto NextLetter;
+					}
+					break;
+				case 1:
+					if (evtFlag[0] == 0) {
+						goto NextLetter;
+					}
+					break;
+				case 2:
+					if (evtFlag[0] != 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[1] != 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[2] == 0) {
+						break;
+					}
+					goto NextLetter;
+				case 3:
+					if (evtFlag[0] != 0) {
+						break;
+					}
+					if (evtFlag[1] != 0) {
+						break;
+					}
+					if (evtFlag[2] == 0) {
+						goto NextLetter;
+					}
+					break;
+				case 4:
+					if (evtFlag[1] != 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[2] == 0) {
+						break;
+					}
+					goto NextLetter;
+				case 5:
+					if (evtFlag[1] != 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[2] != 0) {
+						break;
+					}
+					goto NextLetter;
+				case 6:
+					if (evtFlag[1] == 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[2] == 0) {
+						break;
+					}
+					goto NextLetter;
+				case 7:
+					if (evtFlag[1] == 0) {
+						goto NextLetter;
+					}
+					if (evtFlag[2] == 0) {
+						goto NextLetter;
+					}
+					break;
+				}
+			}
+		}
+
+		if (foundCount == maxResults) {
+			int minPriority = 0xFFFF;
+			int minIdx = 0;
+			for (i = 0; i < maxResults; i++) {
+				const int priority = romLetterWork[i]->m_priorityFlags & 0xF00;
+				if (priority < minPriority) {
+					minPriority = priority;
+					minIdx = i;
+				}
+			}
+
+			const int curPriority = curLetter->m_priorityFlags & 0xF00;
+			if (minPriority < curPriority) {
+				romLetterWork[minIdx] = curLetter;
+			}
+		} else {
+			romLetterWork[foundCount++] = curLetter;
+		}
+
+	NextLetter:;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a0628
+ * PAL Size: 340b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::ShopRequest(int requestType, int param3, int param4, int param5, int param6, int flags, int)
+{
+	switch (requestType) {
+	case 0:
+		m_shopListCount = 0;
+		m_shopRequestState = 0;
+		m_shopList[0] = 0;
+		m_shopList[1] = 0;
+		m_shopList[2] = 0;
+		m_shopList[3] = 0;
+		m_shopList[4] = 0;
+		m_shopList[5] = 0;
+		m_shopList[6] = 0;
+		m_shopList[7] = 0;
+		m_shopList[8] = 0;
+		m_shopList[9] = 0;
+		m_shopList[10] = 0;
+		m_shopList[11] = 0;
+		m_shopList[12] = 0;
+		m_shopList[13] = 0;
+		m_shopList[14] = 0;
+		m_shopList[15] = 0;
+		break;
+	case 1: {
+		short idx = m_shopListCount;
+		m_shopListCount = idx + 1;
+		m_shopList[idx] = (short)param3;
+		break;
+	}
+	case 2:
+		m_shopArgs[0] = param3;
+		m_shopArgs[1] = param4;
+		m_shopArgs[2] = param5;
+		m_shopArgs[3] = param6;
+#ifndef VERSION_GCCJGC
+		m_shopRequestFlags = (unsigned char)(flags & 1);
+#endif
+		break;
+	case 3:
+		m_shopParam = (short)param3;
+		break;
+	case 4:
+		m_shopRequestState = 1;
+		if (Game.m_gameWork.m_menuStageMode != 0) {
+			Game.m_gameWork.m_singleShopOrSmithMenuActiveFlag = 1;
+		} else {
+#if TARGET_PC
+			PortGbaQue(m_joybusCaravanId).SetShopFlg(PortGbaQueChan(m_joybusCaravanId));
+#else
+			GbaQue.SetShopFlg(m_joybusCaravanId);
+#endif /* TARGET_PC */
+		}
+		break;
+	case 5:
+		m_shopRequestState = 2;
+		if (Game.m_gameWork.m_menuStageMode != 0) {
+			Game.m_gameWork.m_singleShopOrSmithMenuActiveFlag = 1;
+		} else {
+#if TARGET_PC
+			PortGbaQue(m_joybusCaravanId).SetSmithFlg(PortGbaQueChan(m_joybusCaravanId));
+#else
+			GbaQue.SetSmithFlg(m_joybusCaravanId);
+#endif /* TARGET_PC */
+		}
+		break;
+	default:
+		break;
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CCaravanWork::CallShop(int requestType, int arg0, int arg1, int arg2, int arg3)
+{
+	CFlatRuntime::CStack args[5];
+
+	if ((requestType == 0) || (requestType == 1)) {
+		m_shopRequestState = 0;
+	}
+	args[0].m_word = requestType;
+	args[1].m_word = arg0;
+	args[2].m_word = arg1;
+	args[3].m_word = arg2;
+	args[4].m_word = arg3;
+	CFlat.SystemCall(
+		reinterpret_cast<CFlatRuntime::CObject*>(m_ownerObj), 2, 0x12, 5, args, 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a0210
+ * PAL Size: 936b
+ * EN Address: 0x800B48F0
+ * EN Size: 476b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SafeDeleteTempItem()
+{
+	if (System.GetErrorLevel() >= 3U) {
+		System.Printf("\x83\x8F\x81\x5B\x83\x8B\x83\x68\x82\xC9\x8C\x4A\x82\xE8\x89\x7A\x82\xB9\x82\xC8\x82\xA2\x83\x41\x83\x43\x83\x65\x83\x80\x82\xF0\x8D\xED\x8F\x9C\x82\xB5\x82\xDC\x82\xB7\x81\x42\n");
+	}
+
+	int hp;
+	int totalSlots;
+	int strength;
+	int magic;
+	int defense;
+	CalcArtifactStatus(0, 0, hp, totalSlots, strength, magic, defense);
+
+	totalSlots += (short)m_baseCmdListSlots;
+	for (int slotIndex = totalSlots; slotIndex < 8; slotIndex++) {
+		if (m_commandListInventorySlotRef[slotIndex] >= 0) {
+			m_commandListInventorySlotRef[slotIndex] = -1;
+			if (System.GetErrorLevel() >= 3U) {
+				System.Printf("\x83\x65\x83\x93\x83\x7C\x83\x89\x83\x8A\x83\x41\x81\x5B\x83\x65\x83\x42\x83\x74\x83\x40\x83\x4E\x83\x67\x82\xC9\x82\xE6\x82\xC1\x82\xC4\x91\x9D\x89\xC1\x82\xB5\x82\xC4\x82\xA2\x82\xBD" "comlist=%d\x82\xCC\x83\x43\x83\x93\x83\x66\x83\x62\x83\x4E\x83\x58\x82\xCC\x82\xDD\x82\xF0\x8D\xED\x8F\x9C\x82\xB5\x82\xDC\x82\xB5\x82\xBD\x81\x42\n", slotIndex);
+			}
+		}
+	}
+
+	short invalidItem = -1;
+	m_inventoryItems[CCaravanWork::kTemporaryArtifactStart + 0] = invalidItem;
+	m_inventoryItems[CCaravanWork::kTemporaryArtifactStart + 1] = invalidItem;
+	m_inventoryItems[CCaravanWork::kTemporaryArtifactStart + 2] = invalidItem;
+	m_inventoryItems[CCaravanWork::kTemporaryArtifactStart + 3] = invalidItem;
+
+	for (int i = 0; i < 64; i++) {
+		short item = m_inventoryItems[i];
+#ifdef VERSION_GCCP01
+		if ((item >= 0x100) && (item <= 0x124) && (item != -1)) {
+#else
+		if ((item >= 0x100) && (item <= 0x124)) {
+#endif
+			m_inventoryItems[i] = invalidItem;
+			m_inventoryItemCount--;
+		}
+	}
+
+	for (int slotIndex2 = 2; slotIndex2 < 8; slotIndex2++) {
+		int slot = m_commandListInventorySlotRef[slotIndex2];
+		if (slot >= 0 && m_inventoryItems[slot] < 0) {
+			m_commandListInventorySlotRef[slotIndex2] = -1;
+		}
+	}
+
+	m_currentCmdListIndex = 0;
+	m_weaponIdx = 0;
+	memset(m_commandListExtra, 0, sizeof(m_commandListExtra));
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::ClampStatus(short& cmdSlots, unsigned short& hpMax)
+{
+	cmdSlots = (cmdSlots < 8) ? cmdSlots : 8;
+	hpMax = (hpMax < 0x10) ? hpMax : 0x10;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CCaravanWork::CalcArtifactStatus(int includeTemp, int, int& hp, int& cmdSlots, int& strength, int& magic, int& defense)
+{
+	hp = 0;
+	cmdSlots = 0;
+	defense = 0;
+	magic = 0;
+	strength = 0;
+
+	for (int artifactIndex = 0; artifactIndex < kArtifactCount; artifactIndex++) {
+		if (artifactIndex < kPermanentArtifactCount || includeTemp != 0) {
+			int artifactId = m_inventoryItems[CCaravanWork::kPermanentArtifactStart + artifactIndex];
+			if (artifactId > 0) {
+				SItemFlatRow* artifactData = &((SItemFlatRow*)Game.m_itemTable)[artifactId];
+				unsigned short value = artifactData->m_value;
+				switch (artifactData->m_kind) {
+				case 0x9F:
+					strength += value;
+					break;
+				case 0xB6:
+					magic += value;
+					break;
+				case 0xCC:
+					defense += value;
+					break;
+				case 0xDB:
+					cmdSlots += value;
+					break;
+				case 0xDF:
+					magic += value;
+					break;
+				case 0xE4:
+					hp += value;
+					break;
+				}
+			}
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009fa44
+ * PAL Size: 1996b
+ * EN Address: 0x800B4CF0
+ * EN Size: 1956b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::CalcStatus()
+{
+	int itemIdx;
+	int itemType;
+	CRomWork* baseData = &Game.m_charaRomTable[m_baseDataIndex];
+
+	memcpy(m_elementResistances, m_romWork->m_elementResistances, RomStatusBlockHalfwordCount * sizeof(unsigned short));
+
+	m_baseStrength = m_strength = baseData->m_strength;
+	m_baseMagic = m_magic = baseData->m_magic;
+	m_baseDefense = m_defense = baseData->m_defense;
+	m_maxHp = baseData->m_maxHp;
+
+	m_equipEffectFlags = 0;
+	m_numCmdListSlots = m_baseCmdListSlots;
+	memset(m_equipEffectParams, 0, sizeof(m_equipEffectParams) - sizeof(m_equipEffectParams[0]));
+
+	if (m_tempStatBuffTimer != 0) {
+		int tempStatBuffId = m_tempStatBuffId;
+		if (tempStatBuffId >= 0x183) {
+			goto TempStatStr;
+		}
+		if (tempStatBuffId >= 0x180) {
+			goto TempStatDef;
+		}
+		if (tempStatBuffId >= 0x17D) {
+			goto TempStatMag;
+		}
+		goto TempStatDone;
+	TempStatStr:
+		if (tempStatBuffId >= 0x185) {
+			goto TempStatDone;
+		}
+		m_strength += Game.m_battleParams[0x35];
+		goto TempStatDone;
+	TempStatDef:
+		m_defense += Game.m_battleParams[0x36];
+		goto TempStatDone;
+	TempStatMag:
+		m_magic += Game.m_battleParams[0x37];
+	TempStatDone:;
+		m_tempStatBuffTimer--;
+	}
+
+	int chaliceElement = Game.m_gameWork.m_chaliceElement;
+	switch (chaliceElement) {
+	case 1:
+		m_elementResistances[1]++;
+		break;
+	case 2:
+		m_elementResistances[2]++;
+		break;
+	case 4:
+		m_elementResistances[3]++;
+		break;
+	case 8:
+		m_elementResistances[8]++;
+		m_elementResistances[10]++;
+		break;
+	}
+
+	int strBonus;
+	int magBonus;
+	int defBonus;
+	int cmdBonus;
+	int hpBonus;
+	CalcArtifactStatus(1, 0, hpBonus, cmdBonus, strBonus, magBonus, defBonus);
+
+	m_strength += strBonus;
+	m_baseStrength += strBonus;
+	m_magic += magBonus;
+	m_baseMagic += magBonus;
+	m_defense += defBonus;
+	m_baseDefense += defBonus;
+	m_numCmdListSlots += cmdBonus;
+	m_maxHp += hpBonus;
+
+	ClampStatus(m_numCmdListSlots, m_maxHp);
+
+	for (int equipIdx = 0; equipIdx < 4; equipIdx++) {
+		int equipSlot = m_equipment[equipIdx];
+		if (equipSlot >= 0) {
+			itemIdx = m_inventoryItems[equipSlot];
+			itemType = ((SItemFlatRow*)Game.m_itemTable)[itemIdx].m_kind;
+
+			if (itemType == 1) {
+				int weaponRef;
+				int weaponItem;
+				GetCurrentWeaponItem(weaponItem, weaponRef);
+				if (weaponRef > 0) {
+					itemIdx = weaponRef;
+				}
+			}
+
+			unsigned short itemValue = (short)((SItemFlatRow*)Game.m_itemTable)[itemIdx].m_value;
+			if (itemType != 0x45) {
+				if (itemType < 0x45) {
+					if (itemType == 1) {
+						goto apply_str;
+					}
+					goto no_effect;
+				}
+				if (itemType == 0x7F) {
+					goto apply_effect;
+				}
+				goto no_effect;
+			apply_str:
+				m_strength += itemValue;
+				m_baseStrength += itemValue;
+				goto no_effect;
+			}
+
+			m_defense += itemValue;
+			m_baseDefense += itemValue;
+		apply_effect:
+			int itemEffect = ((SItemFlatRow*)Game.m_itemTable)[itemIdx].m_attribute;
+			unsigned short effectValue = itemValue;
+			switch (itemEffect) {
+			case 1:
+				m_elementResistances[1]++;
+				break;
+			case 2:
+				m_elementResistances[2]++;
+				break;
+			case 3:
+				m_elementResistances[3]++;
+				break;
+			case 4:
+				m_elementResistances[4]++;
+				break;
+			case 5:
+				m_elementResistances[5]++;
+				break;
+			case 6:
+				m_elementResistances[8]++;
+				break;
+			case 7:
+				m_elementResistances[9]++;
+				break;
+			case 8:
+				m_elementResistances[10]++;
+				break;
+			case 0x13:
+				m_elementResistances[0]++;
+				break;
+			case 9:
+				m_equipEffectParams[0] += effectValue;
+				break;
+			case 10:
+				m_equipEffectParams[1] += effectValue;
+				break;
+			case 0xB:
+				m_equipEffectParams[2] += effectValue;
+				break;
+			case 0xC:
+				m_equipEffectParams[3] += effectValue;
+				break;
+			case 0x10:
+				m_equipEffectParams[4] += effectValue;
+				break;
+			case 0x11:
+				m_equipEffectParams[5] += effectValue;
+				break;
+			case 0x12:
+				m_equipEffectParams[6] += effectValue;
+				break;
+			}
+			m_equipEffectFlags |= 1 << itemEffect;
+		no_effect:
+			;
+		}
+	}
+
+	for (int i = 0; i < 11; i++) {
+		m_elementResistances[i] = (m_elementResistances[i] < 2) ? m_elementResistances[i] : 2;
+	}
+
+	if (m_hp > m_maxHp) {
+		m_hp = m_maxHp;
+	}
+
+	CGObjWork::CalcStatus();
+
+	m_strength = (m_strength > 99) ? 99 : m_strength;
+	m_defense = (m_defense > 99) ? 99 : m_defense;
+	m_magic = (m_magic > 99) ? 99 : m_magic;
+	m_baseStrength = (m_baseStrength > 99) ? 99 : m_baseStrength;
+	m_baseDefense = (m_baseDefense > 99) ? 99 : m_baseDefense;
+	m_baseMagic = (m_baseMagic > 99) ? 99 : m_baseMagic;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009fa20
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::CanPlayerUseItem()
+{
+	return ((CGPartyObj*)m_ownerObj)->canPlayerUseItem();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::ValidCmdList(int cmdListIdx)
+{
+	FFCC_ASSERT(0 <= cmdListIdx && cmdListIdx < m_numCmdListSlots);
+	FFCC_ASSERT(m_commandListInventorySlotRef[cmdListIdx] != -1 || cmdListIdx < 2);
+	FFCC_ASSERT(m_inventoryItems[m_commandListInventorySlotRef[cmdListIdx]] != 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009fa18
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetIdxCmdList()
+{
+	int idx = m_currentCmdListIndex;
+	ValidCmdList(idx);
+	return idx;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009fa10
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SetIdxCmdList(int cmdListIdx)
+{
+	ValidCmdList(cmdListIdx);
+	m_currentCmdListIndex = cmdListIdx;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f9dc
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::IsUseCmdList(int cmdListIdx)
+{
+	ValidCmdList(cmdListIdx);
+	unsigned char isInvalid = 0;
+
+	if ((cmdListIdx >= 2) && (m_commandListInventorySlotRef[cmdListIdx] == -1)) {
+		isInvalid = 1;
+	}
+	return isInvalid ? 0 : 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f890
+ * PAL Size: 332b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+unsigned int CCaravanWork::IsSelectedCmdList(int cmdListIdx)
+{
+	if (!IsUseCmdList(cmdListIdx)) {
+		return 0;
+	}
+
+	int groupedCountLocal = GetNumCombi(cmdListIdx);
+
+	if (groupedCountLocal == 1) {
+		return m_currentCmdListIndex == cmdListIdx;
+	} else {
+		cmdListIdx = SearchCombiTop(cmdListIdx);
+
+		unsigned char selected = 0;
+		short currentCmdListIndex = m_currentCmdListIndex;
+		if ((currentCmdListIndex >= cmdListIdx) && (currentCmdListIndex <= (cmdListIdx + groupedCountLocal - 1))) {
+			selected = 1;
+		}
+		return selected;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f730
+ * PAL Size: 352b
+ * EN Address: 0x800B5828
+ * EN Size: 420b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetMagicCharge(int cmdListIdx, int& firstCmdIdx, int& itemCmdListIdx)
+{
+	ValidCmdList(cmdListIdx);
+	int groupedCount = GetNumCombi(cmdListIdx);
+
+	if (groupedCount > 1) {
+		cmdListIdx = SearchCombiTop(cmdListIdx);
+		FFCC_ASSERT(0 <= cmdListIdx && cmdListIdx < m_numCmdListSlots);
+		FFCC_ASSERT(cmdListIdx + groupedCount <= m_numCmdListSlots);
+
+		short cmdId = m_commandListExtra[cmdListIdx];
+		if (cmdId == 0x207 || cmdId == 0x20B || cmdId == 0x20F) {
+			firstCmdIdx = cmdListIdx;
+			SItemFlatRow* items = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+			int i = 0;
+			for (; groupedCount > 0; groupedCount--) {
+				short invSlot = (short)m_commandListInventorySlotRef[cmdListIdx + i];
+				short itemId = (short)m_inventoryItems[invSlot];
+				FFCC_ASSERT(itemId > 0);
+				int itemType = items[itemId].m_kind;
+				if (itemType == 1) {
+					itemCmdListIdx = cmdListIdx + i;
+					return 1;
+				}
+				i++;
+			}
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f6ac
+ * PAL Size: 132b
+ * EN Address: 0x8009EFC4
+ * EN Size: 132b
+ * JP Address: 0x8009D67C
+ * JP Size: 128b
+ */
+char* CCaravanWork::GetCmdListItemName(int cmdListIdx)
+{
+	int weaponType = GetWeaponAttrib(cmdListIdx);
+	if (weaponType >= 0 && weaponType < 3) {
+#ifdef VERSION_GCCP01
+		return MenuPcs.GetSkillStr(weaponType);
+#else
+#ifdef VERSION_GCCJGC
+		static char* pMagicCharge[] = { "ファイアけん", "ブリザドけん", "サンダーけん" };
+#else
+		static char* pMagicCharge[] = { "Flamestrike", "Icestrike", "Thunderstrike" };
+#endif
+		return pMagicCharge[weaponType];
+#endif
+	}
+
+	return Game.GetShortItemName(GetCmdListItem(cmdListIdx));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f618
+ * PAL Size: 148b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetWeaponAttrib(int cmdListIdx)
+{
+	int cmdTopIdx;
+	int itemCmdListIdx;
+	int result = -1;
+
+	if (GetMagicCharge(cmdListIdx, cmdTopIdx, itemCmdListIdx) != 0) {
+		switch (m_commandListExtra[cmdTopIdx]) {
+		case 0x207:
+			result = 0;
+			break;
+		case 0x20B:
+			result = 1;
+			break;
+		case 0x20F:
+			result = 2;
+			break;
+		}
+	}
+
+	return result;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f458
+ * PAL Size: 448b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetCmdListItem(int cmdListIdx)
+{
+	ValidCmdList(cmdListIdx);
+
+	int result;
+	int inventorySlot = m_commandListInventorySlotRef[cmdListIdx];
+
+	if (cmdListIdx == 0) {
+		int equipmentSlot = m_equipment[0];
+		if (equipmentSlot < 0) {
+			result = 0;
+		} else {
+			result = (short)m_inventoryItems[equipmentSlot];
+		}
+	} else if (cmdListIdx == 1) {
+		int equipmentSlot = m_equipment[2];
+		if (equipmentSlot < 0) {
+			result = 0;
+		} else {
+			result = (short)m_inventoryItems[equipmentSlot];
+		}
+	} else {
+		int numGrouped = GetNumCombi(cmdListIdx);
+
+		if (numGrouped > 1) {
+			cmdListIdx = SearchCombiTop(cmdListIdx);
+
+			int cmdResult = m_commandListExtra[cmdListIdx];
+			int cmdTopIdx;
+			int itemCmdListIdx;
+			if (GetMagicCharge(cmdListIdx, cmdTopIdx, itemCmdListIdx) != 0) {
+				cmdResult = (short)m_inventoryItems[(short)m_commandListInventorySlotRef[itemCmdListIdx]];
+			}
+			result = cmdResult;
+		} else {
+			if (inventorySlot < 0) {
+				result = 0;
+			} else {
+				result = (short)m_inventoryItems[inventorySlot];
+			}
+		}
+	}
+
+	return result;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f384
+ * PAL Size: 212b
+ * EN Address: 0x8009ECA8
+ * EN Size: 200b
+ * JP Address: 0x8009D360
+ * JP Size: 200b
+ */
+void CCaravanWork::DelCmdListAndItem(int cmdListIdx, int updateJoybus)
+{
+	int nextCmdIdx = 0;
+	short* slotRef = (short*)m_commandListInventorySlotRef + cmdListIdx;
+	if (m_currentCmdListIndex == cmdListIdx) {
+		nextCmdIdx = GetNextCmdListIdx(cmdListIdx, 1);
+	}
+
+	DeleteItemIdx(*slotRef, updateJoybus);
+	DeleteCmdList(cmdListIdx, updateJoybus);
+
+	if (m_currentCmdListIndex == cmdListIdx) {
+		m_currentCmdListIndex = nextCmdIdx;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::SearchCombiTop(int cmdListIdx)
+{
+	FFCC_ASSERT(0 <= cmdListIdx && cmdListIdx < m_numCmdListSlots);
+	FFCC_ASSERT(m_commandListExtra[cmdListIdx] != 0);
+	for (; cmdListIdx >= 0; cmdListIdx--) {
+		if (m_commandListExtra[cmdListIdx] != -1) {
+			break;
+		}
+	}
+	FFCC_ASSERT(cmdListIdx >= 0);
+	FFCC_ASSERT(m_commandListExtra[cmdListIdx] != -1);
+	return cmdListIdx;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetNumCombi(int cmdListIdx)
+{
+	int numGrouped;
+
+	FFCC_ASSERT(0 <= cmdListIdx && cmdListIdx < m_numCmdListSlots);
+	if (Game.m_gameWork.m_menuStageMode == 0) {
+		numGrouped = 1;
+	} else if (m_commandListExtra[cmdListIdx] == 0) {
+		numGrouped = 1;
+	} else {
+		int topIdx = SearchCombiTop(cmdListIdx);
+
+		numGrouped = 1;
+		int nextIdx = topIdx + 1;
+		short numSlots = m_numCmdListSlots;
+		for (int n = topIdx + 1; n < numSlots; n++) {
+			if (m_commandListExtra[nextIdx] != -1) {
+				break;
+			}
+			numGrouped++;
+			nextIdx++;
+		}
+	}
+	return numGrouped;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f2a4
+ * PAL Size: 224b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetNextCmdListIdx(int cmdListIdx, int dir)
+{
+	int idx = cmdListIdx;
+
+	while (true) {
+		int prev = idx;
+		idx += dir;
+		idx = (idx < 0) ? idx + m_numCmdListSlots
+		    : (idx > m_numCmdListSlots - 1) ? idx - m_numCmdListSlots
+		                                    : idx;
+
+		if (Game.m_gameWork.m_menuStageMode != 0) {
+			if (m_commandListExtra[idx] == -1) {
+				continue;
+			}
+			if (dir == -1 && m_commandListExtra[idx] == -1) {
+				if (0 < m_commandListExtra[prev]) {
+					continue;
+				}
+			}
+		}
+
+		int item = GetCmdListItem(idx);
+		if (idx < 2 || item > 0) {
+			return idx;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f280
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::CanPlayerPutItem()
+{
+	return ((CGPartyObj*)m_ownerObj)->canPlayerPutItem();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009F1FC
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::GetCurrentWeaponItem(int& weaponItem, int& weaponRef)
+{
+	if (m_weaponIdx == 0) {
+		weaponItem = 0;
+		CCaravanWork* ownerWork = reinterpret_cast<CCaravanWork*>(static_cast<CGPartyObj*>(m_ownerObj)->m_scriptHandle);
+		int equippedSlot = (short)ownerWork->m_equipment[0];
+		weaponRef = equippedSlot >= 0 ? ownerWork->m_inventoryItems[equippedSlot] : 0;
+	} else if (m_weaponIdx != 1) {
+		weaponItem = m_weaponIdx;
+		CCaravanWork* ownerWork = reinterpret_cast<CCaravanWork*>(static_cast<CGPartyObj*>(m_ownerObj)->m_scriptHandle);
+		weaponRef = ownerWork->GetCmdListItem(m_weaponIdx);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f1d8
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SetCurrentWeaponIdx(int weaponIdx)
+{
+	m_weaponIdx = (short)weaponIdx;
+	CheckAndResetCurrentWeaponIdx(weaponIdx);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009f178
+ * PAL Size: 96b
+ * EN Address: 0x800B6274
+ * EN Size: 124b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::CheckAndResetCurrentWeaponIdx(int weaponIdx)
+{
+	int weaponItem = GetCmdListItem(weaponIdx);
+	if ((0 < weaponItem) && (((SItemFlatRow*)Game.m_itemTable)[weaponItem].m_kind == 1)) {
+		return;
+	}
+
+	m_currentCmdListIndex = 0;
+	m_weaponIdx = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009ED78
+ * PAL Size: 1024b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::SortBeforeReturnWorldMap()
+{
+	short lhs;
+	short rhs;
+
+	memset(m_commandListExtra, 0, sizeof(m_commandListExtra));
+
+	for (int i = 0; i < 0x40; i++) {
+		System.Printf("item%d = %d\n", i, m_inventoryItems[i]);
+	}
+
+	for (int i = 2; i < 8; i++) {
+		System.Printf("commandidx%d = %d\n", i, m_commandListInventorySlotRef[i]);
+	}
+
+	for (int i = 0; i < 4; i++) {
+		System.Printf("equipidx%d = %d\n", i, m_equipment[i]);
+	}
+
+	for (int i = 0; i < 0x3F; i++) {
+		for (int j = i + 1; j < 0x40; j++) {
+			lhs = m_inventoryItems[i];
+
+			if (lhs <= 0) {
+				if (m_inventoryItems[j] <= 0) {
+					continue;
+				}
+			}
+
+			if (lhs <= 0) {
+				m_inventoryItems[i] = m_inventoryItems[j];
+				m_inventoryItems[j] = 0xFFFF;
+
+				for (int slot = 2; slot < 8; slot++) {
+					if (static_cast<short>(m_commandListInventorySlotRef[slot]) == j) {
+						m_commandListInventorySlotRef[slot] = static_cast<short>(i);
+					}
+				}
+
+				for (int equip = 0; equip < 4; equip++) {
+					if (m_equipment[equip] == j) {
+						m_equipment[equip] = static_cast<short>(i);
+					}
+				}
+			} else {
+				rhs = m_inventoryItems[j];
+				if ((rhs > 0) && (lhs > rhs)) {
+					m_inventoryItems[i] = rhs;
+					m_inventoryItems[j] = lhs;
+
+					for (int slot = 2; slot < 8; slot++) {
+						short cur = static_cast<short>(m_commandListInventorySlotRef[slot]);
+						if (cur == i) {
+							m_commandListInventorySlotRef[slot] = static_cast<short>(j);
+						} else if (cur == j) {
+							m_commandListInventorySlotRef[slot] = static_cast<short>(i);
+						}
+					}
+
+					for (int equip = 0; equip < 4; equip++) {
+						if (m_equipment[equip] == i) {
+							m_equipment[equip] = static_cast<short>(j);
+						} else if (m_equipment[equip] == j) {
+							m_equipment[equip] = static_cast<short>(i);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for (int i = 0; i < 0x40; i++) {
+		System.Printf("item%d = %d\n", i, m_inventoryItems[i]);
+	}
+
+	for (int i = 2; i < 8; i++) {
+		System.Printf("commandidx%d = %d\n", i, m_commandListInventorySlotRef[i]);
+	}
+
+	for (int i = 0; i < 4; i++) {
+		System.Printf("equipidx%d = %d\n", i, m_equipment[i]);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009ec2c
+ * PAL Size: 332b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::BackupTutorialItem(int mode)
+{
+	if (mode != 0) {
+		memcpy(m_backupItems, m_inventoryItems, sizeof(m_backupItems));
+		memset(m_inventoryItems, 0xFF, sizeof(m_inventoryItems));
+		m_backupInventoryItemCount = m_inventoryItemCount;
+		m_inventoryItemCount = 0;
+		memcpy(m_backupCommandListInventorySlotRef, m_commandListInventorySlotRef, sizeof(m_backupCommandListInventorySlotRef));
+		memset(m_commandListInventorySlotRef, 0xFF, sizeof(m_commandListInventorySlotRef));
+		memcpy(m_backupCmdlistExtra, m_commandListExtra, sizeof(m_backupCmdlistExtra));
+		memset(m_commandListExtra, 0, sizeof(m_commandListExtra));
+		memcpy(m_backupEquipment, m_equipment, sizeof(m_backupEquipment));
+		memset(m_equipment, 0xFF, sizeof(m_equipment));
+		m_backupGil = m_gil;
+		m_gil = 0;
+		m_backupCurrentCmdListIndex = m_currentCmdListIndex;
+		m_currentCmdListIndex = 0;
+		m_backupWeaponIdx = m_weaponIdx;
+		m_weaponIdx = 0;
+	} else {
+		memcpy(m_inventoryItems, m_backupItems, sizeof(m_backupItems));
+		m_inventoryItemCount = m_backupInventoryItemCount;
+		memcpy(m_commandListInventorySlotRef, m_backupCommandListInventorySlotRef, sizeof(m_backupCommandListInventorySlotRef));
+		memcpy(m_commandListExtra, m_backupCmdlistExtra, sizeof(m_backupCmdlistExtra));
+		memcpy(m_equipment, m_backupEquipment, sizeof(m_backupEquipment));
+		m_gil = m_backupGil;
+		m_currentCmdListIndex = m_backupCurrentCmdListIndex;
+		m_weaponIdx = m_backupWeaponIdx;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009eb94
+ * PAL Size: 152b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::UniteComList(int startIdx, int count, int cmdId)
+{
+	for (int i = 0; i < count; i++) {
+		m_commandListExtra[startIdx + i] = (i == 0) ? cmdId : -1;
+	}
+
+	if ((m_weaponIdx >= startIdx) && (m_weaponIdx < (startIdx + count))) {
+		int cmdTopIdx;
+		int itemCmdListIdx;
+		if (GetMagicCharge(startIdx, cmdTopIdx, itemCmdListIdx) != 0) {
+			m_weaponIdx = (short)itemCmdListIdx;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009ea48
+ * PAL Size: 332b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CCaravanWork::UnuniteComList(int startIdx, int count)
+{
+	if (m_weaponIdx == startIdx) {
+		int cmdTopIdx;
+		int itemCmdListIdx;
+		if (GetMagicCharge(startIdx, cmdTopIdx, itemCmdListIdx) != 0) {
+			m_weaponIdx = (short)itemCmdListIdx;
+		}
+	}
+
+	for (int i = 0; i < count; i++) {
+		m_commandListExtra[startIdx + i] = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+CMonWork::CMonWork()
+{ 
+	m_objType = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009e9b4
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMonWork::~CMonWork()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009e678
+ * PAL Size: 828b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMonWork::Init(int baseDataIndex, CRomWork* romWork, int)
+{
+	int stageRank;
+
+	CGObjWork::Init(baseDataIndex, romWork, 0);
+
+	memcpy(unk_0xac, romWork->m_data.m_monsterParams0, 8);
+	memcpy(unk_0xb4, romWork->m_data.m_monsterParams1, 0x1C);
+	memset(m_actionItems, 0, sizeof(m_actionItems));
+	memset(m_actionAnimations, 0, sizeof(m_actionAnimations));
+
+	if (Game.m_gameWork.IsBattleStage()) {
+		int rank = Game.m_gameWork.m_bossArtifactStageTable[Game.m_gameWork.m_bossArtifactStageIndex];
+		stageRank = 2;
+		if (rank < stageRank) {
+			stageRank = rank;
+		}
+	} else {
+		stageRank = 0;
+	}
+
+	if (stageRank > 0) {
+		m_maxHp = (unsigned short)((float)m_maxHp * (((float)Game.m_battleParams[0x22 + stageRank] * 0.01f) + 0.0000001f));
+	}
+
+	int numPlayer = Game.m_gameWork.GetNumPlayer();
+#if TARGET_PC
+	// m_battleParams has the 2-4 player rows (0x31-0x33). 5-8 players take the
+	// 4-player row (the default), or with player_hp_scaling=extended the rows' step continued (-1: off).
+	const int portHpPlayers = Game.m_gameWork.m_menuStageMode != 0 ? 1 : numPlayer;
+	const int portHpPercent = port_player_hp_percent(portHpPlayers, Game.m_battleParams[0x32], Game.m_battleParams[0x33]);
+	if (numPlayer > 4) {
+		numPlayer = 4;
+	}
+	const unsigned short portHpBefore = m_maxHp;
+#endif /* TARGET_PC */
+	if (Game.m_gameWork.m_menuStageMode != 0) {
+		numPlayer = 1;
+	}
+
+	if (numPlayer > 1) {
+#if TARGET_PC
+		const float portHpPct = portHpPercent >= 0 ? (float)portHpPercent : (float)Game.m_battleParams[0x2F + numPlayer];
+		m_maxHp = (unsigned short)((float)m_maxHp * ((portHpPct * 0.01f) + 0.0000001f));
+#else
+		m_maxHp = (unsigned short)((float)m_maxHp * (((float)Game.m_battleParams[0x2F + numPlayer] * 0.01f) + 0.0000001f));
+#endif /* TARGET_PC */
+	}
+#if TARGET_PC
+	port_player_hp_note(portHpPlayers, portHpBefore, m_maxHp);
+#endif /* TARGET_PC */
+
+	if ((static_cast<int>(Game.m_gameWork.m_scriptSysVal0) == 1) &&
+		(Game.m_gameWork.IsBattleStage())) {
+		m_maxHp = (unsigned short)((float)m_maxHp *
+								   ((((float)Game.m_bossArtifactBase[Game.m_gameWork.m_bossArtifactStageIndex].m_entries[8].m_values[0]) * 0.01f) + 0.0000001f));
+	}
+
+	m_hp = m_maxHp;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009e2fc
+ * PAL Size: 892b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMonWork::CalcStatus()
+{
+	CRomWork* baseData = &Game.m_enemyRomTable[m_baseDataIndex];
+
+	memcpy(m_elementResistances, m_romWork->m_elementResistances, RomStatusBlockHalfwordCount * sizeof(unsigned short));
+
+	m_strength = baseData->m_strength;
+	m_magic = baseData->m_magic;
+	m_defense = baseData->m_defense;
+
+	int stageRank;
+	if (Game.m_gameWork.IsBattleStage()) {
+		int rank = Game.m_gameWork.m_bossArtifactStageTable[Game.m_gameWork.m_bossArtifactStageIndex];
+		stageRank = 2;
+		if (rank < stageRank) {
+			stageRank = rank;
+		}
+	} else {
+		stageRank = 0;
+	}
+
+	if (stageRank > 0) {
+		m_strength = (unsigned short)((float)m_strength * (((float)Game.m_battleParams[0x24 + stageRank] * 0.01f) + 0.0000001f));
+		m_magic = (unsigned short)((float)m_magic * (((float)Game.m_battleParams[0x26 + stageRank] * 0.01f) + 0.0000001f));
+		m_defense = (unsigned short)((float)m_defense * (((float)Game.m_battleParams[0x28 + stageRank] * 0.01f) + 0.0000001f));
+	}
+
+	CGObjWork::CalcStatus();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009e1c0
+ * PAL Size: 316b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CCaravanWork::GetArtifactIncludeHpMax()
+{
+	CRomWork* baseData = &Game.m_charaRomTable[m_baseDataIndex];
+	int hpMax;
+	int cmdSlots;
+	int strength;
+	int magic;
+	int defense;
+
+	CalcArtifactStatus(0, 0, hpMax, cmdSlots, strength, magic, defense);
+
+	hpMax += baseData->m_maxHp;
+	if (hpMax >= 0x10) {
+		return 0x10;
+	}
+	return hpMax;
+}

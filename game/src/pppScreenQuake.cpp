@@ -1,0 +1,114 @@
+#include "ffcc/pppScreenQuake.h"
+#include "global.h"
+#include "ffcc/partMng.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/pppYmEnv.h"
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013e3bc
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppRenderScreenQuake(pppScreenQuake*, pppScreenQuakeStep*, _pppCtrlTable*)
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013e3c0
+ * PAL Size: 248b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppFrameScreenQuake(pppScreenQuake *quake, pppScreenQuakeStep *param2, _pppCtrlTable *param3)
+{
+    if (ppvUserStopPartF == 0) {
+        float *value = (float*)(quake->m_workArea + param3->m_serializedDataOffsets[0]);
+
+        CalcGraphValue(quake, param2->m_graphId, value[0], value[1], value[2], param2->m_dataValIndex, param2->m_initWOrk, param2->m_stepValue);
+        CalcGraphValue(quake, param2->m_graphId, value[3], value[4], value[5], param2->m_arg3, param2->m_initWOrk2, param2->m_stepValue2);
+        CalcGraphValue(quake, param2->m_graphId, value[6], value[7], value[8], param2->m_arg4, param2->m_initWOrk3, param2->m_stepValue3);
+
+        CameraPcs.SetQuakeParameter(
+            1,
+            0,
+            0,
+            0,
+            value[0],
+            value[3],
+            value[6],
+            param2->m_quakeParam0,
+            param2->m_quakeParam1,
+            param2->m_quakeParam2,
+            1);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013e4b8
+ * PAL Size: 84b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppDesScreenQuake(pppScreenQuake*, _pppCtrlTable*)
+{
+    float val = 0.0f;
+
+    CameraPcs.SetQuakeParameter(
+        0,
+        0,
+        0,
+        0,
+        val,
+        val,
+        val,
+        val,
+        val,
+        val,
+        1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013e50c
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppCon2ScreenQuake(pppScreenQuake *quake, _pppCtrlTable *param2)
+{
+    float *data = (float*)(quake->m_workArea + param2->m_serializedDataOffsets[0]);
+
+    data[0] = data[1] = data[2] = 0.0f;
+    data[3] = data[4] = data[5] = 0.0f;
+    data[6] = data[7] = data[8] = 0.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013e548
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppConScreenQuake(pppScreenQuake *quake, _pppCtrlTable *param2)
+{
+    float *data = (float*)(quake->m_workArea + param2->m_serializedDataOffsets[0]);
+
+    data[0] = data[1] = data[2] = 0.0f;
+    data[3] = data[4] = data[5] = 0.0f;
+    data[6] = data[7] = data[8] = 0.0f;
+}

@@ -1,0 +1,196 @@
+ffcc-pc patch 0024: the episode-control queues hold what one undrained stretch can bring in; their counters
+
+Why (ffcc-pc, 2026-12-14): the 8-seat session in a soak at 00662cc refused
+RB_SYNC datagrams on four seats (112, 79, 105 and 78; "episode-control queue full (512 entries)") after six of its
+seats stalled 6-12 s together under the machine's load, two of them while awake (their pumps never more than 932 ms
+apart): the backlog the stalled seats and the hub sent on waking arrived while they replayed. The queues are read by
+the driver's poll (rb_drain_wire); the one stretch the host may pump without draining is an incremental replay (patch
+0019), and a pump reads at most 64 datagrams (pump_recv), one pump a host iteration, while a replay is at most
+RNET_RB_SEAL_MAX_SPAN (64) ticks: up to 64 x 64 = 4,096 datagrams of one kind may come in before the next drain,
+whatever the seat count.
+
+What:
+- RNET_RB_CTRL_QUEUE 512 -> 4096 (the arrays, and the default capacity); RNET_RB_CTRL_QUEUE_CAP=N (1..4096) still
+  lowers it at run time (the controls: 32 before patch 0019, 512 before this one);
+- rnet_session_rb_ctrl_stats: per kind (RB_SYNC, RB_SEAL_ROWS, RB_BASELINE, RB_POST, RB_RESOLVED) the datagrams
+  queued and refused, the most any one queue held at once and its kind, the capacity in use. A refused RB_RESOLVED
+  is counted there (a newer one supersedes it), never in rnet_session_rb_ctrl_dropped, as before.
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+index 6ce7ab0..28f4b07 100644
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -551,6 +551,26 @@ int rnet_session_rb_last_take_from(const RNetSession *s);
+  * (each refusal is also logged). Non-zero means the host let rb_* messages
+  * pile up between drains -- a long inline replay is the usual cause. */
+ rnet_u32 rnet_session_rb_ctrl_dropped(const RNetSession *s);
++/* ffcc-pc patch 0024: the episode-control queues' counters. Kinds, in the arrays' order: RB_SYNC, RB_SEAL_ROWS,
++ * RB_BASELINE, RB_POST, RB_RESOLVED. rx: datagrams queued; drop: refused (a full queue; RESOLVED's are not in
++ * `dropped`, a newer one supersedes them); peak: the most any one queue held at once, peak_kind its kind; cap: the
++ * capacity in use (RNET_RB_CTRL_QUEUE_CAP lowers it). */
++#define RNET_RB_CTRL_SYNC 0
++#define RNET_RB_CTRL_SEAL 1
++#define RNET_RB_CTRL_BASE 2
++#define RNET_RB_CTRL_POST 3
++#define RNET_RB_CTRL_RESOLVED 4
++#define RNET_RB_CTRL_KINDS 5
++typedef struct RNetRbCtrlStats
++{
++    int cap;
++    int peak;
++    int peak_kind;
++    rnet_u32 dropped;
++    rnet_u32 rx[RNET_RB_CTRL_KINDS];
++    rnet_u32 drop[RNET_RB_CTRL_KINDS];
++} RNetRbCtrlStats;
++void rnet_session_rb_ctrl_stats(const RNetSession *s, RNetRbCtrlStats *out);
+ /* ffcc-pc patch 0019 (the authority): the observers' wire slots, as bit masks, it answered with START after the
+  * seats' START (an observer that reached the hub late, at sim 0), and those that came after the match's first
+  * tick (not started: an observer follows from tick 0). */
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+index 62db99d..73761ae 100644
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -251,8 +251,13 @@ struct RNetSession
+      * INLINE loop reads it): up to the 64-row seal span, one tick per host
+      * iteration, while up to 7 peers send; measured with 32, a 4-seat seat
+      * refused 3 RB_SYNC in one replay (ffcc-pc R10, injector on). Every
+-     * other wait drains (rnet_rb_driver_pump_wire). */
+-#define RNET_RB_CTRL_QUEUE 512
++     * other wait drains (rnet_rb_driver_pump_wire).
++     * ffcc-pc patch 0024: 4096, not 512: the arrays' size; the capacity in use is rb_ctrl_cap (below). A stretch
++     * without a drain reads at most pump_recv's 64 datagrams a pump, one pump a host iteration, and an
++     * incremental replay is at most RNET_RB_SEAL_MAX_SPAN (64) ticks: 64 x 64 = 4096 is the most one such
++     * stretch can bring in, whatever the seat count. Measured with 512: an 8-seat
++     * session whose seats stalled together refused 78-112 RB_SYNC on four seats as the backlog came in. */
++#define RNET_RB_CTRL_QUEUE 4096
+     struct {
+         rnet_u32 epoch_id, mismatch_tick, load_tick, target_tick;
+         rnet_u8 corrected_slot, initiator, flags;
+@@ -297,6 +302,12 @@ struct RNetSession
+     rnet_u32 observers_seen;   /* every observer that sent READY to the authority */
+     int observer_receivers;    /* the authority's state transfers expect the observers seen too */
+     int rb_ctrl_cap;           /* the episode-control queues' capacity (RNET_RB_CTRL_QUEUE, or the env's lower) */
++    /* ffcc-pc patch 0024: the queues' counters (rnet_session_rb_ctrl_stats): datagrams queued and refused by kind
++     * (RNET_RB_CTRL_SYNC.. order), and the most any queue held at once (and its kind) */
++    rnet_u32 rb_ctrl_rx[RNET_RB_CTRL_KINDS];
++    rnet_u32 rb_ctrl_drop_kind[RNET_RB_CTRL_KINDS];
++    int rb_ctrl_peak;
++    int rb_ctrl_peak_kind;
+     /* ffcc-pc patch 0022: the end's confirms (serve_end) and the plant that withholds them in play */
+     rnet_u32 confirm_hold_from;   /* 0xffffffff: off */
+     rnet_u32 confirm_held;
+@@ -405,6 +416,16 @@ static void rb_ctrl_note_drop(RNetSession *s, const char *what)
+                 what, s->rb_ctrl_cap, (unsigned)s->rb_ctrl_dropped);
+     }
+ }
++/* ffcc-pc patch 0024: a datagram queued on episode-control queue `kind`, now holding `count` */
++static void rb_ctrl_note_queued(RNetSession *s, int kind, int count)
++{
++    s->rb_ctrl_rx[kind]++;
++    if (count > s->rb_ctrl_peak)
++    {
++        s->rb_ctrl_peak = count;
++        s->rb_ctrl_peak_kind = kind;
++    }
++}
+ static void send_input_bundle(RNetSession *s);
+ static void apply_pending_delay(RNetSession *s);
+ static void emit_delay_sync(RNetSession *s, rnet_u8 new_delay, rnet_u32 effective_tick);
+@@ -928,9 +949,11 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->rb_sync_q[s->rb_sync_head].from = pkt->local_slot;
+             s->rb_sync_head = (s->rb_sync_head + 1) % RNET_RB_CTRL_QUEUE;
+             s->rb_sync_count++;
++            rb_ctrl_note_queued(s, RNET_RB_CTRL_SYNC, s->rb_sync_count);
+         }
+         else if (pkt->local_slot != s->wire_slot)
+         {
++            s->rb_ctrl_drop_kind[RNET_RB_CTRL_SYNC]++;
+             rb_ctrl_note_drop(s, "RB_SYNC");
+         }
+         break;
+@@ -956,9 +979,11 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->rb_seal_q[s->rb_seal_head].from = pkt->local_slot;
+             s->rb_seal_head = (s->rb_seal_head + 1) % RNET_RB_CTRL_QUEUE;
+             s->rb_seal_count++;
++            rb_ctrl_note_queued(s, RNET_RB_CTRL_SEAL, s->rb_seal_count);
+         }
+         else if (pkt->local_slot != s->wire_slot)
+         {
++            s->rb_ctrl_drop_kind[RNET_RB_CTRL_SEAL]++;
+             rb_ctrl_note_drop(s, "RB_SEAL_ROWS");
+         }
+         break;
+@@ -979,9 +1004,11 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->rb_base_q[s->rb_base_head].from = pkt->local_slot;
+             s->rb_base_head = (s->rb_base_head + 1) % RNET_RB_CTRL_QUEUE;
+             s->rb_base_count++;
++            rb_ctrl_note_queued(s, RNET_RB_CTRL_BASE, s->rb_base_count);
+         }
+         else if (pkt->local_slot != s->wire_slot)
+         {
++            s->rb_ctrl_drop_kind[RNET_RB_CTRL_BASE]++;
+             rb_ctrl_note_drop(s, "RB_BASELINE");
+         }
+         break;
+@@ -1001,9 +1028,11 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->rb_post_q[s->rb_post_head].from = pkt->local_slot;
+             s->rb_post_head = (s->rb_post_head + 1) % RNET_RB_CTRL_QUEUE;
+             s->rb_post_count++;
++            rb_ctrl_note_queued(s, RNET_RB_CTRL_POST, s->rb_post_count);
+         }
+         else if (pkt->local_slot != s->wire_slot)
+         {
++            s->rb_ctrl_drop_kind[RNET_RB_CTRL_POST]++;
+             rb_ctrl_note_drop(s, "RB_POST");
+         }
+         break;
+@@ -1036,6 +1065,12 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->rb_resolved_q[s->rb_resolved_head] = pkt->rb_resolved_through;
+             s->rb_resolved_head = (s->rb_resolved_head + 1) % RNET_RB_CTRL_QUEUE;
+             s->rb_resolved_count++;
++            rb_ctrl_note_queued(s, RNET_RB_CTRL_RESOLVED, s->rb_resolved_count);
++        }
++        else if (pkt->local_slot != s->wire_slot)
++        {
++            /* a newer RESOLVED supersedes a refused one: counted apart, never in rb_ctrl_dropped (as before) */
++            s->rb_ctrl_drop_kind[RNET_RB_CTRL_RESOLVED]++;
+         }
+         break;
+     default:
+@@ -2525,8 +2560,8 @@ RNetSession *rnet_session_create(const RNetConfig *cfg, const RNetHostVTable *ho
+     s->is_sim_authority = (!s->is_observer && cfg->local_slot == 0) ? 1 : 0;
+     s->rb_peer_slot = -1;
+     s->rb_last_from = -1;
+-    /* ffcc-pc patch 0019: the episode-control queues' capacity; RNET_RB_CTRL_QUEUE_CAP=N (1..512) lowers it, the
+-     * control that reproduces the old size (32) */
++    /* ffcc-pc patch 0019: the episode-control queues' capacity; RNET_RB_CTRL_QUEUE_CAP=N (1..RNET_RB_CTRL_QUEUE)
++     * lowers it, the control that reproduces an old size (32: before 0019; 512: before 0024) */
+     s->rb_ctrl_cap = RNET_RB_CTRL_QUEUE;
+     s->confirm_hold_from = 0xffffffffu;   /* patch 0022: the plant off */
+     {
+@@ -4871,6 +4906,25 @@ rnet_u32 rnet_session_rb_ctrl_dropped(const RNetSession *s)
+     return (s != NULL) ? s->rb_ctrl_dropped : 0u;
+ }
+ 
++void rnet_session_rb_ctrl_stats(const RNetSession *s, RNetRbCtrlStats *out)
++{
++    int k;
++    if (out == NULL)
++        return;
++    memset(out, 0, sizeof(*out));
++    if (s == NULL)
++        return;
++    out->cap = s->rb_ctrl_cap;
++    out->peak = s->rb_ctrl_peak;
++    out->peak_kind = s->rb_ctrl_peak_kind;
++    out->dropped = s->rb_ctrl_dropped;
++    for (k = 0; k < RNET_RB_CTRL_KINDS; ++k)
++    {
++        out->rx[k] = s->rb_ctrl_rx[k];
++        out->drop[k] = s->rb_ctrl_drop_kind[k];
++    }
++}
++
+ /* ffcc-pc patch 0019 */
+ rnet_u32 rnet_session_observers_started(const RNetSession *s)
+ {

@@ -1,0 +1,121 @@
+ffcc-pc patch 0023: tip-hold above two seats: a peer's early COMMIT counts, and a BEGIN ends the hold
+
+Why (two failures of an ffcc-pc soak): with more than two
+seats a tip-hold can't be extended (patch 0005 refuses a local extend, and no peer sends one), yet a seat in it NACKed
+every BEGIN from a higher seat ("busy in tiphold") for as long as it held, up to the 12-tick runway. And a hold ended
+early only when every peer's COMMIT came in while it held: a COMMIT that reached a seat still verifying the episode
+(the peer had every POST first) was dropped, so that seat held its whole runway., 8 seats, 0 ms: seat 0 held
+epoch 312 for 12 ticks while the other seven ended theirs at once ("every peer committed"), NACKed every correction of
+tick 3521 (seat 3's four injected rows), the correction was declared LOST when seat 3's ring let go of the tick, and
+seat 3 split from the others. 3 seats, 60 ms, 5 % loss: seat 0 held epoch 1465 its whole runway, NACKed seat 2's epoch
+1506 (tick 4234), the chain repair came 309 ms later, one tick past the ring: LOST.
+
+What: an OP_COMMIT for the episode a seat is still sealing or verifying is kept (early_commit_mask, by epoch) and
+counted when the seat enters tip-hold; if every peer has committed by then the hold ends at once ("every peer
+committed (before this seat did)"). Above two seats a BEGIN that reaches a seat in tip-hold ends the hold ("RB tip-hold
+yields epoch=A to epoch=B ... more than two seats") and is followed as any BEGIN at idle; RB_TIPHOLD_FIX=0 (both parts off; with the
+host's alias, FFCC_RB_TIPHOLD_FIX=0) is the control. Two seats: no yield (a tip-hold there extends); an early
+COMMIT ends the hold as the same COMMIT a moment later would have.
+
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index a53d762..0e91adc 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -88,6 +88,15 @@ struct RNetRbDriver {
+     uint32_t         peer_post_digest[RB_MAX_SLOTS];
+     uint32_t         peer_post_target[RB_MAX_SLOTS];
+     uint32_t         peer_commit_mask;
++    /* ffcc-pc patch 0023: COMMITs for our episode that arrived before we
++     * committed it (we were still verifying); counted into peer_commit_mask
++     * when we enter tip-hold, so the hold ends when every peer has committed
++     * whatever the order. tiphold_fix: above two seats a BEGIN that reaches
++     * us in tip-hold ends the hold (RB_TIPHOLD_FIX=0: the control, the whole patch off). */
++    uint32_t         early_commit_mask;
++    uint32_t         early_commit_epoch;
++    int              tiphold_fix;
++    uint32_t         n_tiphold_fix, n_early_commit;
+     /* Baseline digest exchange. Both sides must digest the SAME tick, and a
+      * peer's digest routinely arrives before we have loaded our own baseline
+      * snapshot, so it is buffered until ours exists. */
+@@ -1903,6 +1912,7 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+                           "(validation only)\n", d->force_mispredict_every);
+     }
+     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
++    d->tiphold_fix = rb_env_int(d, "TIPHOLD_FIX", 1, 0, 1);   /* ffcc-pc patch 0023 */
+     /* ffcc-pc patch 0015 (see rb_request_missing_frame_commits) */
+     d->boot_commit_request = rb_env_int(d, "BOOT_COMMIT_REQUEST", 1, 0, 1);
+     d->drop_commit_tick = rb_env_int(d, "DROP_COMMIT", -1, 0, 0x3fffffff);
+@@ -2617,7 +2627,15 @@ static void rb_commit_episode(RNetRbDriver *d)
+                (unsigned)d->corr.epoch_id, (unsigned)d->corr.load_tick,
+                (unsigned)d->corr.target_tick,
+                (unsigned)rnet_rb_get_tip_runway(d->rb));
+-        d->peer_commit_mask = 0;
++        /* ffcc-pc patch 0023: the peers that committed before we did (their
++         * COMMIT reached us while we verified, and the tip-hold handler below
++         * only counts one in tip-hold) are committed. Dropped, the hold waited
++         * out its whole runway on a peer that had long left it, NACKing every
++         * BEGIN meanwhile: 8 seats, 0 ms, seat 0 held epoch 312 for 12 ticks
++         * while the seven others ended theirs at once ("every peer committed"),
++         * refused every correction of tick 3521, and the correction was LOST
++         * (the soak); 3 seats, 60 ms + 5 %, the same at 4234. */
++        d->peer_commit_mask = d->early_commit_epoch == d->corr.epoch_id ? d->early_commit_mask : 0u;
+         rb_stage_set(d, kRbTipHold);
+     } else {
+         rb_log(d, "RB committed epoch=%u span=%u..%u — no tip-hold (the core "
+@@ -2635,6 +2653,12 @@ static void rb_commit_episode(RNetRbDriver *d)
+                                   RNET_RB_SYNC_OP_COMMIT, 0u);
+         rnet_session_send_rb_resolved(s, rnet_rb_resolved_through(d->rb));
+     }
++    /* ffcc-pc patch 0023: every peer committed before we did */
++    if (d->stage == kRbTipHold && rb_expect_mask(d) &&
++        (d->peer_commit_mask & rb_expect_mask(d)) == rb_expect_mask(d)) {
++        d->tiphold_exit_why = "every peer committed (before this seat did)";
++        rb_episode_clear(d);
++    }
+ }
+ 
+ /* ── tip-extend ──────────────────────────────────────────────────────── */
+@@ -3710,7 +3734,22 @@ static void rb_drain_wire(RNetRbDriver *d)
+             if (d->stage != kRbIdle) {
+                 int peer_init = (int)rnet_rb_epoch_initiator(epoch);
+                 int held_init = (int)rnet_rb_epoch_initiator(d->corr.epoch_id);
+-                if (peer_init < held_init) {
++                if (d->stage == kRbTipHold && d->tiphold_fix && rb_slot_count(d) > 2) {
++                    /* ffcc-pc patch 0023: above two seats a tip-hold can't be
++                     * extended (0005 refuses a local extend, and no peer sends
++                     * one), so it only blocked: a BEGIN from a higher seat was
++                     * NACKed for the whole hold, and a correction its initiator
++                     * owed could age out of every ring before the hold ended
++                     * (R6 4234, D5d 3521: LOST, then a fork). The episode
++                     * committed; the hold ends and the BEGIN is followed. */
++                    d->n_tiphold_fix++;
++                    rb_log(d, "RB tip-hold yields epoch=%u to epoch=%u (seat %d) — "
++                              "more than two seats: nothing extends a hold here (n=%u)\n",
++                           (unsigned)d->corr.epoch_id, (unsigned)epoch, peer_init,
++                           (unsigned)d->n_tiphold_fix);
++                    d->tiphold_exit_why = "yielded to a peer BEGIN (more than two seats)";
++                    rb_episode_clear(d);
++                } else if (peer_init < held_init) {
+                     if (!d->initiator)
+                         rb_log(d, "RB follow switched epoch=%u → epoch=%u — the "
+                                   "lower seat's episode wins, and seat %d will yield "
+@@ -3895,6 +3934,19 @@ static void rb_drain_wire(RNetRbDriver *d)
+             break;
+         }
+         case RNET_RB_SYNC_OP_COMMIT:
++            /* ffcc-pc patch 0023: a COMMIT for the episode we are still
++             * verifying (the peer had every POST first) is kept for tip-hold */
++            if (d->tiphold_fix && (d->stage == kRbVerifying || d->stage == kRbSealing) && epoch == d->corr.epoch_id) {
++                uint32_t bit = rb_from_bit(d, from);
++                if (d->early_commit_epoch != epoch) {
++                    d->early_commit_epoch = epoch;
++                    d->early_commit_mask = 0u;
++                }
++                if (bit && !(d->early_commit_mask & bit))
++                    d->n_early_commit++;
++                d->early_commit_mask |= bit;
++                break;
++            }
+             if (d->stage == kRbTipHold && epoch == d->corr.epoch_id) {
+                 uint32_t bit = rb_from_bit(d, from);
+                 uint32_t expect = rb_expect_mask(d);

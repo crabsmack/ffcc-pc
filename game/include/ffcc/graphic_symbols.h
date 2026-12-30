@@ -1,0 +1,17 @@
+#ifndef _FFCC_GRAPHIC_SYMBOLS_H_
+#define _FFCC_GRAPHIC_SYMBOLS_H_
+
+#include <dolphin/gx.h>
+#include <dolphin/types.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+extern GXRenderModeObj _GXPal528IntDf;
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // _FFCC_GRAPHIC_SYMBOLS_H_

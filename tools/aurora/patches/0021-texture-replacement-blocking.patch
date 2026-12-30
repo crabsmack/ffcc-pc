@@ -1,0 +1,146 @@
+ffcc-pc patch 0021: texture replacements loaded synchronously on request (checks), and their counts
+
+Why: the texture
+packs. Aurora already implements Dolphin's replacement scheme; it decodes each replacement file on a
+worker thread and draws the original texture (or a 64-pixel thumbnail) until the decoded texture is
+published at a frame's end (lib/gfx/texture_replacement.cpp find_replacement_for_key_locked's async
+branch, process_streaming). A capture at a fixed row then depends on how fast the workers ran: the
+K2 probe's title capture at row 900 happened to have every replacement loaded, nothing guaranteed it.
+
+What: aurora_set_texture_replacement_blocking(bool) (new header include/aurora/texture_stream.h; off
+by default, upstream behaviour). With it on, a lookup takes the synchronous path upstream already has
+for raw registrations (load_entry_handle: read, decode, upload, cached as the full tier) for every
+entry, and a cached thumbnail is not used; so the first draw that binds a replaced texture draws the
+replacement. Counters since start: aurora_texture_replacement_pending (full loads queued and not yet
+published: the asynchronous path's backlog), _sync_loads (synchronous loads), _lookups (lookups that
+returned a replacement's texture). Lookup order, names, hashes and dumps are unchanged.
+
+
+
+diff --git a/include/aurora/texture_stream.h b/include/aurora/texture_stream.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/texture_stream.h
+@@ -0,0 +1,35 @@
++#ifndef AURORA_TEXTURE_STREAM_H
++#define AURORA_TEXTURE_STREAM_H
++
++/*
++ * ffcc-pc patch 0021: texture replacements loaded synchronously on request, and their counts.
++ *
++ * Upstream decodes a replacement file on a worker thread: until it is published (at a frame's end)
++ * the original texture, or a thumbnail, is drawn. A check that compares pictures at a fixed frame
++ * must not depend on that race, so with blocking loads on every replacement is loaded and decoded
++ * where it is first looked up (the draw that binds it), as upstream does for raw registrations.
++ * Off by default (upstream behaviour).
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#else
++#include <stdbool.h>
++#endif
++
++void aurora_set_texture_replacement_blocking(bool on);
++bool aurora_get_texture_replacement_blocking(void);
++/* full replacement loads queued or decoding and not yet published (the asynchronous path) */
++uint64_t aurora_texture_replacement_pending(void);
++/* replacements loaded synchronously (blocking loads, and raw registrations) since start */
++uint64_t aurora_texture_replacement_sync_loads(void);
++/* texture lookups that returned a replacement's texture (cached or just loaded) since start */
++uint64_t aurora_texture_replacement_lookups(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/texture_replacement.cpp b/lib/gfx/texture_replacement.cpp
+--- a/lib/gfx/texture_replacement.cpp
++++ b/lib/gfx/texture_replacement.cpp
+@@ -11,6 +11,7 @@
+ #include "texture_convert.hpp"
+ 
+ #include <aurora/texture.hpp>
++#include <aurora/texture_stream.h>   // ffcc-pc patch 0021
+ #include <fmt/format.h>
+ #include <tracy/Tracy.hpp>
+ 
+@@ -20,6 +21,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <charconv>
+ #include <chrono>
+ #include <condition_variable>
+@@ -42,6 +44,11 @@ namespace aurora::texture {
+ namespace {
+ constexpr Module Log{"aurora::texture"};
+ 
++// ffcc-pc patch 0021 (include/aurora/texture_stream.h): blocking replacement loads, and counts
++std::atomic_bool s_blockingLoads{false};
++std::atomic_uint64_t s_syncLoads{0};
++std::atomic_uint64_t s_replacedLookups{0};
++
+ constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
+ constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
+ constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
+@@ -1151,8 +1158,14 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
+     return std::nullopt;
+   }
+ 
+-  if (const auto cache = s_cacheByKey.find(key); cache != s_cacheByKey.end() && cache->second.id == entry->id) {
++  // ffcc-pc patch 0021: with blocking loads a thumbnail in the cache is not used; the full load below
++  const bool blocking = s_blockingLoads.load(std::memory_order_relaxed);
++  if (const auto cache = s_cacheByKey.find(key); cache != s_cacheByKey.end() && cache->second.id == entry->id &&
++                                                 !(blocking && cache->second.tier == Tier::Thumbnail)) {
+     touch_cached_replacement(cache);
++    if (cache->second.handle) {
++      s_replacedLookups.fetch_add(1, std::memory_order_relaxed);
++    }
+     if (cache->second.tier == Tier::Thumbnail && !s_failedIds.contains(entry->id)) {
+       queue_full_load(snapshot_entry(key, *entry));
+     }
+@@ -1162,7 +1175,8 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
+   erase_cache_locked(key);
+   if constexpr (gx::texture::AsyncTextureReplacements) {
+     // Raw entry data is borrowed, so they must take the synchronous path.
+-    if (entry->kind != EntryKind::Raw) {
++    // ffcc-pc patch 0021: so do all entries while blocking loads are on
++    if (entry->kind != EntryKind::Raw && !blocking) {
+       gfx::TextureHandle thumbnailHandle;
+       Tier tier = Tier::Thumbnail;
+       if (entry->thumbnail.has_value() && !is_unsupported_texture_format(entry->thumbnail->format) &&
+@@ -1184,6 +1198,8 @@ find_replacement_for_key_locked(const ReplacementKey& key) noexcept {
+   if (!handle) {
+     return gfx::texture_replacement::ReplacementResult{.id = entry->id};
+   }
++  s_syncLoads.fetch_add(1, std::memory_order_relaxed);        // ffcc-pc patch 0021
++  s_replacedLookups.fetch_add(1, std::memory_order_relaxed);
+   cache_replacement_locked(key, entry->id, handle, Tier::Full);
+   return gfx::texture_replacement::ReplacementResult{.handle = std::move(handle), .id = entry->id};
+ }
+@@ -1923,3 +1939,20 @@ bool wait_for_completions(uint64_t id, uint32_t count, uint32_t timeoutMs) noexc
+ }
+ } // namespace testing
+ } // namespace aurora::gfx::texture_replacement
++
++// ffcc-pc patch 0021: include/aurora/texture_stream.h
++extern "C" {
++void aurora_set_texture_replacement_blocking(bool on) {
++  aurora::texture::s_blockingLoads.store(on, std::memory_order_relaxed);
++}
++bool aurora_get_texture_replacement_blocking(void) {
++  return aurora::texture::s_blockingLoads.load(std::memory_order_relaxed);
++}
++uint64_t aurora_texture_replacement_pending(void) { return aurora::texture::pending_full_load_count(); }
++uint64_t aurora_texture_replacement_sync_loads(void) {
++  return aurora::texture::s_syncLoads.load(std::memory_order_relaxed);
++}
++uint64_t aurora_texture_replacement_lookups(void) {
++  return aurora::texture::s_replacedLookups.load(std::memory_order_relaxed);
++}
++}

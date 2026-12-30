@@ -1,0 +1,28 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 441a590..8b10dce 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -2268,6 +2268,23 @@ static int rb_tip_extend(RNetRbDriver *d, uint32_t tick, int slot, int notify_pe
+                (unsigned)d->corr.epoch_id, (unsigned)tick);
+         return 0;
+     }
++    /* ffcc-pc: with more than two seats a local extend can
++     * reach a peer that has already left tip-hold ("every peer committed") and
++     * never follows it; the replay over the grown span still ran here and on the
++     * seat that did follow, clearing the owed marks over rows that seat never
++     * sealed, and the episode then aborted waiting for its POST. Measured at 3
++     * seats, 60 ms + 5 % loss: epoch 465 committed 1600..1607 on all three,
++     * extended to 1615 by seat 1 and followed by seat 2 only; seats 1 and 2
++     * diverged from seat 0 at 1617 and the confirmed timeline stopped there.
++     * Refused here, the correction stays owed and opens its own episode once
++     * the hold ends (rb_reconcile_wire's owed retry). A peer's extend is still
++     * followed (its episode; refusing turns it into an abort). */
++    if (notify_peer && rb_slot_count(d) > 2) {
++        rb_log(d, "RB tip-extend refused epoch=%u tick=%u — more than two seats: "
++                  "the correction stays owed and opens its own episode\n",
++               (unsigned)d->corr.epoch_id, (unsigned)tick);
++        return 0;
++    }
+     if (d->tip_extends >= RB_MAX_TIP_EXTENDS) {
+         rb_log(d, "RB tip-extend refused epoch=%u tick=%u — %u "
+                   "already spent on this episode; let it commit so a fresh one "

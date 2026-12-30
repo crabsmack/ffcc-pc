@@ -1,0 +1,244 @@
+ffcc-pc patch 0050: per-pixel lighting, a presentation option
+
+Why: per-pixel lighting as
+an option. The GameCube evaluates the colour channels' lights per
+vertex, and so does Aurora (lighting_func into the vertex stage). The
+prototype evaluated the
+same GX light equations per fragment; this is that prototype as a runtime setting.
+
+What: new header include/aurora/lighting.h. aurora_set_lighting(AURORA_LIGHTING_PIXEL), set before
+the first draw, makes every shader built afterwards with a lit colour channel output the view-space
+position, the normal and each lit channel's vertex colour, and evaluate the lit channels (colour and
+alpha) in the fragment stage with the same equations: ambient and material sources, GX_DF_SIGN /
+CLAMP, GX_AF_SPOT with patch 0016's spot sign, GX_AF_SPEC, the 8-light mask; the normal is
+renormalized. Lines and points, and shaders whose varyings would pass WebGPU's 16 inter-stage
+variables, stay per vertex (counted as fallbacks). AURORA_LIGHTING_VERTEX (0, the default) is
+upstream's per-vertex evaluation: the generated WGSL is upstream's byte for byte (measured: the
+sources' hash sum over a corpus run equals a build without this patch's lighting; the port's
+E15). aurora_get_lighting_stats(): lit shaders built while per-pixel was set,
+how many went per pixel and how many fell back, and every GX shader source built with the sum of
+their 64-bit hashes (order-free), so a check can tell two runs' shaders apart without a dump.
+GPU-side only: nothing is read back into game memory (GXPeekZ is a port stub, EFB copies stay GPU
+textures), so the option is render-only. Aurora's pipeline cache stores
+configs, not shaders, and Dawn's blob cache is keyed by the source, so the mode needs no cache key.
+
+
+
+diff --git a/include/aurora/lighting.h b/include/aurora/lighting.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/lighting.h
+@@ -0,0 +1,35 @@
++#ifndef AURORA_LIGHTING_H
++#define AURORA_LIGHTING_H
++
++/*
++ * ffcc-pc patch 0050: per-pixel lighting, a presentation option (the port's `lighting`).
++ * AURORA_LIGHTING_VERTEX (0, the default) is the hardware's per-vertex evaluation of the colour
++ * channels' lights: the generated shaders are upstream's, byte for byte. AURORA_LIGHTING_PIXEL
++ * evaluates the same GX light equations per fragment. Set before the first draw (shaders read it
++ * when they are built; a shader built earlier keeps the mode it was built with). GPU-side only.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define AURORA_LIGHTING_VERTEX 0
++#define AURORA_LIGHTING_PIXEL 1
++
++typedef struct AuroraLightingStats {
++  unsigned int litShaders;      /* shaders built with a lit colour channel while PIXEL was set */
++  unsigned int pixelShaders;    /* of those, evaluated per pixel */
++  unsigned int fallbackShaders; /* of those, kept per vertex: lines/points or over 16 varyings */
++  unsigned int shaders;         /* every GX shader source built (any mode) */
++  unsigned long long sourceSum; /* sum of the 64-bit hashes of those sources (order-free) */
++} AuroraLightingStats;
++
++void aurora_set_lighting(int mode);
++int aurora_get_lighting(void);
++void aurora_get_lighting_stats(AuroraLightingStats* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include <dolphin/gx/GXEnum.h>
+ #include <aurora/gx_plant.h>
++#include <aurora/lighting.h>
+ 
+ #include <absl/container/flat_hash_set.h>
+ #include <atomic>
+@@ -784,26 +785,49 @@
+ 
+ constexpr bool is_emboss_texgen(GXTexGenType type) noexcept { return type >= GX_TG_BUMP0 && type <= GX_TG_BUMP7; }
+ 
+-auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 i, bool alpha) -> std::string {
++// ffcc-pc patch 0050: per-pixel lighting (include/aurora/lighting.h). AURORA_LIGHTING_PIXEL
++// evaluates the lit colour channels' GX light equations per fragment from the interpolated
++// view-space position and normal instead of per vertex; AURORA_LIGHTING_VERTEX (the default) keeps
++// the hardware's per-vertex evaluation and upstream's generated source. Lines and points, and
++// shaders whose varyings would pass WebGPU's 16 inter-stage variables, stay per vertex.
++std::atomic<int> g_ffccLighting{AURORA_LIGHTING_VERTEX};
++std::atomic<u32> g_ffccLitShaders{0};
++std::atomic<u32> g_ffccPixelShaders{0};
++std::atomic<u32> g_ffccFallbackShaders{0};
++std::atomic<u32> g_ffccShaders{0};
++std::atomic<uint64_t> g_ffccSourceSum{0};
++bool per_pixel_lighting() noexcept {
++  return g_ffccLighting.load(std::memory_order_relaxed) == AURORA_LIGHTING_PIXEL;
++}
++
++auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 i, bool alpha,
++                   bool fragment = false) -> std::string {
+   std::string_view swizzle = alpha ? ".a"sv : ""sv;
+-  std::string outVar = fmt::format("out.cc{}", i);
+-  std::string_view posVar = "mv_pos"sv;
+-  std::string_view nrmVar = "mv_nrm"sv;
++  // patch 0050: in the fragment stage the result goes to the rasterized colour the TEV reads, from
++  // the fragment's interpolated view-space position, normal and vertex colour
++  std::string outVar = fragment ? fmt::format("rast{}", i) : fmt::format("out.cc{}", i);
++  std::string_view posVar = fragment ? "ppl_pos"sv : "mv_pos"sv;
++  std::string_view nrmVar = fragment ? "ppl_nrm"sv : "mv_nrm"sv;
++  const std::string vtxClr =
++      fragment ? fmt::format("in.ppl_clr{}", i) : vtx_attr(config, static_cast<GXAttr>(GX_VA_CLR0 + i));
+ 
+   std::string ambSrc, matSrc;
+   if (cc.ambSrc == GX_SRC_VTX) {
+-    ambSrc = vtx_attr(config, static_cast<GXAttr>(GX_VA_CLR0 + i));
++    ambSrc = vtxClr;
+   } else if (cc.ambSrc == GX_SRC_REG) {
+     ambSrc = fmt::format("ubuf.cc{0}{1}_amb", i, alpha ? "a"sv : ""sv);
+   }
+ 
+   if (cc.matSrc == GX_SRC_VTX) {
+-    matSrc = vtx_attr(config, static_cast<GXAttr>(GX_VA_CLR0 + i));
++    matSrc = vtxClr;
+   } else if (cc.matSrc == GX_SRC_REG) {
+     matSrc = fmt::format("ubuf.cc{0}{1}_mat", i, alpha ? "a"sv : ""sv);
+   }
+ 
+   if (!cc.lightingEnabled) {
++    if (fragment) {
++      return {}; // the vertex stage's value (in.cc) is already the material colour
++    }
+     return fmt::format("\n    {0}{2} = {1}{2};", outVar, matSrc, swizzle);
+   }
+   GXDiffuseFn diffFn = cc.diffFn;
+@@ -832,13 +856,13 @@
+           attn = max(0.0, cos_attn / dist_attn);)""",
+                               nrmVar, dist_attn);
+   }
+-  std::string_view lightDiffFn;
++  std::string lightDiffFn;
+   if (diffFn == GX_DF_NONE) {
+-    lightDiffFn = "1.0"sv;
++    lightDiffFn = "1.0"s;
+   } else if (diffFn == GX_DF_SIGN) {
+-    lightDiffFn = "dot(ldir, mv_nrm)"sv;
++    lightDiffFn = fmt::format("dot(ldir, {})", nrmVar);
+   } else if (diffFn == GX_DF_CLAMP) {
+-    lightDiffFn = "max(0.0, dot(ldir, mv_nrm))"sv;
++    lightDiffFn = fmt::format("max(0.0, dot(ldir, {}))", nrmVar);
+   }
+   return fmt::format(R"""(
+     {{
+@@ -1156,6 +1180,38 @@
+         "};";
+   }
+ 
++  // ffcc-pc patch 0050: per-pixel lighting when asked for, for triangles, when the extra varyings
++  // (position, normal, one vertex colour per lit channel) fit WebGPU's 16 inter-stage variables
++  bool pplOn = false;
++  if (per_pixel_lighting() && info.lightingEnabled && config.lineMode == 0) {
++    size_t varyings = vtxOutIdx + 2;
++    for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
++      if (info.sampledColorChannels.test(i)) {
++        varyings += 2; // cc{i} and ppl_clr{i}
++      }
++    }
++    for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
++      if (info.sampledTexCoords.test(i)) {
++        ++varyings;
++      }
++    }
++    pplOn = varyings <= 16;
++    ++g_ffccLitShaders;
++    const u32 n = ++(pplOn ? g_ffccPixelShaders : g_ffccFallbackShaders);
++    Log.info("per-pixel lighting: {} shader #{} ({} varyings, {} lit colour channels)",
++             pplOn ? "per-pixel" : "per-vertex fallback", n, varyings, info.sampledColorChannels.count());
++    if (pplOn) {
++      vtxOutAttrs += fmt::format("\n    @location({}) ppl_pos: vec3f,", vtxOutIdx++);
++      vtxOutAttrs += fmt::format("\n    @location({}) ppl_nrm: vec3f,", vtxOutIdx++);
++      vtxXfrAttrs += "\n    out.ppl_pos = mv_pos;\n    out.ppl_nrm = mv_nrm;";
++      fragmentFnPre += "\n    let ppl_pos = in.ppl_pos;"
++                       "\n    let ppl_nrm = select(in.ppl_nrm, normalize(in.ppl_nrm), dot(in.ppl_nrm, in.ppl_nrm) > 1e-10);";
++    }
++  } else if (per_pixel_lighting() && info.lightingEnabled) {
++    ++g_ffccLitShaders;
++    ++g_ffccFallbackShaders; // lines and points stay per vertex
++  }
++
+   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
+     if (!info.sampledColorChannels.test(i)) {
+       continue;
+@@ -1163,6 +1219,10 @@
+ 
+     const auto& cc = config.colorChannels[i];
+     const auto& cca = config.colorChannels[i + GX_ALPHA0];
++    if (pplOn && (cc.lightingEnabled || cca.lightingEnabled)) {
++      vtxOutAttrs += fmt::format("\n    @location({}) ppl_clr{}: vec4f,", vtxOutIdx++, i);
++      vtxXfrAttrs += fmt::format("\n    out.ppl_clr{} = {};", i, vtx_attr(config, static_cast<GXAttr>(GX_VA_CLR0 + i)));
++    }
+     if (cc.lightingEnabled && cc.ambSrc == GX_SRC_REG) {
+       uniBufAttrs += fmt::format("\n    cc{0}_amb: vec4f,", i);
+     }
+@@ -1180,6 +1240,10 @@
+     vtxXfrAttrs += lighting_func(config, cc, i, false);
+     vtxXfrAttrs += lighting_func(config, cca, i, true);
+     fragmentFnPre += fmt::format("\n    var rast{0} = in.cc{0};", i);
++    if (pplOn) {
++      fragmentFnPre += lighting_func(config, cc, i, false, true);
++      fragmentFnPre += lighting_func(config, cca, i, true, true);
++    }
+   }
+   for (int i = 0; i < info.sampledKColors.size(); ++i) {
+     if (info.sampledKColors.test(i)) {
+@@ -2055,6 +2119,10 @@
+   }
+   const auto shaderSource = build_shader_source(config, dstAlphaMode, normalAttachment);
+   const auto hash = xxh3_hash(dstAlphaMode, xxh3_hash(normalAttachment, xxh3_hash(config)));
++  // ffcc-pc patch 0050: every source built, summed by its hash (include/aurora/lighting.h): two runs
++  // that build the same shaders report the same sum whatever the order
++  ++g_ffccShaders;
++  g_ffccSourceSum += static_cast<uint64_t>(XXH3_64bits(shaderSource.data(), shaderSource.size()));
+   wgpu::ShaderSourceWGSL wgslDescriptor{};
+   wgslDescriptor.code = shaderSource.c_str();
+   const auto label = fmt::format("GX Shader {:x}", hash);
+@@ -2070,3 +2138,20 @@
+ static std::atomic<unsigned int> g_ffccGxPlant{0};
+ void aurora_set_gx_plant(unsigned int flags) { g_ffccGxPlant.store(flags, std::memory_order_relaxed); }
+ unsigned int aurora_get_gx_plant(void) { return g_ffccGxPlant.load(std::memory_order_relaxed); }
++
++// ffcc-pc patch 0050: per-pixel lighting (include/aurora/lighting.h)
++void aurora_set_lighting(int mode) {
++  aurora::gx::g_ffccLighting.store(mode == AURORA_LIGHTING_PIXEL ? AURORA_LIGHTING_PIXEL : AURORA_LIGHTING_VERTEX,
++                                   std::memory_order_relaxed);
++}
++int aurora_get_lighting(void) { return aurora::gx::g_ffccLighting.load(std::memory_order_relaxed); }
++void aurora_get_lighting_stats(AuroraLightingStats* out) {
++  if (out == nullptr) {
++    return;
++  }
++  out->litShaders = aurora::gx::g_ffccLitShaders.load();
++  out->pixelShaders = aurora::gx::g_ffccPixelShaders.load();
++  out->fallbackShaders = aurora::gx::g_ffccFallbackShaders.load();
++  out->shaders = aurora::gx::g_ffccShaders.load();
++  out->sourceSum = aurora::gx::g_ffccSourceSum.load();
++}

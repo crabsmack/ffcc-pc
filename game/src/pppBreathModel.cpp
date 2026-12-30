@@ -1,0 +1,1024 @@
+#include "ffcc/pppBreathModel.h"
+#include "global.h"
+#include "ffcc/linkage.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "dolphin/mtx.h"
+#include "dolphin/gx.h"
+#include "ffcc/math.h"
+#include "ffcc/ppp_linkage.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppBreathParticle.h"
+#include <string.h>
+
+struct pppModelSt;
+
+static const char s_pppBreathModel_cpp[] = "pppBreathModel.cpp";
+
+struct BreathParticleGroup {
+    int active;
+    signed char* particleIndices;
+    signed char* particleStates;
+    Vec position;
+    Vec direction;
+    float speed;
+    float scale;
+    Mtx matrix;
+};
+
+struct PARTICLE_DATA {
+    Mtx m_modelMtx;
+    Vec m_position;
+    Vec m_direction;
+    u8 _pad48[0x08];
+    s16 m_life;
+    u8 _pad52[0x02];
+    char m_fadeOutFrames;
+    char m_fadeInFrames;
+    float m_angle;
+    float m_angleVelocity;
+    float m_angleRandom;
+    float m_rotationX;
+    float m_rotationY;
+    float m_rotationZ;
+    float m_rotationVelocityX;
+    float m_rotationVelocityY;
+    float m_rotationVelocityZ;
+    float m_rotationAccelX;
+    float m_rotationAccelY;
+    float m_rotationAccelZ;
+    float m_alpha;
+    float m_scale;
+    u8 m_age;
+    u8 _pad91[0x07];
+};
+
+STATIC_ASSERT(sizeof(PARTICLE_DATA) == 0x98);
+STATIC_ASSERT(offsetof(PARTICLE_DATA, m_life) == 0x50);
+STATIC_ASSERT(offsetof(PARTICLE_DATA, m_alpha) == 0x88);
+STATIC_ASSERT(sizeof(BreathParticleGroup) == 0x5C);
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 40b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void get_rand()
+{
+    Math.RandF();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void MTXGetCol(Mtx matrix, int col, Vec& out)
+{
+    out.x = matrix[0][col];
+    out.y = matrix[1][col];
+    out.z = matrix[2][col];
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void MTXSetCol(Mtx& matrix, int col, Vec in)
+{
+    matrix[0][col] = in.x;
+    matrix[1][col] = in.y;
+    matrix[2][col] = in.z;
+}
+
+static void BirthParticle(_pppPObject*, VBreathModel*, PBreathModel*, VColor*, PARTICLE_DATA*, PARTICLE_WMAT*, PARTICLE_COLOR*);
+static void UpdateParticle(VBreathModel*, PBreathModel*, PARTICLE_DATA*, VColor*, PARTICLE_COLOR*);
+static void UpdateAllParticle(_pppPObject* pppObject, VBreathModel* vBreathModel, PBreathModel* pBreathModel, VColor* vColor);
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 100b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int IsDeadGroupBreath(PBreathModel* pBreathModel, VBreathModel* vBreathModel, short groupIndex)
+{
+    BreathParticleGroup* group = &vBreathModel->m_groups[groupIndex];
+    for (int slot = 0; slot < pBreathModel->m_slotCount; slot++) {
+        if (group->particleIndices[slot] != -1 || group->particleStates[slot] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int SearchIndex(PBreathModel* pBreathModel, VBreathModel* vBreathModel, short& groupIndex, short& slotIndex, short particleIndex)
+{
+    BreathParticleGroup* groupTable = vBreathModel->m_groups;
+    short g;
+    short s;
+
+    groupIndex = -1;
+    slotIndex = -1;
+
+    for (g = 0; g < pBreathModel->m_groupCount; g++) {
+        for (s = 0; s < pBreathModel->m_slotCount; s++) {
+            if ((int)particleIndex == (int)groupTable[g].particleIndices[s]) {
+                groupIndex = g;
+                slotIndex = s;
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int IsExistGroupParticle(PBreathModel* pBreathModel, VBreathModel* vBreathModel, short groupIndex)
+{
+    BreathParticleGroup* group = &vBreathModel->m_groups[groupIndex];
+    for (short slot = 0; slot < pBreathModel->m_slotCount; slot++) {
+        if (group->particleIndices[slot] == -1 || group->particleStates[slot] != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800db094
+ * PAL Size: 248b
+ */
+extern "C" void pppDestructBreathModel(pppBreathModel* breathModel, _pppCtrlTable* ctrl)
+{
+    BreathParticleGroup* group;
+    VBreathModel* state =
+        reinterpret_cast<VBreathModel*>(breathModel->m_workArea + ctrl->m_serializedDataOffsets[0]);
+
+    if (state->m_particleData != NULL) {
+        pppMemFree(state->m_particleData);
+        state->m_particleData = 0;
+    }
+
+    if (state->m_particleWmats != NULL) {
+        pppMemFree(state->m_particleWmats);
+        state->m_particleWmats = 0;
+    }
+
+    if (state->m_particleColors != NULL) {
+        pppMemFree(state->m_particleColors);
+        state->m_particleColors = 0;
+    }
+
+    group = state->m_groups;
+    if (group != NULL) {
+        int i;
+
+        for (i = 0; i < state->m_groupCount; i++) {
+            if (group->particleIndices != NULL) {
+                pppMemFree(group->particleIndices);
+                group->particleIndices = 0;
+            }
+
+            if (group->particleStates != NULL) {
+                pppMemFree(group->particleStates);
+                group->particleStates = 0;
+            }
+
+            group++;
+        }
+
+        pppMemFree(state->m_groups);
+        state->m_groups = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800db18c
+ * PAL Size: 120b
+ */
+extern "C" void pppConstructBreathModel(pppBreathModel* breathModel, _pppCtrlTable* ctrl)
+{
+    VBreathModel* state = (VBreathModel*)(breathModel->m_workArea + ctrl->m_serializedDataOffsets[0]);
+    PSMTXIdentity(state->m_matrix);
+    state->m_direction.x = state->m_direction.y = state->m_direction.z = 0.0f;
+
+    state->m_particleData = 0;
+    state->m_particleWmats = 0;
+    state->m_particleColors = 0;
+    state->m_groups = 0;
+    state->m_particleCount = 0;
+
+    state->m_emitFrameCounter = 10000;
+    state->m_groupCount = 0;
+    state->m_slotCount = 0;
+    state->m_flags = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800db204
+ * PAL Size: 1244b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppRenderBreathModel(pppBreathModel* breathModel, PBreathModel* step, _pppCtrlTable* ctrl)
+{
+    BreathParticleGroup* debugGroupData;
+    PBreathModel* params = step;
+    int workOffset;
+    int colorOffset;
+    VBreathModel* work;
+    VColor* color;
+    PARTICLE_DATA* particleData;
+    PARTICLE_WMAT* matrixList;
+    PARTICLE_COLOR* particleColor;
+    BreathParticleGroup* groupData;
+    pppModelSt* model;
+    int i;
+    int groupCount;
+    int colorR;
+    int colorG;
+    int colorB;
+    int colorA;
+    _GXColor drawColor;
+    _GXColor debugColor;
+    Vec debugPos;
+    Vec pos;
+    Mtx debugMtx;
+    Mtx sphereMtx;
+    Mtx cameraMtx;
+    Mtx drawMtx;
+    Mtx tempMtx;
+
+    workOffset = ctrl->m_serializedDataOffsets[0];
+    colorOffset = ctrl->m_serializedDataOffsets[1];
+    work = reinterpret_cast<VBreathModel*>(breathModel->m_workArea + workOffset);
+    color = reinterpret_cast<VColor*>(breathModel->m_workArea + colorOffset);
+    particleData = work->m_particleData;
+    matrixList = work->m_particleWmats;
+    particleColor = work->m_particleColors;
+    groupData = work->m_groups;
+    groupCount = work->m_particleCount;
+
+    if (params->m_stepValue == 0xFFFF) {
+        return;
+    }
+
+    model = reinterpret_cast<pppModelSt*>(ppvEnv->m_mapMeshPtr[params->m_stepValue]);
+    pppInitBlendMode();
+    pppSetBlendMode(params->m_blendMode);
+    _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    pppSetDrawEnv(
+        static_cast<pppCVECTOR*>(NULL), static_cast<pppFMATRIX*>(NULL), params->m_drawEnvScale,
+        params->m_drawEnvColor1, params->m_drawEnvColor0, params->m_blendMode,
+        params->m_drawEnvColor2, params->m_drawEnvColor3, static_cast<u8>(1), params->m_drawEnvColor4);
+
+    colorR = color->m_color.rgba[0];
+    colorG = color->m_color.rgba[1];
+    colorB = color->m_color.rgba[2];
+    colorA = color->m_color.rgba[3];
+
+    for (i = 0; i < groupCount; i++) {
+        if (0 < particleData->m_life) {
+#if TARGET_PC
+            port_fr_item(i, particleData->m_life != 0xFFFF, -static_cast<int>(particleData->m_life));   // each its own key
+#endif
+            int r;
+            int g;
+            int b;
+            int a;
+
+            PSMTXScale(drawMtx, ppvMng->m_scale.x * particleData->m_rotationX,
+                       ppvMng->m_scale.y * particleData->m_rotationY,
+                       ppvMng->m_scale.z * particleData->m_rotationZ);
+            PSMTXConcat(particleData->m_modelMtx, drawMtx, tempMtx);
+            PSMTXConcat(ppvCameraMatrix, tempMtx, tempMtx);
+            PSMTXConcat(ppvCameraMatrix, particleData->m_modelMtx, cameraMtx);
+            PSMTXMultVec(cameraMtx, &particleData->m_position, &pos);
+            tempMtx[0][3] = pos.x;
+            tempMtx[1][3] = pos.y;
+            tempMtx[2][3] = pos.z;
+            GXLoadPosMtxImm(tempMtx, 0);
+
+            r = colorR;
+            g = colorG;
+            b = colorB;
+            a = (int)((float)(int)colorA - particleData->m_alpha);
+
+            if (particleColor != NULL) {
+                r += (int)particleColor->m_color[0];
+                g += (int)particleColor->m_color[1];
+                b += (int)particleColor->m_color[2];
+                a += (int)particleColor->m_color[3];
+            }
+
+            if (r < 0) {
+                r = 0;
+            } else if (r > 255) {
+                r = 255;
+            }
+            if (g < 0) {
+                g = 0;
+            } else if (g > 255) {
+                g = 255;
+            }
+            if (b < 0) {
+                b = 0;
+            } else if (b > 255) {
+                b = 255;
+            }
+            if (a < 0) {
+                a = 0;
+            } else if (a > 127) {
+                a = 127;
+            }
+
+            drawColor.r = (u8)r;
+            drawColor.g = (u8)g;
+            drawColor.b = (u8)b;
+            drawColor.a = (u8)a;
+            GXSetChanAmbColor(GX_COLOR0A0, drawColor);
+            pppDrawMesh(model, breathModel->m_drawMatrixPtr, 1);
+        }
+
+        if (matrixList != NULL) {
+            matrixList++;
+        }
+        if (particleColor != NULL) {
+            particleColor++;
+        }
+        particleData++;
+    }
+
+    if ((CFlat.m_debugFlags & CFlatRuntimeDebugFlag_ParticleHitSpheres) != 0) {
+        debugGroupData = groupData;
+        for (int groupIndex = 0; groupIndex < (int)params->m_groupCount; debugGroupData++, groupIndex++) {
+            if (debugGroupData->active == 1) {
+                int firstParticle;
+                int j;
+                float groupScale;
+
+                switch (groupIndex) {
+                case 0:
+                    debugColor.r = 0x80;
+                    debugColor.g = 0x00;
+                    debugColor.b = 0x00;
+                    debugColor.a = 0xFF;
+                    break;
+                case 1:
+                    debugColor.r = 0x80;
+                    debugColor.g = 0x80;
+                    debugColor.b = 0xFF;
+                    debugColor.a = 0xFF;
+                    break;
+                case 2:
+                    debugColor.r = 0x80;
+                    debugColor.g = 0x00;
+                    debugColor.b = 0x00;
+                    debugColor.a = 0xFF;
+                    break;
+                case 3:
+                    debugColor.r = 0x80;
+                    debugColor.g = 0x80;
+                    debugColor.b = 0x80;
+                    debugColor.a = 0xFF;
+                    break;
+                default:
+                    debugColor.r = 0x00;
+                    debugColor.g = 0x60;
+                    debugColor.b = 0x80;
+                    debugColor.a = 0xFF;
+                    break;
+                }
+
+                firstParticle = -1;
+                groupScale = debugGroupData->scale;
+                for (j = 0; j < (int)params->m_slotCount; j++) {
+                    if (debugGroupData->particleStates[j] != -1) {
+                        firstParticle = debugGroupData->particleIndices[j];
+                        break;
+                    }
+                }
+
+                PSMTXIdentity(sphereMtx);
+                sphereMtx[0][0] = groupScale;
+                sphereMtx[1][1] = groupScale;
+                sphereMtx[2][2] = groupScale;
+                PSMTXConcat(work->m_particleWmats[firstParticle].m_matrix, breathModel->m_localMatrix.value, debugMtx);
+                PSMTXConcat(ppvCameraMatrix, debugMtx, debugMtx);
+                PSMTXMultVec(debugMtx, &debugGroupData->position, &debugPos);
+                sphereMtx[0][3] = debugPos.x;
+                sphereMtx[1][3] = debugPos.y;
+                sphereMtx[2][3] = debugPos.z;
+
+                pppSetBlendMode(1);
+                Graphic.DrawSphere(sphereMtx, debugColor);
+            }
+        }
+
+        pppInitBlendMode();
+        _GXSetTevOp(GX_TEVSTAGE0, GX_BLEND);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800db6e0
+ * PAL Size: 1264b
+ */
+extern "C" void pppFrameBreathModel(pppBreathModel* breathModel, PBreathModel* step, _pppCtrlTable* ctrl)
+{
+    BreathParticleGroup* groupData;
+    PARTICLE_WMAT* particleMtx;
+    int colorOffset;
+    int* dataOffsets;
+    VColor* color;
+    VBreathModel* work;
+    _pppMngSt* mngSt;
+    PARTICLE_WMAT* particleWMat;
+    int groupIndex;
+    int firstParticle;
+    int particleSlot;
+    float scaledOwner;
+    Mtx scaleMtx;
+    Mtx worldMtx;
+    pppFMATRIX rotMtx;
+    Vec hitVector;
+    Vec dir;
+    Vec origin;
+    Vec target;
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    _pppPObject* object = breathModel;
+
+    dataOffsets = ctrl->m_serializedDataOffsets;
+    mngSt = ppvMng;
+    colorOffset = dataOffsets[1];
+    work = reinterpret_cast<VBreathModel*>(object->m_workArea + dataOffsets[0]);
+    color = (VColor*)(object->m_workArea + colorOffset);
+
+    if (work->m_particleData == NULL) {
+        BreathParticleGroup* groupTable;
+        int i;
+
+        work->m_particleCount = step->m_particleCount;
+        work->m_slotCount = step->m_slotCount;
+        work->m_groupCount = step->m_groupCount;
+
+        work->m_particleData =
+            (PARTICLE_DATA*)pppMemAlloc((unsigned long)(work->m_particleCount * sizeof(PARTICLE_DATA)), ppvEnv->m_stagePtr,
+                                                  const_cast<char*>(s_pppBreathModel_cpp), 0x257);
+        if (work->m_particleData != NULL) {
+            memset(work->m_particleData, 0, (unsigned long)(work->m_particleCount * sizeof(PARTICLE_DATA)));
+        }
+
+        work->m_particleWmats =
+            (PARTICLE_WMAT*)pppMemAlloc((unsigned long)(work->m_particleCount * sizeof(PARTICLE_WMAT)), ppvEnv->m_stagePtr,
+                                                  const_cast<char*>(s_pppBreathModel_cpp), 0x25d);
+        if (work->m_particleWmats != NULL) {
+            memset(work->m_particleWmats, 0, (unsigned long)(work->m_particleCount * sizeof(PARTICLE_WMAT)));
+        }
+
+        work->m_particleColors =
+            (PARTICLE_COLOR*)pppMemAlloc((unsigned long)(work->m_particleCount * sizeof(PARTICLE_COLOR)), ppvEnv->m_stagePtr,
+                                                  const_cast<char*>(s_pppBreathModel_cpp), 0x263);
+        if (work->m_particleColors != NULL) {
+            memset(work->m_particleColors, 0, (unsigned long)(work->m_particleCount * sizeof(PARTICLE_COLOR)));
+        }
+
+        work->m_groups =
+            (BreathParticleGroup*)pppMemAlloc(
+                (unsigned long)((int)step->m_groupCount * sizeof(BreathParticleGroup)),
+                ppvEnv->m_stagePtr, const_cast<char*>(s_pppBreathModel_cpp), 0x269);
+        if (work->m_groups != NULL) {
+            memset(work->m_groups, 0, (unsigned long)((int)step->m_groupCount * sizeof(BreathParticleGroup)));
+
+            groupTable = work->m_groups;
+            for (i = 0; i < (int)step->m_groupCount; i++) {
+                groupTable->particleIndices = (signed char*)pppMemAlloc(
+                    (unsigned long)step->m_slotCount,
+                    ppvEnv->m_stagePtr, const_cast<char*>(s_pppBreathModel_cpp), 0x274);
+                memset(groupTable->particleIndices, -1, (unsigned long)step->m_slotCount);
+
+                groupTable->particleStates = (signed char*)pppMemAlloc(
+                    (unsigned long)step->m_slotCount,
+                    ppvEnv->m_stagePtr, const_cast<char*>(s_pppBreathModel_cpp), 0x277);
+                memset(groupTable->particleStates, -1, (unsigned long)step->m_slotCount);
+                groupTable->active = 0;
+                groupTable++;
+            }
+        }
+
+        work->m_direction.x = 0.0f;
+        work->m_direction.y = 0.0f;
+        work->m_direction.z = -1.0f;
+        PSVECNormalize(&work->m_direction, &work->m_direction);
+    }
+
+    PSMTXCopy(ppvMng->m_matrix.value, work->m_matrix);
+    UpdateAllParticle(breathModel, work, step, color);
+
+    particleWMat = work->m_particleWmats;
+    groupData = work->m_groups;
+    for (groupIndex = 0; groupIndex < (int)step->m_groupCount; groupIndex++) {
+        if (IsExistGroupParticle(step, work, (short)groupIndex)) {
+            firstParticle = -1;
+            scaledOwner = mngSt->m_hitScale * step->m_groupOwnerScale;
+            for (particleSlot = 0; particleSlot < (int)step->m_slotCount; particleSlot++) {
+                if (groupData->particleStates[particleSlot] != -1) {
+                    firstParticle = groupData->particleIndices[particleSlot];
+                    break;
+                }
+            }
+
+            PSMTXIdentity(scaleMtx);
+            scaleMtx[0][0] = scaledOwner;
+            scaleMtx[1][1] = scaledOwner;
+            scaleMtx[2][2] = scaledOwner;
+            particleMtx = &particleWMat[firstParticle];
+            PSMTXConcat(particleMtx->m_matrix, object->m_localMatrix.value, worldMtx);
+            PSMTXMultVec(worldMtx, &groupData->position, &origin);
+            pppCopyMatrix(rotMtx, *reinterpret_cast<pppFMATRIX*>(particleMtx));
+            rotMtx.value[0][3] = 0.0f;
+            rotMtx.value[1][3] = 0.0f;
+            rotMtx.value[2][3] = 0.0f;
+            groupData->scale = scaledOwner;
+            pppCopyVector(dir, groupData->direction);
+            PSMTXMultVec(rotMtx.value, &dir, &dir);
+            pppNormalize(dir, dir);
+            PSVECScale(&dir, &dir, groupData->speed);
+            pppAddVector(target, origin, dir);
+            pppSubVector(hitVector, target, origin);
+            pppHitCylinderSendSystem(mngSt, &origin, &hitVector, scaledOwner, step->m_groupRadius);
+        }
+        groupData++;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800DBBD0
+ * PAL Size: 1028b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void UpdateAllParticle(_pppPObject* pppObject, VBreathModel* vBreathModel, PBreathModel* pBreathModel, VColor* vColor)
+{
+    PBreathModel* params = pBreathModel;
+    PARTICLE_DATA* particleData;
+    PARTICLE_WMAT* particleWmat;
+    PARTICLE_COLOR* particleColor;
+    BreathParticleGroup* groupTable;
+    int maxParticleCount;
+    unsigned short* emitFrameCounter;
+    int spawnCount;
+    int i;
+    int k;
+    int j;
+    BreathParticleGroup* groupData;
+    short foundSlot;
+    short foundGroup;
+    Vec unitVelocity;
+    Vec stepVelocity;
+
+    particleData = vBreathModel->m_particleData;
+    particleWmat = vBreathModel->m_particleWmats;
+    particleColor = vBreathModel->m_particleColors;
+    groupTable = vBreathModel->m_groups;
+    maxParticleCount = vBreathModel->m_particleCount;
+    spawnCount = 0;
+    emitFrameCounter = &vBreathModel->m_emitFrameCounter;
+
+    if ((ppvUserStopPartF == 0) && (params->m_stepValue != 0xFFFF)) {
+        *emitFrameCounter = *emitFrameCounter + 1;
+
+        for (i = 0; i < maxParticleCount; i++) {
+            if (particleData->m_life > 0) {
+                UpdateParticle(
+                    vBreathModel, pBreathModel, particleData, vColor, particleColor);
+            } else {
+                float zero = 0.0f;
+
+                if (SearchIndex(params, vBreathModel, foundGroup, foundSlot, (short)i)) {
+                    groupTable[foundGroup].particleIndices[foundSlot] = -1;
+                }
+                if (foundGroup != -1) {
+                    if (IsDeadGroupBreath(params, vBreathModel, foundGroup) == 1) {
+                        groupData = &groupTable[foundGroup];
+                        for (int slot = 0; slot < params->m_slotCount; slot++) {
+                            groupData->particleStates[slot] = -1;
+                            groupData->position.x = groupData->position.y = groupData->position.z = zero;
+                            groupData->direction.x = groupData->direction.y = groupData->direction.z = zero;
+                            groupData->speed = zero;
+                        }
+                        groupData->active = 0;
+                    }
+                }
+
+                if ((params->m_emitInterval <= *emitFrameCounter) && (spawnCount < (int)params->m_emitCount)) {
+                    bool placing;
+
+                    BirthParticle(
+                        pppObject, vBreathModel, pBreathModel, vColor, particleData,
+                        particleWmat, particleColor);
+                    placing = true;
+                    spawnCount += 1;
+                    groupData = groupTable;
+                    for (j = 0; j < (int)params->m_groupCount; j++) {
+                        for (k = 0; k < (int)params->m_slotCount; k++) {
+                            if ((groupData->particleIndices[k] == -1) && (groupData->particleStates[k] == -1)) {
+                                groupData->particleIndices[k] = (signed char)i;
+                                placing = false;
+                                groupData->particleStates[k] = 1;
+                            }
+                            if (!placing) {
+                                break;
+                            }
+                        }
+                        if (!placing) {
+                            break;
+                        }
+                        groupData += 1;
+                    }
+                }
+            }
+
+            if (particleWmat != NULL) {
+                particleWmat += 1;
+            }
+            if (particleColor != NULL) {
+                particleColor += 1;
+            }
+            particleData += 1;
+        }
+
+        if (spawnCount > 0) {
+            *emitFrameCounter = 0;
+        }
+
+        groupData = groupTable;
+        for (j = 0; j < (int)params->m_groupCount; j++) {
+            if ((groupData->active != 1) && (*groupData->particleIndices != -1) && (*groupData->particleStates == 1)) {
+                groupData->speed = params->m_groupSpeed;
+                unitVelocity.x = 0.0f;
+                unitVelocity.y = 0.0f;
+                unitVelocity.z = -1.0f;
+                pppCopyVector(groupData->direction, unitVelocity);
+                groupData->position.x = groupData->position.y = groupData->position.z = 0.0f;
+                PSMTXCopy(ppvMng->m_matrix.value, groupData->matrix);
+                groupData->active = 1;
+            }
+            groupData += 1;
+        }
+
+        groupData = groupTable;
+        for (j = 0; j < (int)params->m_groupCount; j++) {
+            if (groupData->active != 0) {
+                PSVECScale(&groupData->direction, &stepVelocity, groupData->speed);
+                PSVECAdd(&stepVelocity, &groupData->position, &groupData->position);
+            }
+            groupData += 1;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800DBFD4
+ * PAL Size: 940b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void UpdateParticle(
+    VBreathModel*, PBreathModel* pBreathModel, PARTICLE_DATA* particleData, VColor* vColor, PARTICLE_COLOR* particleColor)
+{
+    PBreathModel* params = pBreathModel;
+    PARTICLE_DATA* particle = particleData;
+    int alpha = vColor->m_color.rgba[3];
+    Vec step;
+
+    if (particleColor != NULL) {
+        particleColor->m_color[0] += particleColor->m_colorFrameDeltas[0];
+        particleColor->m_color[1] += particleColor->m_colorFrameDeltas[1];
+        particleColor->m_color[2] += particleColor->m_colorFrameDeltas[2];
+        particleColor->m_color[3] += particleColor->m_colorFrameDeltas[3];
+        particleColor->m_colorFrameDeltas[0] += params->m_colorFrameAccel0;
+        particleColor->m_colorFrameDeltas[1] += params->m_colorFrameAccel1;
+        particleColor->m_colorFrameDeltas[2] += params->m_colorFrameAccel2;
+        particleColor->m_colorFrameDeltas[3] += params->m_colorFrameAccel3;
+        alpha = (int)vColor->m_color.rgba[3] + (int)particleColor->m_color[3];
+        if (alpha > 0xFF) {
+            alpha = 0xFF;
+        }
+    }
+
+    particle->m_angle += particle->m_angleVelocity;
+    if (params->m_angleFlags & 0x10) {
+        particle->m_angleVelocity = params->m_angleAccel + particle->m_angleRandom + particle->m_angleVelocity;
+    } else {
+        particle->m_angleVelocity += params->m_angleAccel;
+    }
+
+    while (180.0f <= particle->m_angle) {
+        particle->m_angle -= 360.0f;
+    }
+    while (particle->m_angle < -180.0f) {
+        particle->m_angle += 360.0f;
+    }
+
+    particle->m_rotationX += particle->m_rotationVelocityX;
+    particle->m_rotationY += particle->m_rotationVelocityY;
+    particle->m_rotationZ += particle->m_rotationVelocityZ;
+
+    if (params->m_rotationFlags & 0x10) {
+        particle->m_rotationVelocityX = params->m_rotationAccelX + particle->m_rotationAccelX + particle->m_rotationVelocityX;
+        particle->m_rotationVelocityY = params->m_rotationAccelY + particle->m_rotationAccelY + particle->m_rotationVelocityY;
+        particle->m_rotationVelocityZ = params->m_rotationAccelZ + particle->m_rotationAccelZ + particle->m_rotationVelocityZ;
+    } else {
+        particle->m_rotationVelocityX += params->m_rotationAccelX;
+        particle->m_rotationVelocityY += params->m_rotationAccelY;
+        particle->m_rotationVelocityZ += params->m_rotationAccelZ;
+    }
+
+    particle->m_scale += params->m_scaleAccel;
+    if (params->m_disableScaleClamp == 0) {
+        float zero = 0.0f;
+        if ((zero < params->m_scaleClampStart) && (params->m_scaleAccel < zero)) {
+            if (particle->m_scale < zero) {
+                particle->m_scale = zero;
+            }
+        } else if (params->m_scaleClampStart < zero) {
+            if ((zero < params->m_scaleAccel) && (zero < particle->m_scale)) {
+                particle->m_scale = zero;
+            }
+        }
+    }
+
+    PSVECScale(&particle->m_direction, &step, particle->m_scale);
+    PSVECAdd(&step, &particle->m_position, &particle->m_position);
+
+    if (params->m_particleLifetime != 0) {
+        particle->m_life = particle->m_life - 1;
+    }
+    particle->m_age = particle->m_age + 1;
+
+    char fadeOutFrames = particle->m_fadeOutFrames;
+    if ((fadeOutFrames != 0) && (particle->m_age <= fadeOutFrames)) {
+        particle->m_alpha -= (float)alpha / (float)fadeOutFrames;
+    }
+
+    if ((particle->m_fadeInFrames != '\0') && ((int)particle->m_life <= (int)particle->m_fadeInFrames)) {
+        particle->m_alpha += (float)alpha / (float)(unsigned int)params->m_fadeInFrames;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800dc380
+ * PAL Size: 1568b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void BirthParticle(
+    _pppPObject* pppObject, VBreathModel* vBreathModel, PBreathModel* pBreathModel, VColor* vColor,
+    PARTICLE_DATA* particleData, PARTICLE_WMAT* particleWmat, PARTICLE_COLOR* particleColor)
+{
+    PBreathModel* params = pBreathModel;
+    PARTICLE_DATA* particle = particleData;
+    Mtx workMtx;
+    Mtx cameraMtx;
+    Vec jitter;
+    Vec pos;
+
+    memset(particleData, 0, sizeof(PARTICLE_DATA));
+    if (particleWmat != NULL) {
+        memset(particleWmat, 0, sizeof(PARTICLE_WMAT));
+    }
+    if (particleColor != NULL) {
+        memset(particleColor, 0, sizeof(PARTICLE_COLOR));
+    }
+
+    Math.RandF();
+    Math.RandF();
+    Math.RandF();
+
+    if (params->m_fadeOutFrames != 0) {
+        particle->m_alpha = (float)(unsigned int)vColor->m_color.rgba[3];
+        particle->m_fadeOutFrames = params->m_fadeOutFrames;
+    }
+    if (params->m_fadeInFrames != 0) {
+        particle->m_fadeInFrames = params->m_fadeInFrames;
+    }
+
+    particle->m_angle = params->m_angleStart;
+    particle->m_angleVelocity = params->m_angleStep;
+    if (params->m_angleFlags != 0) {
+        particle->m_angleRandom = params->m_angleRandomRange * Math.RandF();
+        if ((params->m_angleFlags & 1) && (params->m_angleFlags & 2)) {
+            if (0.5 < Math.RandF()) {
+                particle->m_angleRandom *= -1.0f;
+            }
+        } else if (params->m_angleFlags & 2) {
+            particle->m_angleRandom *= -1.0f;
+        }
+    }
+
+    if ((params->m_angleFlags & 4) != 0) {
+        particle->m_angle += particle->m_angleRandom;
+    }
+    if ((params->m_angleFlags & 8) != 0) {
+        particle->m_angleVelocity += particle->m_angleRandom;
+    }
+
+    while (180.0f <= particle->m_angle) {
+        particle->m_angle -= 360.0f;
+    }
+    while (particle->m_angle < -180.0f) {
+        particle->m_angle += 360.0f;
+    }
+
+    particle->m_rotationX = params->m_rotationStartX;
+    particle->m_rotationY = params->m_rotationStartY;
+    particle->m_rotationZ = params->m_rotationStartZ;
+    particle->m_rotationVelocityX = params->m_rotationVelocityX;
+    particle->m_rotationVelocityY = params->m_rotationVelocityY;
+    particle->m_rotationVelocityZ = params->m_rotationVelocityZ;
+
+    if (params->m_rotationFlags != 0) {
+        if (params->m_rotationFlags & 0x20) {
+            float rotationAccel = params->m_rotationRandomX * Math.RandF();
+            particle->m_rotationAccelZ = rotationAccel;
+            particle->m_rotationAccelY = rotationAccel;
+            particle->m_rotationAccelX = rotationAccel;
+            if ((params->m_rotationFlags & 1) && (params->m_rotationFlags & 2)) {
+                if (0.5 < Math.RandF()) {
+                    particle->m_rotationAccelX *= -1.0f;
+                    particle->m_rotationAccelY *= -1.0f;
+                    particle->m_rotationAccelZ *= -1.0f;
+                }
+            } else if (params->m_rotationFlags & 2) {
+                particle->m_rotationAccelX *= -1.0f;
+                particle->m_rotationAccelY *= -1.0f;
+                particle->m_rotationAccelZ *= -1.0f;
+            }
+        } else {
+            particle->m_rotationAccelX = params->m_rotationRandomX * Math.RandF();
+            particle->m_rotationAccelY = params->m_rotationRandomY * Math.RandF();
+            particle->m_rotationAccelZ = params->m_rotationRandomZ * Math.RandF();
+            if ((params->m_rotationFlags & 1) && (params->m_rotationFlags & 2)) {
+                if (0.5 < Math.RandF()) {
+                    particle->m_rotationAccelX *= -1.0f;
+                }
+                if (0.5 < Math.RandF()) {
+                    particle->m_rotationAccelY *= -1.0f;
+                }
+                if (0.5 < Math.RandF()) {
+                    particle->m_rotationAccelZ *= -1.0f;
+                }
+            } else if (params->m_rotationFlags & 2) {
+                particle->m_rotationAccelX *= -1.0f;
+                particle->m_rotationAccelY *= -1.0f;
+                particle->m_rotationAccelZ *= -1.0f;
+            }
+        }
+    }
+
+    if ((params->m_rotationFlags & 4) != 0) {
+        particle->m_rotationX += particle->m_rotationAccelX;
+        particle->m_rotationY += particle->m_rotationAccelY;
+        particle->m_rotationZ += particle->m_rotationAccelZ;
+    }
+    if ((params->m_rotationFlags & 8) != 0) {
+        particle->m_rotationVelocityX += particle->m_rotationAccelX;
+        particle->m_rotationVelocityY += particle->m_rotationAccelY;
+        particle->m_rotationVelocityZ += particle->m_rotationAccelZ;
+    }
+
+    particle->m_scale = params->m_groupSpeed;
+    if (params->m_scaleRandomRange != 0.0f) {
+        float rand = Math.RandF();
+        float scaledRange = 2.0f * params->m_scaleRandomRange;
+        particle->m_scale += scaledRange * rand - params->m_scaleRandomRange;
+    }
+
+    if (params->m_particleLifetime == 0) {
+        particle->m_life = -1;
+    } else {
+        particle->m_life = params->m_particleLifetime;
+    }
+    particle->m_age = 0;
+
+    PSMTXCopy(vBreathModel->m_matrix, particleWmat->m_matrix);
+    if (particleColor != NULL) {
+        particleColor->m_colorFrameDeltas[0] = params->m_colorFrameDelta0;
+        particleColor->m_colorFrameDeltas[1] = params->m_colorFrameDelta1;
+        particleColor->m_colorFrameDeltas[2] = params->m_colorFrameDelta2;
+        particleColor->m_colorFrameDeltas[3] = params->m_colorFrameDelta3;
+    }
+
+    PSMTXCopy(particleWmat->m_matrix, workMtx);
+    workMtx[0][3] = 0.0f;
+    workMtx[1][3] = 0.0f;
+    workMtx[2][3] = 0.0f;
+
+    particle->m_direction.x = 0.0f;
+    particle->m_direction.y = 0.0f;
+    particle->m_direction.z = -1.0f;
+    PSMTXMultVec(workMtx, &particle->m_direction, &particle->m_direction);
+    PSVECNormalize(&particle->m_direction, &particle->m_direction);
+
+    float half = 0.5f;
+    jitter.x = Math.RandF(params->m_spawnJitterX) - params->m_spawnJitterX * half;
+    jitter.y = Math.RandF(params->m_spawnJitterY) - params->m_spawnJitterY * half;
+    jitter.z = Math.RandF(params->m_spawnJitterZ) - params->m_spawnJitterZ * half;
+
+    pos.x = particleWmat->m_matrix[0][3];
+    pos.y = particleWmat->m_matrix[1][3];
+    pos.z = particleWmat->m_matrix[2][3];
+    PSVECAdd(&jitter, &pos, &pos);
+    particleWmat->m_matrix[0][3] = pos.x;
+    particleWmat->m_matrix[1][3] = pos.y;
+    particleWmat->m_matrix[2][3] = pos.z;
+
+    PSMTXConcat(particleWmat->m_matrix, pppObject->m_localMatrix.value, particleData->m_modelMtx);
+    PSMTXConcat(ppvCameraMatrix, particleData->m_modelMtx, cameraMtx);
+
+    particle->m_direction.x = 0.0f;
+    particle->m_direction.y = 0.0f;
+    particle->m_direction.z = -1.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void SetParticleMatrix(
+    _pppPObject* pppObject, VBreathModel* vBreathModel, PARTICLE_DATA* particleData, PARTICLE_WMAT* particleWmat,
+    _pppMngSt*)
+{
+    PARTICLE_DATA* particle = particleData;
+    Mtx workMtx;
+
+    PSMTXCopy(vBreathModel->m_matrix, particleWmat->m_matrix);
+    PSMTXCopy(particleWmat->m_matrix, workMtx);
+    workMtx[0][3] = 0.0f;
+    workMtx[1][3] = 0.0f;
+    workMtx[2][3] = 0.0f;
+
+    PSMTXMultVec(workMtx, &particle->m_direction, &particle->m_direction);
+    PSVECNormalize(&particle->m_direction, &particle->m_direction);
+    PSMTXConcat(particleWmat->m_matrix, pppObject->m_localMatrix.value, particleWmat->m_matrix);
+}

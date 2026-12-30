@@ -1,0 +1,360 @@
+diff --git a/include/recomp_net/rb_driver.h b/include/recomp_net/rb_driver.h
+index c747bf9..18abf52 100644
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -331,6 +331,10 @@ int rnet_rb_driver_episode_active(const RNetRbDriver *d);
+ void rnet_rb_driver_debug_state(const RNetRbDriver *d, char *out, size_t cap);
+ /* 1 between resim_begin and resim_end. */
+ int rnet_rb_driver_in_resim(const RNetRbDriver *d);
++/* ffcc-pc patch 0013: while a replay (or a roll-forward) runs, 1 and the last tick it will run in *last:
++ * the tick after it is the next one run live, so a host that presents nothing in replayed ticks knows
++ * which replayed ticks come right before a presented one. 0 when no replay runs. */
++int rnet_rb_driver_replay_last(const RNetRbDriver *d, uint32_t *last);
+ const char *rnet_rb_driver_stall_tag(const RNetRbDriver *d);
+ /* Why this match was refused, NULL if it was not: "boot_digest_mismatch" (the
+  * peers did not start from the same state), "mod_set_mismatch" (the peers'
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 80c7a53..0b78af1 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -106,6 +106,22 @@ struct RNetRbDriver {
+     int      in_resim;
+     uint32_t replay_next;        /* INCREMENTAL: next tick to replay */
+     int      pending_admit;      /* RNetRbAdmit handed out, awaiting finish */
++    /* ffcc-pc patch 0013: an abort after the baseline load whose
++     * tip the host cannot load back (an undo-log store keeps nothing past a
++     * load) re-runs the engine from where the replay stood up to the tip on the
++     * input history's rows, instead of leaving it on the load tick's state. */
++    int      rollfwd;
++    uint32_t rollfwd_next, rollfwd_from, rollfwd_to;
++    uint32_t rollfwd_dig[64];
++    uint32_t n_rollfwd;
++    /* ffcc-pc patch 0013: a follower without a snapshot AT the
++     * initiator's load tick (its replays keep only the rollback floor)
++     * loads its deepest one below (preroll_from) and re-runs up to the load
++     * tick on its history's authoritative rows before the baseline goes out. */
++    uint32_t preroll_from;       /* 0 = none */
++    int      preroll;            /* the replay is still in the pre-roll */
++    uint32_t n_preroll;
++    uint32_t n_observer_chain_wait;   /* ffcc-pc patch 0013 */
+ 
+     /* Counters / diagnostics */
+     uint32_t episode_count;
+@@ -1915,6 +1931,8 @@ static void rb_episode_clear(RNetRbDriver *d)
+     d->peer_commit_mask = 0;
+     d->local_base_valid = 0;
+     d->peer_base_mask = 0;
++    d->preroll_from = 0u;   /* ffcc-pc patch 0013 */
++    d->preroll = 0;
+     memset(&d->corr, 0, sizeof(d->corr));
+     if (d->rb)
+         rnet_rb_session_reset(d->rb);
+@@ -1931,15 +1949,97 @@ static void rb_restore_tip(RNetRbDriver *d)
+         return;
+     d->rewound = 0;
+     rb_resim_end(d);
+-    if (d->host.snap_load(d->host.ctx, d->tip_tick))
++    if (d->host.snap_load(d->host.ctx, d->tip_tick)) {
+         rb_log(d, "RB tip restored after the episode ended mid-replay "
+                   "(tick %u) — the baseline load is undone\n",
+                (unsigned)d->tip_tick);
+-    else
+-        rb_log(d, "RB tip NOT restored — no snapshot at tick %u. The engine "
+-                  "is on the load tick's state while sim=%u, and this peer "
+-                  "has diverged\n",
+-               (unsigned)d->tip_tick, (unsigned)d->sim);
++        return;
++    }
++    /* ffcc-pc patch 0013: roll forward. The engine stands at the state
++     * before replay_next (the load tick, or as far as the replay got); every
++     * tick from there to the tip already ran live, so the input history holds
++     * every seat's row for it -- the real one where it has arrived, else the
++     * row the tick was predicted with. Re-running them puts the engine back on
++     * a timeline this peer can stand behind: the live one, corrected where
++     * real rows have come in since. A correction still owed stays owed. */
++    if (d->cfg.replay_mode == RNET_RB_REPLAY_INCREMENTAL &&
++        d->replay_next <= d->tip_tick && d->tip_tick - d->replay_next <= 64u) {
++        d->rollfwd = 1;
++        d->rollfwd_from = d->rollfwd_next = d->replay_next;
++        d->rollfwd_to = d->tip_tick;
++        d->n_rollfwd++;
++        rb_resim_begin(d);
++        rb_log(d, "RB tip rolled forward — no snapshot at tick %u; the engine "
++                  "re-runs %u..%u on the input history's rows (n=%u)\n",
++               (unsigned)d->tip_tick, (unsigned)d->rollfwd_next,
++               (unsigned)(d->tip_tick ? d->tip_tick - 1u : 0u), (unsigned)d->n_rollfwd);
++        if (d->rollfwd_next >= d->rollfwd_to) {   /* nothing to re-run */
++            rb_resim_end(d);
++            d->rollfwd = 0;
++        }
++        return;
++    }
++    rb_log(d, "RB tip NOT restored — no snapshot at tick %u. The engine "
++              "is on the load tick's state while sim=%u, and this peer "
++              "has diverged\n",
++           (unsigned)d->tip_tick, (unsigned)d->sim);
++}
++
++/* ffcc-pc patch 0013: one re-run tick of a roll-forward (INCREMENTAL), every
++ * seat's row from the input history. */
++static RNetRbAdmit rb_rollfwd_step(RNetRbDriver *d)
++{
++    uint32_t t = d->rollfwd_next;
++    int slots = rb_slot_count(d);
++    int i;
++
++    d->stall_tag = "rollforward";
++    rb_snap_take(d, t);
++    for (i = 0; i < slots; ++i) {
++        RNetRbFrame f;
++        if (!rnet_ih_get(&d->ih, i, t, &f)) {
++            if (i == rb_local_slot(d) || (rb_expect_mask(d) & (1u << i))) {
++                rb_resim_end(d);
++                d->rollfwd = 0;
++                rb_log(d, "RB tip NOT restored — the roll-forward has no row "
++                          "for slot=%d tick=%u in the input history (sim=%u), "
++                          "and this peer has diverged\n",
++                       i, (unsigned)t, (unsigned)d->sim);
++                return RNET_RB_ADMIT_STALL;
++            }
++            rb_row_neutral(d, i, t, &f);
++        }
++        d->rows[i] = f;
++    }
++    rb_publish(d, t, 1);
++    d->pending_admit = RNET_RB_ADMIT_REPLAY;
++    return RNET_RB_ADMIT_REPLAY;
++}
++
++/* ffcc-pc patch 0013: the host ran re-run tick rollfwd_next. At the tip, the
++ * re-run ticks' digests go into the chain (and out as FRAME_COMMITs), as a
++ * replay's do: they replace what the ticks published when they ran live. */
++static void rb_rollfwd_done_tick(RNetRbDriver *d)
++{
++    RNetSession *s = rb_session(d);
++    uint32_t off = d->rollfwd_next - d->rollfwd_from, t;
++
++    if (off < 64u)
++        d->rollfwd_dig[off] = d->host.digest_master(d->host.ctx);
++    d->resim_ticks++;
++    d->rollfwd_next++;
++    if (d->rollfwd_next < d->rollfwd_to)
++        return;
++    rb_resim_end(d);
++    d->rollfwd = 0;
++    for (t = d->rollfwd_from; t < d->rollfwd_to && t - d->rollfwd_from < 64u; ++t) {
++        rb_hc_note_local(d, t, d->rollfwd_dig[t - d->rollfwd_from]);
++        if (s)
++            rnet_session_send_rb_frame_commit(s, t, d->rollfwd_dig[t - d->rollfwd_from]);
++    }
++    rb_log(d, "RB tip rolled forward to %u — %u ticks re-run from %u\n",
++           (unsigned)d->rollfwd_to, (unsigned)(d->rollfwd_to - d->rollfwd_from),
++           (unsigned)d->rollfwd_from);
+ }
+ 
+ /* The aborting side always takes RB_COOLDOWN_TICKS, whatever the class; only
+@@ -2155,12 +2255,37 @@ static int rb_run_replay(RNetRbDriver *d)
+                          "could not save the live tip before the baseline load");
+         return 0;
+     }
++    /* ffcc-pc patch 0013: a follower's pre-roll loads its floor below the load
++     * tick; the baseline goes out when the replay reaches the load tick. */
++    if (d->preroll_from && d->preroll_from < d->corr.load_tick &&
++        d->cfg.replay_mode == RNET_RB_REPLAY_INCREMENTAL) {
++        if (!d->host.snap_load(d->host.ctx, d->preroll_from)) {
++            rb_episode_abort(d, RNET_RB_ABORT_CLASS_NO_SNAP, "no snapshot at the pre-roll floor");
++            return 0;
++        }
++        d->rewound = 1;
++        d->replay_dig_mask = 0u;
++        d->replay_next = d->preroll_from;
++        d->preroll = 1;
++        d->n_preroll++;
++        rb_log(d, "RB pre-roll epoch=%u from %u to the load tick %u (n=%u)\n",
++               (unsigned)d->corr.epoch_id, (unsigned)d->preroll_from,
++               (unsigned)d->corr.load_tick, (unsigned)d->n_preroll);
++        rnet_rb_set_phase(d->rb, nRNetRbPhaseReplay);
++        rb_resim_begin(d);
++        rb_stage_set(d, kRbReplaying);
++        return 0;
++    }
++    d->preroll_from = 0u;
+     if (!d->host.snap_load(d->host.ctx, d->corr.load_tick)) {
+         rb_episode_abort(d, RNET_RB_ABORT_CLASS_NO_SNAP, "no snapshot at load tick");
+         return 0;
+     }
+     d->rewound = 1;
+     d->replay_dig_mask = 0u;
++    /* ffcc-pc patch 0013: where the engine stands (the state before this tick),
++     * for a roll-forward if the baseline compare aborts right here. */
++    d->replay_next = d->corr.load_tick;
+     rb_send_baseline(d);
+     /* rb_send_baseline compares digests and may abort the episode outright on
+      * a fork, which clears corr and resets the session. Carrying on into the
+@@ -2526,13 +2651,14 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
+      * unaccounted episode in the ledger and nothing else. Follower-side only:
+      * the initiator reaches here from reconcile, which already checked the
+      * stage, so logging both sides would be noise. */
+-    if (!d->rb || d->stage != kRbIdle) {
++    if (!d->rb || d->stage != kRbIdle || d->rollfwd) {
+         if (!as_initiator)
+             rb_log(d, "RB follow refused epoch=%u — busy in %s "
+                       "when the BEGIN reached rb_begin_episode\n",
+-                   (unsigned)peer_epoch, rb_stage_name(d->stage));
++                   (unsigned)peer_epoch, d->rollfwd ? "rollforward" : rb_stage_name(d->stage));
+         return 0;
+     }
++    d->preroll_from = 0u;   /* ffcc-pc patch 0013: set below by a follower only */
+     if (as_initiator && rb_cooldown_active(d) && !d->owed_urgent)
+         return 0;
+     /* Draining: nothing new opens, and saying so is what keeps a stop from
+@@ -2599,7 +2725,30 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
+                       "snapshot is the live state; taken now\n",
+                    (unsigned)peer_epoch, (unsigned)load);
+         }
+-        if (!rb_snap_has(d, load)) {
++        d->preroll_from = 0u;
++        if (!rb_snap_has(d, load) && d->cfg.replay_mode == RNET_RB_REPLAY_INCREMENTAL &&
++            load <= d->sim && !d->in_resim) {
++            /* ffcc-pc patch 0013: our replays keep only the rollback
++             * floor, so the initiator's load tick is often a hole in our
++             * ring although the ring reaches below it. Load the deepest
++             * snapshot below it and re-run up to it first, when every row of
++             * that stretch is authoritative here (else the state at the load
++             * tick would be a prediction, and the baseline would fork). */
++            uint32_t f = 0u, t;
++            int ok = rb_snap_floor(d, load, &f) && f < load && load - f <= 32u;
++            int s2, slots2 = rb_slot_count(d), loc2 = rb_local_slot(d);
++            for (t = f; ok && t < load; ++t)
++                for (s2 = 0; s2 < slots2 && ok; ++s2) {
++                    RNetRbFrame hf;
++                    if (s2 != loc2 && !(rb_expect_mask(d) & (1u << s2)))
++                        continue;
++                    if (!rnet_ih_get(&d->ih, s2, t, &hf) || hf.is_predicted)
++                        ok = 0;
++                }
++            if (ok)
++                d->preroll_from = f;
++        }
++        if (!rb_snap_has(d, load) && !d->preroll_from) {
+             /* Every BEGIN we turn down has to be countable, or the two peers'
+              * episode ledgers cannot be reconciled — which is exactly how a
+              * spurious follow episode hid in the counts. */
+@@ -4076,6 +4225,26 @@ static RNetRbAdmit rb_replay_step(RNetRbDriver *d)
+     d->stall_tag = "replay";
+     /* Re-key the store onto the replayed timeline as we go. */
+     rb_snap_take(d, t);
++    if (d->preroll && t < d->corr.load_tick) {   /* ffcc-pc patch 0013: the pre-roll's rows */
++        int i, slots = rb_slot_count(d);
++        for (i = 0; i < slots; ++i) {
++            RNetRbFrame f;
++            if (!rnet_ih_get(&d->ih, i, t, &f)) {
++                if (i == rb_local_slot(d) || (rb_expect_mask(d) & (1u << i))) {
++                    d->missing_slot = i;
++                    d->missing_tick = t;
++                    rb_resim_end(d);
++                    rb_replay_missing_abort(d);
++                    return RNET_RB_ADMIT_STALL;
++                }
++                rb_row_neutral(d, i, t, &f);
++            }
++            d->rows[i] = f;
++        }
++        rb_publish(d, t, 1);
++        d->pending_admit = RNET_RB_ADMIT_REPLAY;
++        return RNET_RB_ADMIT_REPLAY;
++    }
+     if (!rb_load_sealed_rows(d, t)) {
+         rb_resim_end(d);
+         rb_replay_missing_abort(d);
+@@ -4106,6 +4275,8 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+     /* A replay in progress owns the sim, exactly as the INLINE loop does:
+      * no wire is drained until it finishes, so both shapes see the same
+      * messages at the same point in the episode. */
++    if (d->rollfwd)
++        return rb_rollfwd_step(d);   /* ffcc-pc patch 0013: back to the tip first */
+     if (d->stage == kRbReplaying)
+         return rb_replay_step(d);
+     if (!rnet_session_is_running(s)) {
+@@ -4149,6 +4320,8 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+      * timer must advance from the poll path, including while no frame runs. */
+     rb_check_chain_fork(d);
+ 
++    if (d->rollfwd)
++        return rb_rollfwd_step(d);   /* ffcc-pc patch 0013: an abort just now, after its load */
+     if (d->stage == kRbReplaying)
+         return rb_replay_step(d);   /* INCREMENTAL: the episode just loaded */
+     /* Seal / Verify own the sim; Live must not advance under them. */
+@@ -4440,6 +4613,25 @@ static void rb_check_chain_fork(RNetRbDriver *d)
+             continue;
+         if (rb_popcount(expect) == 1 && d->chain_fork_tick[i] == tick)
+             continue; /* already reported; the watermark is stuck here */
++        /* ffcc-pc patch 0013: an observer ran this tick on every seat's
++         * real row (it is pinned to lockstep), so a replay of its own can only
++         * produce the same digest again. A seat's differing commit is that
++         * seat's predicted run, replaced by its corrected commit once its own
++         * episode replays the tick (measured: 4 seats, 60 ms, R6's injector:
++         * 5 repair episodes on the spectator, each after the 300 ms settle,
++         * every one re-running the same rows). Wait for it; a seat that really
++         * forked is the seats' own chain's to name. */
++        if (rb_is_observer(d)) {
++            if (d->chain_fork_tick[i] != tick) {
++                d->chain_fork_tick[i] = tick;
++                d->n_observer_chain_wait++;
++                rb_log(d, "RB observer chain wait tick=%u local=%08x peer=%08x seat=%d — "
++                          "lockstep here: waiting for the seat's corrected commit (n=%u)\n",
++                       (unsigned)tick, (unsigned)local, (unsigned)peer, i,
++                       (unsigned)d->n_observer_chain_wait);
++            }
++            continue;
++        }
+ 
+         if (rb_popcount(expect) > 1) {
+             /* Every seat may hold every input row and still disagree about
+@@ -4480,6 +4672,10 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d)
+     admitted = d->pending_admit;
+     d->pending_admit = RNET_RB_ADMIT_STALL;
+ 
++    if (admitted == RNET_RB_ADMIT_REPLAY && d->rollfwd) {
++        rb_rollfwd_done_tick(d);   /* ffcc-pc patch 0013 */
++        return;
++    }
+     if (admitted == RNET_RB_ADMIT_REPLAY) {
+         /* INCREMENTAL: the host ran replayed tick replay_next. Its digest is
+          * kept, and every replayed tick's goes into the chain (and out as a
+@@ -4490,6 +4686,13 @@ void rnet_rb_driver_finish_frame(RNetRbDriver *d)
+         rb_replay_note(d, d->replay_next);
+         d->resim_ticks++;
+         d->replay_next++;
++        if (d->preroll && d->replay_next >= d->corr.load_tick) {
++            /* ffcc-pc patch 0013: the pre-roll reached the load tick; from here
++             * the episode is the ordinary one, the baseline first. */
++            d->preroll = 0;
++            rb_send_baseline(d);
++            return;
++        }
+         if (d->replay_next > d->corr.target_tick) {
+             rb_replay_finish(d);
+             rb_enter_verify(d);
+@@ -4643,6 +4846,21 @@ int rnet_rb_driver_in_resim(const RNetRbDriver *d)
+     return d && d->in_resim;
+ }
+ 
++int rnet_rb_driver_replay_last(const RNetRbDriver *d, uint32_t *last)
++{
++    if (!d || !last)
++        return 0;
++    if (d->rollfwd && d->rollfwd_to > 0u) {
++        *last = d->rollfwd_to - 1u;
++        return 1;
++    }
++    if (d->stage == kRbReplaying) {
++        *last = d->corr.target_tick;
++        return 1;
++    }
++    return 0;
++}
++
+ const char *rnet_rb_driver_stall_tag(const RNetRbDriver *d)
+ {
+     return d ? d->stall_tag : NULL;

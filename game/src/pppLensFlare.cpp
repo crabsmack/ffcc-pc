@@ -1,0 +1,269 @@
+#include "global.h"
+#include "ffcc/pppLensFlare.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppColum.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppShape.h"
+#include "ffcc/p_camera.h"
+
+#include <dolphin/gx.h>
+#include <dolphin/gx/GXCpu2Efb.h>
+#include <dolphin/mtx.h>
+#if TARGET_PC
+#include "../../port/p5/flare.h"   // lens-flare occlusion on the GPU (render only)
+#include "../../port/dm/fp2u.h"    // GC_F2U: float -> u32 as MWCC's __cvt_fp2unsigned
+#endif
+
+STATIC_ASSERT(offsetof(LensFlareWork, m_projectedX) == 0x10);
+STATIC_ASSERT(offsetof(LensFlareWork, m_viewPosition) == 0x20);
+STATIC_ASSERT(offsetof(LensFlareWork, m_shapeFrame1) == 0x2E);
+STATIC_ASSERT(offsetof(LensFlareWork, m_alpha) == 0x32);
+STATIC_ASSERT(offsetof(LensFlareWork, m_dot) == 0x34);
+
+/*
+ * --INFO--
+ * PAL Address: 0x800de718
+ * PAL Size: 428b
+ * EN Address: 0x800DDEE4
+ * EN Size: 428b
+ * JP Address: 0x800DB9F4
+ * JP Size: 428b
+ */
+void pppRenderLensFlare(pppColum* obj, pppColumStep* step, _pppCtrlTable* ctrlTable)
+{
+	LensFlareWork* work = (LensFlareWork*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+	VColor* colorWork = (VColor*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[1]);
+	s32 dataValIndex = step->m_dataValIndex;
+
+	if (dataValIndex != 0xFFFF) {
+		pppShapeSt* shape = ppvEnv->m_shapeTablePtr[dataValIndex];
+#if TARGET_PC
+		// widescreen: the flare's alpha in the widened picture, beside the game's own (port/p5/flare.h)
+		const u8 pictureAlpha = (u8)port_p5_flare_alpha(work, work->m_alpha);
+		if (pictureAlpha != 0) {
+#else
+		if (work->m_alpha != 0) {
+#endif /* TARGET_PC */
+			pppCVECTOR drawColor;
+			Vec viewPos;
+			Mtx drawMtx;
+			float scale;
+
+			PSMTXIdentity(drawMtx);
+			scale = step->m_stepFloat;
+			drawMtx[0][0] = (ppvMng->m_scale.x * obj->m_drawMatrix.value[0][0]) * scale;
+			drawMtx[1][1] = (ppvMng->m_scale.y * obj->m_drawMatrix.value[1][1]) * scale;
+			drawMtx[2][2] = (ppvMng->m_scale.z * obj->m_drawMatrix.value[2][2]) * scale;
+
+			viewPos.x = ppvMng->m_matrix.value[0][3];
+			viewPos.y = ppvMng->m_matrix.value[1][3];
+			viewPos.z = ppvMng->m_matrix.value[2][3];
+
+			PSMTXMultVec(ppvCameraMatrix, &viewPos, &viewPos);
+
+			drawMtx[0][3] = viewPos.x;
+			drawMtx[1][3] = viewPos.y;
+			drawMtx[2][3] = viewPos.z;
+
+#if TARGET_PC
+			if (work->m_alpha != 0)   // game memory: only when the game itself draws the flare
+#endif /* TARGET_PC */
+			pppCopyVector(work->m_viewPosition, viewPos);
+
+			GXLoadPosMtxImm(drawMtx, 0);
+
+			drawColor.rgba[0] = colorWork->m_color.rgba[0];
+			drawColor.rgba[1] = colorWork->m_color.rgba[1];
+			drawColor.rgba[2] = colorWork->m_color.rgba[2];
+#if TARGET_PC
+			drawColor.rgba[3] = pictureAlpha;
+#else
+			drawColor.rgba[3] = work->m_alpha;
+#endif /* TARGET_PC */
+
+			pppSetDrawEnv(
+				&drawColor, (pppFMATRIX*)0, 0.0f, step->m_lensFlare.m_drawEnvLightTarget, step->m_unk13,
+				step->m_unk12, 0, 1, 1, 0);
+
+			pppSetBlendMode(step->m_unk12);
+#if TARGET_PC
+			// port/p5/flare.h: with lens_flare=occluded the draw runs under an Aurora depth
+			// probe that hides the flare as the console's GXPeekZ would; the game's alpha is untouched
+			const int flareProbe = port_p5_flare_begin(work, pictureAlpha);
+#endif
+#if TARGET_PC
+			if (flareProbe != 2)   // 2: FFCC_FLARE_PLANT=skip (a check's baseline, port/p5/flare.h)
+#endif
+			pppDrawShp(static_cast<long*>(shape->m_animData), work->m_shapeFrame1,
+			           ppvEnv->m_materialSetPtr, step->m_unk12);
+#if TARGET_PC
+			if (flareProbe) {
+				port_p5_flare_end();
+			}
+#endif
+			pppSetBlendMode(3);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800de8c4
+ * PAL Size: 844b
+ * EN Address: 0x800DE090
+ * EN Size: 844b
+ * JP Address: 0x800DBBA0
+ * JP Size: 844b
+ */
+void pppFrameLensFlare(pppColum* obj, pppColumStep* step, _pppCtrlTable* ctrlTable)
+{
+	if (ppvUserStopPartF == 0) {
+		LensFlareWork* work = (LensFlareWork*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+		VColor* colorWork = (VColor*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[1]);
+		u8 sourceAlpha = colorWork->m_color.rgba[3];
+		float worldX = ppvMng->m_matrix.value[0][3];
+		float worldY = ppvMng->m_matrix.value[1][3];
+		float worldZ = ppvMng->m_matrix.value[2][3];
+		u32 zAtPixel;
+		Vec cameraPos;
+		Vec cameraLookAt;
+		Vec lookDir;
+		Vec objectPos;
+		Vec cameraToObject;
+		Mtx cameraMtx;
+		float projection[7];
+		float viewport[6];
+		u8 flareWidth;
+		int halfWidth;
+		u32 flareDepth;
+		int projectedXInt;
+		int projectedYInt;
+		int x;
+		int y;
+		int centerX;
+		int centerY;
+		s16 stepSize;
+		float alphaScale;
+
+		alphaScale = (float)sourceAlpha / 128.0f;
+		GXGetViewportv(viewport);
+		GXGetProjectionv(projection);
+		PSMTXCopy(CameraPcs.m_cameraMatrix, cameraMtx);
+		GXProject(worldX, worldY, worldZ, cameraMtx, projection, viewport,
+				  &work->m_projectedX, &work->m_projectedY, &work->m_projectedZ);
+
+		work->m_alpha = 0;
+		cameraPos.x = CameraPcs.m_position.x;
+		cameraPos.y = CameraPcs.m_position.y;
+		cameraPos.z = CameraPcs.m_position.z;
+		cameraLookAt.x = CameraPcs.m_target.x;
+		cameraLookAt.y = CameraPcs.m_target.y;
+		cameraLookAt.z = CameraPcs.m_target.z;
+		PSVECSubtract(&cameraLookAt, &cameraPos, &lookDir);
+
+		objectPos.x = ppvMng->m_matrix.value[0][3];
+		objectPos.y = ppvMng->m_matrix.value[1][3];
+		objectPos.z = ppvMng->m_matrix.value[2][3];
+		PSVECSubtract(&cameraPos, &objectPos, &cameraToObject);
+		PSVECScale(&cameraToObject, &cameraToObject, -1.0f);
+		PSVECNormalize(&lookDir, &lookDir);
+		PSVECNormalize(&cameraToObject, &cameraToObject);
+		work->m_dot = PSVECDotProduct(&cameraToObject, &lookDir);
+
+		projectedXInt = (int)work->m_projectedX;
+		projectedYInt = (int)work->m_projectedY;
+		zAtPixel = 0;
+		flareWidth = step->m_arg3;
+		halfWidth = flareWidth >> 1;
+#if TARGET_PC
+		// a negative depth (in front of the near plane) is 0 on the console, wrapped on x64
+		flareDepth = GC_F2U(16777215.0f * work->m_projectedZ);
+#else
+		flareDepth = (u32)(16777215.0f * work->m_projectedZ);
+#endif /* TARGET_PC */
+		centerY = (u16)projectedYInt;
+		centerX = (u16)projectedXInt;
+		stepSize = (s16)((u16)flareWidth / (u16)step->m_count);
+
+		for (y = centerY - halfWidth; y <= (centerY + halfWidth); y += stepSize) {
+			for (x = centerX - halfWidth; x <= (centerX + halfWidth); x += stepSize) {
+				s16 xShort = (s16)x;
+				s16 yShort = (s16)y;
+
+				if ((xShort >= 0) && (yShort >= 0) && (xShort <= 0x280) && (yShort <= 0x1C0)) {
+					GXPeekZ((u16)xShort, (u16)yShort, &zAtPixel);
+					if (flareDepth <= zAtPixel) {
+						work->m_alpha = (u8)(work->m_alpha + 1);
+					}
+				}
+			}
+		}
+
+		int sampleCount = step->m_count + 1;
+		sampleCount *= sampleCount;
+		if (work->m_alpha == sampleCount) {
+			work->m_alpha = 0xff;
+		} else {
+			int scaledAlpha = work->m_alpha * (0xFF / sampleCount);
+			int scaledAlphaByte = (u8)scaledAlpha;
+
+			work->m_alpha = scaledAlphaByte;
+			if (0xFF < scaledAlphaByte) {
+				work->m_alpha = 0xff;
+			} else {
+				work->m_alpha = scaledAlphaByte;
+			}
+		}
+
+		work->m_alpha = (u8)(int)((float)(u8)work->m_alpha * alphaScale);
+#if TARGET_PC
+		// port/p5/flare.h: the grid walked above and its inputs, remembered outside the game
+		// for the render's depth probe (nothing written to game memory)
+		port_p5_flare_calc(work, centerX - halfWidth, centerY - halfWidth, stepSize, flareWidth, flareDepth,
+		                   step->m_count, sourceAlpha, work->m_alpha, work->m_projectedX);
+#endif
+		if (step->m_dataValIndex != 0xffff) {
+			pppShapeSt* shape = ppvEnv->m_shapeTablePtr[step->m_dataValIndex];
+			pppCalcFrameShape(static_cast<long*>(shape->m_animData), work->m_shapeFrame0, work->m_shapeFrame1,
+			                  work->m_shapeFrame2, step->m_initWOrk);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800dec10
+ * PAL Size: 4b
+ * EN Address: 0x800DE3DC
+ * EN Size: 4b
+ * JP Address: 0x800DBEEC
+ * JP Size: 4b
+ */
+void pppDestructLensFlare(pppColum*, _pppCtrlTable*)
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800dec14
+ * PAL Size: 72b
+ * EN Address: 0x800DE3E0
+ * EN Size: 72b
+ * JP Address: 0x800DBEF0
+ * JP Size: 80b
+ */
+void pppConstructLensFlare(pppColum* obj, _pppCtrlTable* ctrlTable)
+{
+	LensFlareWork* work = (LensFlareWork*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+
+	float initValue = 0.0f;
+
+	work->m_projectedX = work->m_projectedY = work->m_projectedZ = initValue;
+	work->m_viewPosition.x = work->m_viewPosition.y = work->m_viewPosition.z = initValue;
+
+	work->m_shapeFrame2 = 0;
+	work->m_shapeFrame1 = 0;
+	work->m_shapeFrame0 = 0;
+	work->m_alpha = 0;
+	work->m_dot = initValue;
+}

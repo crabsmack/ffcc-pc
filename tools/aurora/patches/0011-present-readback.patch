@@ -1,0 +1,396 @@
+ffcc-pc patch 0011: read back the presented frame as composited (after ImGui), headless too
+
+Why: the pixel check ("at a fixed row a present readback shows each pane at its rect, equal
+pixel for pixel to the integer-scaled frame"). ImGui is composited at present
+(record_xfb_present -> present::submit), after the EFB, so the EFB readbacks of GXAurora.h
+(AuroraReadbackCaptureColor, the port's N4/G2 capture) never see the GBA panes, and a headless run
+has no present target at all.
+
+What: aurora_present_readback_request() / aurora_present_readback_get() (new header
+include/aurora/present_readback.h). The request is taken by the next primary present
+(record_xfb_present); present::submit then also renders that present, with the very passes a
+surface gets (encode_present, factored out of submit unchanged: the XFB blit into its viewport,
+RmlUi, ImGui over the whole target), into an offscreen texture of the target's size and format,
+copies it to a buffer and maps it (AllowSpontaneous, as lib/gfx/readback does); get() hands back
+RGBA8 rows (BGRA swapped). Headless, the taken request records a present of the display size
+(efb.size's native size, color_format()) for the readback alone; frames without a request record
+nothing, as before. One readback at a time.
+
+
+
+diff --git a/include/aurora/present_readback.h b/include/aurora/present_readback.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/present_readback.h
+@@ -0,0 +1,36 @@
++#ifndef AURORA_PRESENT_READBACK_H
++#define AURORA_PRESENT_READBACK_H
++
++/*
++ * ffcc-pc patch 0011: read back a presented frame as composited (the XFB blit into its viewport,
++ * then Dear ImGui over the whole target), which the EFB readbacks (GXAurora.h) never see.
++ *
++ * aurora_present_readback_request() arms it: the next aurora_end_frame's primary present is also
++ * rendered, with the same passes, into an offscreen texture of the target's size and format and
++ * copied back. Headless (no present target) that offscreen present of the display size is the only
++ * one rendered, and only in that frame. False while one is still armed or in flight.
++ *
++ * aurora_present_readback_get(): 0 = in flight; -1 = nothing to collect (none requested, failed,
++ * or already collected); 2 = ready but `size` is short (*width, *height set); 1 = copied
++ * width x height RGBA8 pixels (tight rows, top row first) into rgba8 and consumed.
++ */
++
++#ifdef __cplusplus
++#include <cstddef>
++#include <cstdint>
++
++extern "C" {
++#else
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#endif
++
++bool aurora_present_readback_request(void);
++int aurora_present_readback_get(void* rgba8, size_t size, uint32_t* width, uint32_t* height);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -10,8 +10,11 @@
+ #include <aurora/webgpu.hpp>
+ #include <tracy/Tracy.hpp>
+ #include <algorithm>
++#include <aurora/present_readback.h>
++
+ #include <array>
+ #include <atomic>
++#include <cstring>
+ #include <cmath>
+ #include <functional>
+ #include <mutex>
+@@ -316,8 +319,169 @@
+   };
+ }
+ 
++// The present's passes into `view` (width x height, `format`): the source blitted into the
++// request's viewport (and RmlUi), then ImGui over the whole target.
++static void encode_present(wgpu::CommandEncoder& encoder, const wgpu::TextureView& view, uint32_t width, uint32_t height,
++                    wgpu::TextureFormat format, const Request& request, bool profile) {
++  const wgpu::RenderPassColorAttachment attachment{
++      .view = view,
++      .loadOp = wgpu::LoadOp::Clear,
++      .storeOp = wgpu::StoreOp::Store,
++  };
++  const wgpu::RenderPassDescriptor passDesc{
++      .label = "EFB copy render pass",
++      .colorAttachmentCount = 1,
++      .colorAttachments = &attachment,
++      .timestampWrites = profile ? webgpu::gpu_prof::pass_writes("Present blit") : nullptr,
++  };
++  auto pass = encoder.BeginRenderPass(&passDesc);
++  const auto& viewport = request.viewport;
++  pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
++  const auto x = scissor_coord(std::floor(viewport.left), width);
++  const auto y = scissor_coord(std::floor(viewport.top), height);
++  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), width) - x,
++                      scissor_coord(std::ceil(viewport.top + viewport.height), height) - y);
++
++  pass.SetPipeline(webgpu::copy_pipeline(format));
++  pass.SetBindGroup(0, request.rmlBindGroup && !request.rmlOverlay ? request.rmlBindGroup
++                                                                   : webgpu::create_copy_bind_group(request.source));
++  pass.Draw(3);
++  if (request.rmlBindGroup && request.rmlOverlay) {
++    pass.SetPipeline(webgpu::copy_pipeline(format, true));
++    pass.SetBindGroup(0, request.rmlBindGroup);
++    pass.Draw(3);
++  }
++  pass.End();
++
++  if (request.primary && request.imguiDrawData) {
++    const wgpu::RenderPassColorAttachment imguiAttachment{
++        .view = view,
++        .loadOp = wgpu::LoadOp::Load,
++        .storeOp = wgpu::StoreOp::Store,
++    };
++    const wgpu::RenderPassDescriptor imguiPassDesc{
++        .label = "ImGui render pass",
++        .colorAttachmentCount = 1,
++        .colorAttachments = &imguiAttachment,
++        .timestampWrites = profile ? webgpu::gpu_prof::pass_writes("ImGui") : nullptr,
++    };
++    const auto imguiPass = encoder.BeginRenderPass(&imguiPassDesc);
++    imguiPass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
++    imguiPass.SetScissorRect(0, 0, width, height);
++    imgui::render(imguiPass, request.imguiDrawData);
++    imguiPass.End();
++  }
++}
++
++// ffcc-pc patch 0011: the present readback. One at a time: armed by the app, taken by the next
++// primary present (record_xfb_present), rendered here on the render worker into an offscreen
++// texture of the target's size and format with the very passes a surface gets (encode_present),
++// copied to a buffer, mapped, and kept as RGBA8 rows until the app collects it.
++struct Readback {
++  std::mutex mutex;
++  bool armed = false;    // requested, not yet taken by a present
++  bool taken = false;    // taken: rendering or mapping
++  bool ready = false;    // rgba holds the result
++  bool failed = false;
++  uint32_t width = 0;
++  uint32_t height = 0;
++  std::vector<uint8_t> rgba;
++};
++static Readback g_readback;
++
++static void fail_readback() {
++  std::lock_guard lock{g_readback.mutex};
++  g_readback.taken = false;
++  g_readback.failed = true;
++}
++
++static void render_readback(const Request& request) {
++  const auto width = request.target.size.native_fb_width;
++  const auto height = request.target.size.native_fb_height;
++  const auto format = request.target.format;
++  if (!width || !height || !request.source.view ||
++      (format != wgpu::TextureFormat::RGBA8Unorm && format != wgpu::TextureFormat::BGRA8Unorm)) {
++    fail_readback();
++    return;
++  }
++  const wgpu::TextureDescriptor textureDesc{
++      .label = "Present readback texture",
++      .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc,
++      .dimension = wgpu::TextureDimension::e2D,
++      .size = {.width = width, .height = height, .depthOrArrayLayers = 1},
++      .format = format,
++      .mipLevelCount = 1,
++      .sampleCount = 1,
++  };
++  auto texture = webgpu::g_device.CreateTexture(&textureDesc);
++  auto view = texture.CreateView();
++  constexpr wgpu::CommandEncoderDescriptor encoderDesc{.label = "Present readback encoder"};
++  auto encoder = webgpu::g_device.CreateCommandEncoder(&encoderDesc);
++  encode_present(encoder, view, width, height, format, request, false);
++  const uint32_t rowPitch = (width * 4 + 255u) & ~255u;
++  const uint64_t bytes = static_cast<uint64_t>(rowPitch) * height;
++  const wgpu::BufferDescriptor bufferDesc{
++      .label = "Present readback buffer",
++      .usage = wgpu::BufferUsage::CopyDst | wgpu::BufferUsage::MapRead,
++      .size = bytes,
++  };
++  auto buffer = webgpu::g_device.CreateBuffer(&bufferDesc);
++  const wgpu::TexelCopyTextureInfo src{.texture = texture};
++  const wgpu::TexelCopyBufferInfo dst{
++      .layout = {.bytesPerRow = rowPitch, .rowsPerImage = height},
++      .buffer = buffer,
++  };
++  const wgpu::Extent3D extent{.width = width, .height = height, .depthOrArrayLayers = 1};
++  encoder.CopyTextureToBuffer(&src, &dst, &extent);
++  constexpr wgpu::CommandBufferDescriptor bufferDescriptor{.label = "Present readback command buffer"};
++  const auto commands = encoder.Finish(&bufferDescriptor);
++  webgpu::g_queue.Submit(1, &commands);
++  const bool bgra = format == wgpu::TextureFormat::BGRA8Unorm;
++  buffer.MapAsync(wgpu::MapMode::Read, 0, bytes, wgpu::CallbackMode::AllowSpontaneous,
++                  [buffer, width, height, rowPitch, bytes, bgra](wgpu::MapAsyncStatus status, wgpu::StringView) {
++                    const auto* data = status == wgpu::MapAsyncStatus::Success
++                                           ? static_cast<const uint8_t*>(buffer.GetConstMappedRange(0, bytes))
++                                           : nullptr;
++                    if (data == nullptr) {
++                      fail_readback();
++                      return;
++                    }
++                    std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
++                    for (uint32_t y = 0; y < height; ++y) {
++                      const uint8_t* s = data + static_cast<size_t>(y) * rowPitch;
++                      uint8_t* d = rgba.data() + static_cast<size_t>(y) * width * 4;
++                      std::memcpy(d, s, static_cast<size_t>(width) * 4);
++                      if (bgra) {
++                        for (uint32_t x = 0; x < width; ++x) {
++                          std::swap(d[x * 4], d[x * 4 + 2]);
++                        }
++                      }
++                    }
++                    buffer.Unmap();
++                    std::lock_guard lock{g_readback.mutex};
++                    g_readback.rgba = std::move(rgba);
++                    g_readback.width = width;
++                    g_readback.height = height;
++                    g_readback.taken = false;
++                    g_readback.ready = true;
++                  });
++}
++
++bool take_readback_request() noexcept {
++  std::lock_guard lock{g_readback.mutex};
++  if (!g_readback.armed) {
++    return false;
++  }
++  g_readback.armed = false;
++  g_readback.taken = true;
++  return true;
++}
++
+ void submit(const Request& request) {
+   const auto& snapshot = request.target;
++  if (request.readback) {
++    render_readback(request);
++  }
+   if (!snapshot.state || !request.source.view) {
+     return;
+   }
+@@ -390,54 +554,7 @@
+       .label = encoderLabel.c_str(),
+   };
+   auto encoder = webgpu::g_device.CreateCommandEncoder(&encoderDesc);
+-  const wgpu::RenderPassColorAttachment attachment{
+-      .view = view,
+-      .loadOp = wgpu::LoadOp::Clear,
+-      .storeOp = wgpu::StoreOp::Store,
+-  };
+-  const wgpu::RenderPassDescriptor passDesc{
+-      .label = "EFB copy render pass",
+-      .colorAttachmentCount = 1,
+-      .colorAttachments = &attachment,
+-      .timestampWrites = webgpu::gpu_prof::pass_writes("Present blit"),
+-  };
+-  auto pass = encoder.BeginRenderPass(&passDesc);
+-  const auto& viewport = request.viewport;
+-  pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, 0.f, 1.f);
+-  const auto x = scissor_coord(std::floor(viewport.left), width);
+-  const auto y = scissor_coord(std::floor(viewport.top), height);
+-  pass.SetScissorRect(x, y, scissor_coord(std::ceil(viewport.left + viewport.width), width) - x,
+-                      scissor_coord(std::ceil(viewport.top + viewport.height), height) - y);
+-
+-  pass.SetPipeline(webgpu::copy_pipeline(snapshot.format));
+-  pass.SetBindGroup(0, request.rmlBindGroup && !request.rmlOverlay ? request.rmlBindGroup
+-                                                                   : webgpu::create_copy_bind_group(request.source));
+-  pass.Draw(3);
+-  if (request.rmlBindGroup && request.rmlOverlay) {
+-    pass.SetPipeline(webgpu::copy_pipeline(snapshot.format, true));
+-    pass.SetBindGroup(0, request.rmlBindGroup);
+-    pass.Draw(3);
+-  }
+-  pass.End();
+-
+-  if (request.primary && request.imguiDrawData) {
+-    const wgpu::RenderPassColorAttachment imguiAttachment{
+-        .view = view,
+-        .loadOp = wgpu::LoadOp::Load,
+-        .storeOp = wgpu::StoreOp::Store,
+-    };
+-    const wgpu::RenderPassDescriptor imguiPassDesc{
+-        .label = "ImGui render pass",
+-        .colorAttachmentCount = 1,
+-        .colorAttachments = &imguiAttachment,
+-        .timestampWrites = webgpu::gpu_prof::pass_writes("ImGui"),
+-    };
+-    const auto imguiPass = encoder.BeginRenderPass(&imguiPassDesc);
+-    imguiPass.SetViewport(0.f, 0.f, static_cast<float>(width), static_cast<float>(height), 0.f, 1.f);
+-    imguiPass.SetScissorRect(0, 0, width, height);
+-    imgui::render(imguiPass, request.imguiDrawData);
+-    imguiPass.End();
+-  }
++  encode_present(encoder, view, width, height, snapshot.format, request, true);
+ 
+   const auto bufferLabel = target.label + " command buffer";
+   const wgpu::CommandBufferDescriptor bufferDesc{
+@@ -624,3 +741,43 @@
+ 
+ } // namespace present
+ } // namespace aurora::gfx
++
++// ffcc-pc patch 0011: C API (include/aurora/present_readback.h)
++extern "C" {
++bool aurora_present_readback_request(void) {
++  auto& rb = aurora::gfx::present::g_readback;
++  std::lock_guard lock{rb.mutex};
++  if (rb.armed || rb.taken) {
++    return false;
++  }
++  rb.armed = true;
++  rb.ready = false;
++  rb.failed = false;
++  rb.rgba.clear();
++  return true;
++}
++
++int aurora_present_readback_get(void* rgba8, size_t size, uint32_t* width, uint32_t* height) {
++  auto& rb = aurora::gfx::present::g_readback;
++  std::lock_guard lock{rb.mutex};
++  if (rb.armed || rb.taken) {
++    return 0;
++  }
++  if (!rb.ready || rb.failed) {
++    return -1;
++  }
++  if (width != nullptr) {
++    *width = rb.width;
++  }
++  if (height != nullptr) {
++    *height = rb.height;
++  }
++  if (rgba8 == nullptr || size < rb.rgba.size()) {
++    return 2;   // ready; the size is in *width x *height (call again with room)
++  }
++  std::memcpy(rgba8, rb.rgba.data(), rb.rgba.size());
++  rb.ready = false;
++  rb.rgba.clear();
++  return 1;
++}
++}
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -32,10 +32,16 @@
+   bool rmlOverlay = false;
+   bool primary = false;
+   imgui::DrawData imguiDrawData;
++  // ffcc-pc patch 0011: also render this present into an offscreen texture of the target's size
++  // and read it back (aurora_present_readback_*); with no target state (headless) only that
++  bool readback = false;
+ };
+ 
+ TargetSnapshot snapshot(PresentTargetId id, bool primary = false);
+ void submit(const Request& request);
++// ffcc-pc patch 0011: true once per aurora_present_readback_request (the game thread's next primary
++// present takes it)
++bool take_readback_request() noexcept;
+ void shutdown();
+ void set_vsync(bool enabled) noexcept;
+ bool bind_xfb_surface(wgpu::Surface&& surface, const AuroraSurfaceDesc& desc);
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -695,13 +695,22 @@
+ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup, bool rmlOverlay) {
+   auto& frame = current_frame_packet();
+   const auto& efb = frame.efb;
+-  if (!efb.xfb.state) {
+-    return;
+-  }
++  // ffcc-pc patch 0011: an armed present readback is taken by this present; headless (no target)
++  // the present is recorded for the readback alone, at the display size (efb.size's native size)
++  present::TargetSnapshot target = efb.xfb;
++  if (!target.state) {
++    if (!efb.size.native_fb_width || !efb.size.native_fb_height || !present::take_readback_request()) {
++      return;
++    }
++    target.size = efb.size;
++    target.format = color_format();
++  }
++  const bool readback = !efb.xfb.state || present::take_readback_request();
+ 
+   const bool resample = !rmlBindGroup || rmlOverlay;
+-  auto request = record_present(efb.xfb, xfb_present_source(), resample);
++  auto request = record_present(std::move(target), xfb_present_source(), resample);
+   request.primary = true;
++  request.readback = readback;
+   request.imguiDrawData = std::move(drawData);
+   request.rmlBindGroup = std::move(rmlBindGroup);
+   request.rmlOverlay = rmlOverlay;

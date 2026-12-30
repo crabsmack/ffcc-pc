@@ -1,0 +1,91 @@
+#ifndef _PPP_SHAPE_H_
+#define _PPP_SHAPE_H_
+
+#include <stddef.h>
+#if TARGET_PC
+#include "../../../port/dm/gc_ptr.h"  // GCPtr<T>, be16/bef32
+#endif /* TARGET_PC */
+
+class CMaterialSet;
+class pppShapeSt;
+struct Vec;
+class Vec2d;
+
+struct pppShapeAnimFrame
+{
+    short m_shapeOffset; // 0x0
+    short m_duration;    // 0x2
+    unsigned char m_flags; // 0x4
+    char m_pad5[3];        // 0x5
+}; // Size 0x8
+
+struct pppShapeAnimData
+{
+    char m_pad0[6];                  // 0x0
+    short m_frameCount;              // 0x6
+    char m_pad8[8];                  // 0x8
+    pppShapeAnimFrame m_frames[1];   // 0x10
+};
+
+struct tagOAN3_SHAPE_ENTRY
+{
+    unsigned char m_blendMode;       // 0x0
+    unsigned char m_field1;          // 0x1
+    unsigned char m_textureIndex;    // 0x2
+    unsigned char m_field3;          // 0x3
+#if TARGET_PC
+    GCPtr<unsigned char> m_displayList; // 0x4: read in place from a .pan/.pdt ANIM block
+#else
+    unsigned char* m_displayList;    // 0x4
+#endif /* TARGET_PC */
+}; // Size 0x8
+#if TARGET_PC
+static_assert(sizeof(tagOAN3_SHAPE_ENTRY) == 8, "GC_LAYOUT:tagOAN3_SHAPE_ENTRY");
+#endif /* TARGET_PC */
+
+struct tagOAN3_SHAPE
+{
+    char m_pad0[2];                  // 0x0
+    short m_shapeCount;              // 0x2
+    char m_pad4[4];                  // 0x4
+    tagOAN3_SHAPE_ENTRY m_entries[1]; // 0x8
+};
+
+#ifndef TARGET_PC
+typedef char pppShapeAnimFrame_size_check[(sizeof(pppShapeAnimFrame) == 8) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char pppShapeAnimFrame_duration_check[(offsetof(pppShapeAnimFrame, m_duration) == 2) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char pppShapeAnimData_count_check[(offsetof(pppShapeAnimData, m_frameCount) == 6) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char pppShapeAnimData_frames_check[(offsetof(pppShapeAnimData, m_frames) == 0x10) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char tagOAN3_SHAPE_ENTRY_size_check[(sizeof(tagOAN3_SHAPE_ENTRY) == 8) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char tagOAN3_SHAPE_ENTRY_texture_check[(offsetof(tagOAN3_SHAPE_ENTRY, m_textureIndex) == 2) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char tagOAN3_SHAPE_ENTRY_displayList_check[(offsetof(tagOAN3_SHAPE_ENTRY, m_displayList) == 4) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char tagOAN3_SHAPE_count_check[(offsetof(tagOAN3_SHAPE, m_shapeCount) == 2) ? 1 : -1];
+#endif /* TARGET_PC */
+#ifndef TARGET_PC
+typedef char tagOAN3_SHAPE_entries_check[(offsetof(tagOAN3_SHAPE, m_entries) == 8) ? 1 : -1];
+#endif /* TARGET_PC */
+
+void pppDrawShp(long*, short, CMaterialSet*, unsigned char);
+void pppDrawShp(tagOAN3_SHAPE*, CMaterialSet*, unsigned char);
+void pppSetShapeMaterial(pppShapeSt*, CMaterialSet*, char **);
+void pppCacheLoadShapeTexture(pppShapeSt*, CMaterialSet*);
+void pppCacheUnLoadShapeTexture(pppShapeSt*, CMaterialSet*);
+void pppGetShapePos(long*, short, Vec&, Vec&, int);
+void pppGetShapeUV(long*, short, Vec2d&, Vec2d&, int);
+void pppCalcFrameShape(long*, short&, short&, short&, short);
+
+#endif // _PPP_SHAPE_H_

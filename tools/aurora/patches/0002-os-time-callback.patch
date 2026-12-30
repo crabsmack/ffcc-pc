@@ -1,0 +1,96 @@
+ffcc-pc patch 0002: a public host time source for OSGetTime/OSGetTick (aurora/os_time.h)
+
+Why: the port must make the time base a function of the frame for deterministic runs compared
+against Dolphin row by row (P0 source study §5.6: CFlat opcode -0xA2 reads OSGetTick).
+Upstream OSGetTime is the wall clock times the timescale with a local-time epoch
+(lib/dolphin/os/OSTime.cpp); its only hook, aurora::time::internal::set_now_function, is in a
+private header (lib/time_internal.hpp) and would also replace the clock under Aurora's own frame
+timing; and the port cannot override OSGetTime itself without a duplicate symbol (K1 risk 5).
+
+What: an extension point. New public C header include/aurora/os_time.h declaring
+aurora_set_os_time_callback(callback, userData); while a callback is set, OSGetTime and
+OSGetSystemTime return its value (OSGetTick stays the low 32 bits of OSGetTime). With no callback
+(the default) the upstream code path runs unchanged.
+
+
+
+diff --git a/include/aurora/os_time.h b/include/aurora/os_time.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/os_time.h
+@@ -0,0 +1,30 @@
++#ifndef AURORA_OS_TIME_H
++#define AURORA_OS_TIME_H
++
++#ifdef __cplusplus
++#include <cstdint>
++
++extern "C" {
++#else
++#include "stdint.h"
++#endif
++
++/**
++ * Host time source for the OS time base. Returns the current time base value in OS ticks
++ * (OS_TIMER_CLOCK per second, counted from 2000-01-01 00:00:00 local time, like OSGetTime).
++ */
++typedef int64_t (*AuroraOSTimeCallback)(void* userData);
++
++/**
++ * Replaces the time base behind OSGetTime, OSGetTick (its low 32 bits) and OSGetSystemTime with
++ * the host's callback, e.g. a virtual clock that advances with the frame for deterministic runs.
++ * NULL restores the default (the wall clock scaled by aurora_set_timescale). Set it before
++ * OSInit or while no other thread reads the time; the callback may be called from any thread.
++ */
++void aurora_set_os_time_callback(AuroraOSTimeCallback callback, void* userData);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/dolphin/os/OSTime.cpp b/lib/dolphin/os/OSTime.cpp
+--- a/lib/dolphin/os/OSTime.cpp
++++ b/lib/dolphin/os/OSTime.cpp
+@@ -3,7 +3,9 @@
+ #include <mutex>
+ 
+ #include "internal.hpp"
++#include <aurora/os_time.h>
+ #include <aurora/time.hpp>
++#include <atomic>
+ #include <dolphin/os.h>
+ 
+ namespace chrono = std::chrono;
+@@ -77,9 +79,21 @@
+ }
+ } // namespace
+ 
++// Host time source (aurora/os_time.h); NULL = the default clock below.
++static std::atomic<AuroraOSTimeCallback> s_hostTime{nullptr};
++static std::atomic<void*> s_hostTimeUser{nullptr};
++
++void aurora_set_os_time_callback(AuroraOSTimeCallback callback, void* userData) {
++  s_hostTimeUser.store(userData, std::memory_order_release);
++  s_hostTime.store(callback, std::memory_order_release);
++}
++
+ OSTick OSGetTick() { return OSGetTime() & 0xFFFFFFFF; }
+ 
+ OSTime OSGetTime() {
++  if (const auto host = s_hostTime.load(std::memory_order_acquire)) {
++    return host(s_hostTimeUser.load(std::memory_order_acquire));
++  }
+   std::call_once(s_epochOnce, initialize_epochs);
+   return s_gameEpochOffset + duration_to_ticks(aurora::time::game_clock::now().time_since_epoch());
+ }
+@@ -135,6 +149,9 @@
+ }
+ 
+ OSTime OSGetSystemTime() {
++  if (const auto host = s_hostTime.load(std::memory_order_acquire)) {
++    return host(s_hostTimeUser.load(std::memory_order_acquire));
++  }
+   std::call_once(s_epochOnce, initialize_epochs);
+   return system_time_to_ticks(aurora::time::wall_clock::now());
+ }

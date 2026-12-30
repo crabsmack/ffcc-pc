@@ -1,0 +1,144 @@
+ffcc-pc patch 0030: completion records in a rollback snapshot (owed DVD completions), unused by default
+
+Why: rollback snapshots include a pending completion: with reads staged (patch 0028), a
+read the game issued and the host finished but the game has not been handed yet (owed: its completion
+is delivered at a later VI field boundary) is state a rollback snapshot must hold. Without it a
+snapshot was refused while any completion was owed, and a misprediction made just before a load could
+not be corrected once the load had started (the R6 cell forked at tick 41).
+
+What: aurora_dvd_rb_drain (wait until the worker has finished every queued and active command: every
+hooked one completed, undelivered), aurora_dvd_rb_deliver_fn, aurora_dvd_rb_export (a Pending as a
+POD record + its stage bytes), aurora_dvd_rb_import (a new completed Pending from a record, registered
+with its block), aurora_dvd_rb_discard (free an abandoned timeline's record). Nothing calls them unless
+the host does; upstream behaviour otherwise unchanged.
+
+
+
+diff --git a/include/aurora/dvd.h b/include/aurora/dvd.h
+--- a/include/aurora/dvd.h
++++ b/include/aurora/dvd.h
+@@ -170,6 +170,38 @@
+  */
+ void aurora_dvd_set_staged_reads(bool on);
+ 
++/**
++ * \brief ffcc-pc patch 0030: a hooked command's completion record (its Pending), for a rollback
++ * snapshot taken while the completion is owed (completed on the host, not yet delivered). Host
++ * addresses as they are; the stage bytes (a staged read's data, `stageLen` of them) travel apart.
++ */
++typedef struct AuroraDvdRbRecord {
++  uint64_t block;     /* DVDCommandBlock* whose state changes at delivery (0: none) */
++  uint64_t cbBlock;   /* the block passed to the callback */
++  uint64_t callback;  /* DVDCBCallback */
++  uint64_t ticket;
++  uint64_t stageDst;  /* where the stage bytes land at delivery (0: not staged) */
++  int32_t result;
++  uint32_t transferred;
++  uint32_t stageLen;
++  uint8_t completed, voided, pad[2];
++} AuroraDvdRbRecord;
++
++/** \brief Patch 0030: waits until the DVD worker has finished every queued and active command (each
++ * hooked one then completed: handed to the complete hook, not yet delivered). */
++void aurora_dvd_rb_drain(void);
++/** \brief Patch 0030: the deliver function the complete hook is handed (to recognise a record). */
++AuroraDvdDeliverFn aurora_dvd_rb_deliver_fn(void);
++/** \brief Patch 0030: `pending` (a complete hook's arg, completed) as a record; its stage bytes copied
++ * to `stage` when `cap` holds them. Returns stageLen (copied or not); 0 for an incomplete record. */
++uint32_t aurora_dvd_rb_export(const void* pending, AuroraDvdRbRecord* rec, void* stage, uint32_t cap);
++/** \brief Patch 0030: a new completed record from `rec` + its stage bytes, registered with its block as
++ * a submitted, undelivered command; returns the arg to hand to aurora_dvd_rb_deliver_fn(). */
++void* aurora_dvd_rb_import(const AuroraDvdRbRecord* rec, const void* stage);
++/** \brief Patch 0030: frees a record never to be delivered (an abandoned timeline's), unregistering it
++ * from its block. Only after aurora_dvd_rb_drain. */
++void aurora_dvd_rb_discard(void* pending);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/dvd/dvd.cpp b/lib/dolphin/dvd/dvd.cpp
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -679,6 +679,12 @@
+       m_cancelActiveBlock = block;
+       m_doneCv.wait(lk, [&] { return !m_running || m_activeBlock != block; });
+     }
++  }
++
++  // ffcc-pc patch 0030: every queued and active command finished (aurora_dvd_rb_drain)
++  void wait_idle() {
++    std::unique_lock lk{m_mutex};
++    m_doneCv.wait(lk, [&] { return !m_running || (m_queue.empty() && m_activeBlock == nullptr); });
+   }
+ 
+   void wait(const DVDCommandBlock* block) {
+@@ -1732,3 +1738,69 @@
+   std::lock_guard lk{s_hookMutex};
+   s_stagedReads = on;
+ }
++
++// ---- ffcc-pc patch 0030: completion records in a rollback snapshot ----------------------------------
++void aurora_dvd_rb_drain(void) { s_worker.wait_idle(); }
++
++AuroraDvdDeliverFn aurora_dvd_rb_deliver_fn(void) { return deliverPending; }
++
++uint32_t aurora_dvd_rb_export(const void* pending, AuroraDvdRbRecord* rec, void* stage, uint32_t cap) {
++  const auto* p = static_cast<const Pending*>(pending);
++  std::lock_guard lk{s_hookMutex};
++  *rec = AuroraDvdRbRecord{};
++  rec->block = reinterpret_cast<uintptr_t>(p->block);
++  rec->cbBlock = reinterpret_cast<uintptr_t>(p->cbBlock);
++  rec->callback = reinterpret_cast<uintptr_t>(p->callback);
++  rec->ticket = p->ticket;
++  rec->result = p->result;
++  rec->transferred = p->transferred;
++  rec->completed = p->completed ? 1 : 0;
++  rec->voided = p->voided ? 1 : 0;
++  if (!p->completed) {
++    return 0;
++  }
++  // a voided record's data already landed (claimPending); only a live staged read carries bytes
++  if (!p->voided && p->stageDst != nullptr && p->transferred != 0) {
++    rec->stageDst = reinterpret_cast<uintptr_t>(p->stageDst);
++    rec->stageLen = p->transferred;
++    if (stage != nullptr && cap >= p->transferred) {
++      std::memcpy(stage, p->stage.data(), p->transferred);
++    }
++  }
++  return rec->stageLen;
++}
++
++void* aurora_dvd_rb_import(const AuroraDvdRbRecord* rec, const void* stage) {
++  auto* p = new Pending{reinterpret_cast<DVDCommandBlock*>(static_cast<uintptr_t>(rec->block)),
++                        reinterpret_cast<DVDCommandBlock*>(static_cast<uintptr_t>(rec->cbBlock)),
++                        reinterpret_cast<DVDCBCallback>(static_cast<uintptr_t>(rec->callback))};
++  p->ticket = rec->ticket;
++  p->result = rec->result;
++  p->transferred = rec->transferred;
++  p->completed = rec->completed != 0;
++  p->voided = rec->voided != 0;
++  if (rec->stageLen != 0 && stage != nullptr) {
++    const auto* b = static_cast<const u8*>(stage);
++    p->stage.assign(b, b + rec->stageLen);
++    p->stageDst = reinterpret_cast<void*>(static_cast<uintptr_t>(rec->stageDst));
++  }
++  if (!p->voided && p->block != nullptr) {
++    std::lock_guard lk{s_hookMutex};
++    s_pendingByBlock[p->block] = p;
++  }
++  return p;
++}
++
++void aurora_dvd_rb_discard(void* pending) {
++  auto* p = static_cast<Pending*>(pending);
++  {
++    std::lock_guard lk{s_hookMutex};
++    if (p->block != nullptr) {
++      auto it = s_pendingByBlock.find(p->block);
++      if (it != s_pendingByBlock.end() && it->second == p) {
++        s_pendingByBlock.erase(it);
++      }
++    }
++  }
++  delete p;
++}

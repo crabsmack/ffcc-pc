@@ -1,0 +1,221 @@
+ffcc-pc patch 0069: a frame's present at a time, on the render worker (the even spacing)
+
+Why: the paced free play (frame_rate at 120 and 144 Hz) presented each in-between frame from the game thread: draw
+the replay, wait for its time, end the frame. The first in-between of a span is due one slot period (6.67 ms at
+144 Hz) after the span's whole frame, and between the two the game thread runs the next logic frame and then draws the
+replay, so whenever the two took longer than a slot the present went late (measured per present,
+the game's frame and the replay's draw, ~4 + ~2 ms at the median, up to ~9 ms in the tail). Nothing on the game thread
+can give that present more time: whatever it waits for before the whole frame, the next logic frame starts after it.
+The render worker can: the game thread draws a slot and ends its frame at once, the render worker submits the frame's
+GPU work and presents it at its time, one slot later (a frame queued ahead).
+
+What (include/aurora/present_due.h; nothing changes unless the app calls it):
+- aurora_set_present_due(due_ns, tag): the frame being recorded presents no earlier than due_ns (steady_clock ns);
+  the render worker waits for it after submitting the frame's work, before the presents (thread::sleep_until_ns: a
+  high-resolution timer, the last 1.5 ms spun). tag != 0 keeps the time its presents returned.
+- aurora_present_done_ns(tag): that time (a ring of 1,024 tags), 0 while not yet; aurora_steady_ns(): the clock.
+
+
+
+diff --git a/include/aurora/present_due.h b/include/aurora/present_due.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/present_due.h
+@@ -0,0 +1,31 @@
++#ifndef AURORA_PRESENT_DUE_H
++#define AURORA_PRESENT_DUE_H
++
++/*
++ * ffcc-pc patch 0069: a frame's present at a time, on the render worker (the port's high frame rate).
++ *
++ * - aurora_set_present_due(due_ns, tag): the frame being recorded (taken by the next aurora_end_frame) presents no
++ *   earlier than due_ns, on aurora_steady_ns()'s clock: the render worker submits the frame's GPU work as before, then
++ *   waits for due_ns before its presents. 0: at once (upstream). tag != 0: its presents' time is kept.
++ * - aurora_present_done_ns(tag): when that frame's presents returned (aurora_steady_ns), 0 while not yet (a ring of
++ *   the last 1024 tags; a tag older than that reads 0).
++ * - aurora_steady_ns(): std::chrono::steady_clock now, in ns since its epoch.
++ *
++ * Nothing changes unless the app calls aurora_set_present_due.
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void aurora_set_present_due(int64_t due_ns, uint64_t tag);
++int64_t aurora_present_done_ns(uint64_t tag);
++int64_t aurora_steady_ns(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/frame_packet.hpp b/lib/gfx/frame_packet.hpp
+--- a/lib/gfx/frame_packet.hpp
++++ b/lib/gfx/frame_packet.hpp
+@@ -239,6 +239,9 @@
+   size_t stagingBuffer = 0;
+   StagingHighWater copied;
+   AuroraStats stats{};
++  // ffcc-pc patch 0069: the presents wait for this time (steady_clock ns; 0: at once); tag: their time kept
++  int64_t presentDueNs = 0;
++  uint64_t presentTag = 0;
+ };
+ 
+ } // namespace aurora::gfx::detail
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -9,6 +9,7 @@
+ #include "tex_palette_conv.hpp"
+ #include "texture_replacement.hpp"
+ #include "../gx/gx.hpp"
++#include "../thread.hpp"   // ffcc-pc patch 0069: sleep_until_ns
+ #ifdef AURORA_ENABLE_RMLUI
+ #include "../rmlui/pipeline.hpp"
+ #endif
+@@ -238,6 +239,19 @@
+           g_stagingSlots.release(slot);
+         }
+       });
++}
++
++// ffcc-pc patch 0069 (include/aurora/present_due.h): the next end_frame's present time and tag (game thread), and
++// the tags' present times (render worker writes, any thread reads)
++int64_t g_nextPresentDueNs = 0;
++uint64_t g_nextPresentTag = 0;
++constexpr size_t PresentDoneRing = 1024;
++std::array<std::atomic_uint64_t, PresentDoneRing> g_presentDoneTag{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_presentDoneNs{};
++
++int64_t steady_ns() {
++  return static_cast<int64_t>(
++      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+ }
+ } // namespace
+ 
+@@ -683,6 +697,8 @@
+   ++g_frameIndex;
+ 
+   const size_t stagingSlot = frame.stagingBuffer;
++  frame.presentDueNs = std::exchange(g_nextPresentDueNs, 0);   // ffcc-pc patch 0069
++  frame.presentTag = std::exchange(g_nextPresentTag, 0);
+   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
+     auto& packet = g_framePackets[frameSlot];
+     g_stagingBuffers[stagingSlot].Unmap();
+@@ -700,8 +716,29 @@
+     if (callback) {
+       callback(encoder, std::move(afterSubmitCallbacks));
+     }
++    // ffcc-pc patch 0069: the frame's GPU work is submitted; its presents wait for their time
++    // While it waits the GPU's callbacks still run every ~2 ms (staging buffers mapped: the game thread's next
++    // begin_frame waits for one), the last stretch spun
++    if (packet.presentDueNs > 0 && !packet.presents.empty()) {
++      ZoneScopedN("Wait for present time");
++      constexpr int64_t EventsEveryNs = 2'000'000;
++      for (;;) {
++        process_events();
++        const int64_t left = packet.presentDueNs - steady_ns();
++        if (left <= 2 * EventsEveryNs) {
++          break;
++        }
++        thread::sleep_until_ns(steady_ns() + EventsEveryNs, 0);
++      }
++      thread::sleep_until_ns(packet.presentDueNs);
++    }
+     for (const auto& request : packet.presents) {
+       present::submit(request);
++    }
++    if (packet.presentTag != 0) {
++      const size_t i = packet.presentTag % PresentDoneRing;
++      g_presentDoneNs[i].store(steady_ns(), std::memory_order_relaxed);
++      g_presentDoneTag[i].store(packet.presentTag, std::memory_order_release);
+     }
+     webgpu::gpu_prof::frame_end();
+     webgpu::gpu_prof::after_submit();
+@@ -751,3 +788,18 @@
+ 
+ const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
+ float aurora_get_fps() { return aurora::gfx::calculate_fps(); }
++
++// ffcc-pc patch 0069 (include/aurora/present_due.h)
++#include <aurora/present_due.h>
++void aurora_set_present_due(int64_t due_ns, uint64_t tag) {
++  aurora::gfx::g_nextPresentDueNs = due_ns;
++  aurora::gfx::g_nextPresentTag = tag;
++}
++int64_t aurora_present_done_ns(uint64_t tag) {
++  const size_t i = tag % aurora::gfx::PresentDoneRing;
++  if (tag == 0 || aurora::gfx::g_presentDoneTag[i].load(std::memory_order_acquire) != tag) {
++    return 0;
++  }
++  return aurora::gfx::g_presentDoneNs[i].load(std::memory_order_relaxed);
++}
++int64_t aurora_steady_ns(void) { return aurora::gfx::steady_ns(); }
+diff --git a/lib/thread.hpp b/lib/thread.hpp
+--- a/lib/thread.hpp
++++ b/lib/thread.hpp
+@@ -21,6 +21,10 @@
+ 
+ // Applies thread options to the current thread
+ void set_current(const Options& options) noexcept;
++
++// ffcc-pc patch 0069: sleep until steady_clock reads due_ns (ns since its epoch): a high-resolution timer for all but
++// the last spin_ns, which is spun (a plain sleep_for wakes up to a timer tick late; a high-resolution timer ~0.5-1 ms)
++void sleep_until_ns(int64_t due_ns, int64_t spin_ns = 1'500'000) noexcept;
+ 
+ class Thread {
+ public:
+diff --git a/lib/thread.cpp b/lib/thread.cpp
+--- a/lib/thread.cpp
++++ b/lib/thread.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <chrono>
+ #include <cstdint>
+ #include <fstream>
+ #include <mutex>
+@@ -295,4 +296,38 @@
+   }
+ }
+ 
++// ffcc-pc patch 0069 (thread.hpp)
++void sleep_until_ns(int64_t due_ns, int64_t spinNs) noexcept {
++  const auto now_ns = [] {
++    return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                    std::chrono::steady_clock::now().time_since_epoch())
++                                    .count());
++  };
++#ifdef _WIN32
++  thread_local HANDLE timer =
++      CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
++#endif
++  for (;;) {
++    const int64_t left = due_ns - now_ns();
++    if (left <= 0) {
++      return;
++    }
++    if (left > spinNs) {
++#ifdef _WIN32
++      if (timer) {
++        LARGE_INTEGER due;
++        due.QuadPart = -static_cast<LONGLONG>((left - spinNs) / 100);   // relative, 100 ns units
++        if (SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, 0)) {
++          WaitForSingleObject(timer, INFINITE);
++          continue;
++        }
++      }
++#endif
++      std::this_thread::sleep_for(std::chrono::nanoseconds{left - spinNs});
++    } else {
++      std::this_thread::yield();
++    }
++  }
++}
++
+ } // namespace aurora::thread

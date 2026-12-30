@@ -1,0 +1,74 @@
+ffcc-pc patch 0018: a TEV stage's indirect coordinate does not need an enabled texture map
+
+Why: the world map's sea (and its river) is a bump-lit map material (CMaterialMan::SetMaterial's
+bump branch, addtev_bump_st): TEV stages 1 and 2 only compute the bump offset, with the dynamic
+indirect matrices GX_ITM_S0 / GX_ITM_T0 on their texture coordinates (the binormal / tangent
+texgens) and a texture map ID with GX_TEX_DISABLE (m_bumpTexMapIds[1] | 0x100), and stage 3 adds
+them (add-previous) to the light map's normal-based coordinate. bp_tref turns a disabled map into
+GX_TEXMAP_NULL, and the shader generator required a texture map (hasBaseCoord) for the dynamic
+matrices and the base coordinate, so stages 1 and 2 contributed nothing: no bump, the sea a flat,
+smooth sheen where Dolphin draws a grainy, glinting sea. The hardware and Dolphin use the stage's
+texture coordinate whatever its map (VideoCommon/PixelShaderGen.cpp at the oracle pin 2609b:
+fixpoint_uv of the stage's texcoord for IndMtxId::S / T, the wraps and fb_addprev), scaled by
+the SU size the SDK sets from the disabled map too (__GXSetSUTexRegs masks the 0x100 flag off).
+Measured on the boss scenario's world map (row 2000, the sea at x 150-250, y 330-380): the
+pixels' mean distance from their 3x3 mean is 5.82 in Dolphin (5.82 in its twin run), 0.44 in
+the port without this patch, 5.35 with it (5.71 with patch 0014's ambient fix too; the
+picture's max 69.8 -> 6.4 with both, the route arrows being 0014's).
+
+What: in build_shader_source's TEV stage loop, hasBaseCoord needs only the stage's texture
+coordinate. And a stage takes the normalized-coordinate shortcut (useSimpleCoords) only when no
+later stage adds to its coordinate: t_TexCoord must then hold texels, the unit every other path
+writes (Dolphin keeps all in texels). Without that second part, which this patch's first part
+exposed to more stages, an effect over Hans in the boss fight (boss row 11663) drew grainy: max
+8.47 against 3.94. AURORA_GX_PLANT_IND_NEEDS_TEXMAP (include/aurora/gx_plant.h; the port:
+FFCC_PLANT=ind_needs_texmap) brings back upstream's behaviour: the planted control.
+
+
+
+diff --git a/include/aurora/gx_plant.h b/include/aurora/gx_plant.h
+--- a/include/aurora/gx_plant.h
++++ b/include/aurora/gx_plant.h
+@@ -16,6 +16,8 @@
+ #define AURORA_GX_PLANT_SPOT_CLAMP 0x1u
+ /* patch 0017: pixel centres at 1/2 (upstream), not the console's 7/12 */
+ #define AURORA_GX_PLANT_PIXEL_CENTER_HALF 0x2u
++/* patch 0018: a TEV stage's indirect coordinate needs an enabled texture map (upstream) */
++#define AURORA_GX_PLANT_IND_NEEDS_TEXMAP 0x4u
+ 
+ void aurora_set_gx_plant(unsigned int flags);
+ unsigned int aurora_get_gx_plant(void);
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -1338,7 +1338,13 @@
+     }
+     const bool hasBaseTexCoord = stage.texCoordId != GX_TEXCOORD_NULL;
+     const bool hasBaseTexture = stage.texMapId != GX_TEXMAP_NULL;
+-    const bool hasBaseCoord = hasBaseTexCoord && hasBaseTexture;
++    // ffcc-pc patch 0018: a stage's texture coordinate takes part in the indirect computation
++    // (dynamic S/T matrices, wrap, add-previous) whether or not its texture map is enabled: a
++    // texmap ID with GX_TEX_DISABLE (bp_tref: GX_TEXMAP_NULL) still names the coordinate, whose
++    // SU scale comes from the disabled map's size (__GXSetSUTexRegs masks the flag off). Dolphin's
++    // PixelShaderGen uses fixpoint_uv of the stage's texcoord unconditionally.
++    const bool dynCoordFix = (aurora_get_gx_plant() & AURORA_GX_PLANT_IND_NEEDS_TEXMAP) == 0;
++    const bool hasBaseCoord = hasBaseTexCoord && (hasBaseTexture || dynCoordFix);
+     std::string uvIn;
+     if (needsTevTexCoord) {
+       fragmentFnPre += fmt::format("\n    // TEV stage {} indirect", i);
+@@ -1421,7 +1427,14 @@
+       }
+ 
+       // Don't convert to/from texel space if we can avoid it
+-      const bool useSimpleCoords = stage.indTexMtxId == GX_ITM_OFF && !stage.indTexAddPrev;
++      // ffcc-pc patch 0018: not when a later stage adds to this one (add-previous): t_TexCoord
++      // must then hold texels, the unit every other path writes (Dolphin keeps all in texels)
++      bool laterAddPrev = false;
++      for (int j = i + 1; j < config.tevStageCount; ++j) {
++        laterAddPrev = laterAddPrev || config.tevStages[j].indTexAddPrev;
++      }
++      const bool useSimpleCoords =
++          stage.indTexMtxId == GX_ITM_OFF && !stage.indTexAddPrev && (!dynCoordFix || !laterAddPrev);
+ 
+       // Wrap base coord and combine with the indirect translation.
+       auto wrap_comp = [](GXIndTexWrap wrap, std::string&& coord) -> std::string {

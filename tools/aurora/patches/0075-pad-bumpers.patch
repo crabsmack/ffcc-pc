@@ -1,0 +1,61 @@
+ffcc-pc patch 0075: a pad's bumpers are the GameCube's L and R, and its Back button is Z
+
+Why: in multiplayer L and R turn the command list and Z is the GBA's Select, which opens its screen: on the right bumper it
+opened that screen each time a player reached for the next command. The triggers' full pull stays L and R too.
+GameCube controllers keep their own tables; a binding saved in input.json is kept.
+
+diff --git a/lib/input/legacy.cpp b/lib/input/legacy.cpp
+index ad51ad6..8f70ca7 100644
+--- a/lib/input/legacy.cpp
++++ b/lib/input/legacy.cpp
+@@ -26,7 +26,7 @@ constexpr std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsStandar
+     {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_X},
+     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_Y},
+     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
+-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
++    {SDL_GAMEPAD_BUTTON_BACK, PAD_TRIGGER_Z},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
+     {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
+@@ -41,7 +41,7 @@ constexpr std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsXBox360
+     {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_X},
+     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_Y},
+     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
+-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
++    {SDL_GAMEPAD_BUTTON_BACK, PAD_TRIGGER_Z},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
+     {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
+@@ -86,7 +86,7 @@ constexpr std::array<PADButtonMapping, PAD_BUTTON_COUNT> g_defaultButtonsProCon{
+     {SDL_GAMEPAD_BUTTON_WEST, PAD_BUTTON_Y},
+     {SDL_GAMEPAD_BUTTON_NORTH, PAD_BUTTON_X},
+     {SDL_GAMEPAD_BUTTON_START, PAD_BUTTON_START},
+-    {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_TRIGGER_Z},
++    {SDL_GAMEPAD_BUTTON_BACK, PAD_TRIGGER_Z},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_L},
+     {PAD_NATIVE_BUTTON_INVALID, PAD_TRIGGER_R},
+     {SDL_GAMEPAD_BUTTON_DPAD_UP, PAD_BUTTON_UP},
+@@ -300,6 +300,23 @@ std::vector<Binding> default_pad_bindings(input::SourceId source) {
+   }
+ 
+   const auto& c = controls();
++  // ffcc-pc patch 0075: the bumpers are the GameCube's L and R, beside the triggers' full pull (which a digital binding
++  // would otherwise switch off)
++  if (p.settings.emulateTriggers) {
++    for (const bool left : {true, false}) {
++      const auto digital = left ? c.l : c.r;
++      result.push_back({.input = {.control = PhysicalInput::GamepadButton{left ? SDL_GAMEPAD_BUTTON_LEFT_SHOULDER
++                                                                               : SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER}},
++                        .target = digital});
++      Binding pull{.input = {.control = PhysicalInput::GamepadAxis{left ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER
++                                                                        : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER,
++                                                                   Direction::Positive}},
++                   .target = digital};
++      pull.threshold = left ? p.settings.leftTriggerThreshold : p.settings.rightTriggerThreshold;
++      result.push_back(std::move(pull));
++    }
++  }
++
+   const SDL_GamepadButton extended[]{
+       SDL_GAMEPAD_BUTTON_BACK,
+       SDL_GAMEPAD_BUTTON_GUIDE,

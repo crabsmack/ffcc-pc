@@ -1,0 +1,234 @@
+--- a/include/recomp_net/transport.h
++++ b/include/recomp_net/transport.h
+@@ -15,6 +15,19 @@
+     RNET_TRANSPORT_ICE_HUB = 3
+ } RNetTransportMode;
+ 
++/* ffcc-pc patch 0010 (receive diagnostics): a process-wide observer told, as one
++ * line of text each, what a LAN / LAN-hub transport receives that a failed
++ * session would want explained afterwards: the first datagram from each new
++ * source address, a seat's address as the hub learns or changes it, and every
++ * datagram refused and why (from an address that is not the peer's; not this
++ * protocol or another game's magic; another session id; a HELLO with another
++ * seat count or wire version). Each (address, kind) pair is told once; after
++ * 64 pairs only a count is kept (rnet_rx_diag_counts). NULL turns it off. */
++typedef void (*RNetRxDiagFn)(const char *line, void *ctx);
++void rnet_set_rx_diag(RNetRxDiagFn fn, void *ctx);
++/* datagrams received (any source), refused, and distinct source addresses (up to 64 told), since the process started */
++void rnet_rx_diag_counts(unsigned *received, unsigned *refused, unsigned *sources);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -588,10 +588,16 @@
+     case RNET_PKT_HELLO:
+         if (pkt->slot_count != s->cfg.slot_count)
+         {
++            rnet_rx_diag_note(s->transport.last_src_known ? &s->transport.last_src : NULL, RNET_RXD_SEATS,
++                              "refused: a HELLO for %u players from seat %u; this session has %u",
++                              (unsigned)pkt->slot_count, (unsigned)pkt->local_slot, (unsigned)s->cfg.slot_count);
+             break;
+         }
+         if (pkt->wire_version != RNET_WIRE_VERSION)
+         {
++            rnet_rx_diag_note(s->transport.last_src_known ? &s->transport.last_src : NULL, RNET_RXD_WIRE,
++                              "refused: seat %u speaks wire version %u, this build %u (another build of the game)",
++                              (unsigned)pkt->local_slot, (unsigned)pkt->wire_version, (unsigned)RNET_WIRE_VERSION);
+             /* A different wire (e.g. the 7-byte seal row) would misparse
+              * mid-match: never link with it. */
+             if (s->peer_wire_version_mismatch == 0)
+@@ -1023,8 +1029,26 @@
+         {
+             break;
+         }
+-        if (rnet_proto_decode(buf, (size_t)n, s->cfg.protocol_magic, &pkt) == 0 &&
+-            pkt.session_id == s->cfg.session_id)
++        int dec = rnet_proto_decode(buf, (size_t)n, s->cfg.protocol_magic, &pkt);
++        if (dec != 0)
++        {
++            /* ffcc-pc 0010: say what was refused (another program, game or magic) */
++            char head[13];
++            int k;
++            for (k = 0; k < 12 && k < n; ++k)
++                head[k] = (buf[k] >= 0x20 && buf[k] < 0x7f) ? (char)buf[k] : '.';
++            head[k] = 0;
++            rnet_rx_diag_note(s->transport.last_src_known ? &s->transport.last_src : NULL, RNET_RXD_UNDECODABLE,
++                              "refused: not this game's netplay protocol (%d bytes, begins \"%s\")", n, head);
++        }
++        else if (pkt.session_id != s->cfg.session_id)
++        {
++            rnet_rx_diag_note(s->transport.last_src_known ? &s->transport.last_src : NULL, RNET_RXD_SESSION,
++                              "refused: session id %u, this session's %u (another session, or a game started from "
++                              "another join code)",
++                              (unsigned)pkt.session_id, (unsigned)s->cfg.session_id);
++        }
++        if (dec == 0 && pkt.session_id == s->cfg.session_id)
+         {
+             int from = packet_sender_slot(&pkt);
+             rnet_transport_accept_pending_peer(&s->transport);
+--- a/src/transport/rnet_transport.c
++++ b/src/transport/rnet_transport.c
+@@ -2,10 +2,90 @@
+ 
+ #include "protocol/rnet_protocol.h"
+ 
++#include <stdarg.h>
++#include <stdio.h>
+ #include <string.h>
+ 
+ #define RNET_HUB_MIN_PACKET 14 /* magic(4)+type(2)+session(4)+checksum(4) */
+ #define RNET_HUB_HEADER_LEN 10
++
++/* ---- ffcc-pc 0010: receive diagnostics (recomp_net/transport.h) ---- */
++#define RNET_RXD_MAX 64
++static RNetRxDiagFn g_rxd_fn;
++static void *g_rxd_ctx;
++static struct
++{
++    rnet_u32 ip;  /* network order, as in sin_addr */
++    rnet_u16 port; /* network order */
++    int kind;
++} g_rxd_told[RNET_RXD_MAX];
++static int g_rxd_n;
++static unsigned g_rxd_received, g_rxd_refused, g_rxd_sources;
++
++void rnet_set_rx_diag(RNetRxDiagFn fn, void *ctx)
++{
++    g_rxd_fn = fn;
++    g_rxd_ctx = ctx;
++}
++
++void rnet_rx_diag_counts(unsigned *received, unsigned *refused, unsigned *sources)
++{
++    if (received) *received = g_rxd_received;
++    if (refused) *refused = g_rxd_refused;
++    if (sources) *sources = g_rxd_sources;
++}
++
++void rnet_rx_diag_note(const struct sockaddr_in *src, int kind, const char *fmt, ...)
++{
++    char line[320];
++    int i, n = 0;
++    va_list ap;
++
++    if (kind != RNET_RXD_FIRST && kind != RNET_RXD_HUB_SEAT)
++        g_rxd_refused++;
++    for (i = 0; i < g_rxd_n; ++i)
++    {
++        if (src != NULL && g_rxd_told[i].ip == (rnet_u32)src->sin_addr.s_addr &&
++            g_rxd_told[i].port == (rnet_u16)src->sin_port && g_rxd_told[i].kind == kind)
++        {
++            return;
++        }
++    }
++    if (g_rxd_n >= RNET_RXD_MAX)
++    {
++        return;
++    }
++    if (kind == RNET_RXD_FIRST)
++        g_rxd_sources++; /* a new address (while the table has room) */
++    if (src != NULL)
++    {
++        g_rxd_told[g_rxd_n].ip = (rnet_u32)src->sin_addr.s_addr;
++        g_rxd_told[g_rxd_n].port = (rnet_u16)src->sin_port;
++        g_rxd_told[g_rxd_n].kind = kind;
++        g_rxd_n++;
++    }
++    if (g_rxd_fn == NULL)
++    {
++        return;
++    }
++    if (src != NULL)
++    {
++        const unsigned char *a = (const unsigned char *)&src->sin_addr.s_addr;
++        const unsigned char *p = (const unsigned char *)&src->sin_port;
++        n = snprintf(line, sizeof(line), "%u.%u.%u.%u:%u ", a[0], a[1], a[2], a[3], (unsigned)(p[0] << 8 | p[1]));
++        if (n < 0 || n >= (int)sizeof(line)) n = 0;
++    }
++    va_start(ap, fmt);
++    vsnprintf(line + n, sizeof(line) - (size_t)n, fmt, ap);
++    va_end(ap);
++    g_rxd_fn(line, g_rxd_ctx);
++}
++
++static void rxd_received(const struct sockaddr_in *src, int n)
++{
++    g_rxd_received++;
++    rnet_rx_diag_note(src, RNET_RXD_FIRST, "first datagram from this address (%d bytes)", n);
++}
+ 
+ void rnet_transport_init(RNetTransport *t)
+ {
+@@ -206,6 +286,9 @@
+     {
+         if (slot >= 0 && slot < RNET_MAX_SLOTS)
+         {
++            if (!t->hub_slot_known[slot] || !sockaddr_equal(&t->hub_slot_addr[slot], src))
++                rnet_rx_diag_note(src, RNET_RXD_HUB_SEAT, "hub: seat %d %s this address", slot,
++                                  t->hub_slot_known[slot] ? "moved to" : "is at");
+             t->hub_slot_addr[slot] = *src;
+             t->hub_slot_known[slot] = 1;
+             t->peer_known = 1;
+@@ -349,6 +432,7 @@
+             {
+                 return would_block ? 0 : -1;
+             }
++            rxd_received(&src, n);
+             if (t->hub_mode)
+             {
+                 hub_learn_and_forward(t, buf, n, &src);
+@@ -361,6 +445,13 @@
+                 *out_src = src;
+                 *out_have_src = 1;
+                 return n;
++            }
++            {
++                const unsigned char *a = (const unsigned char *)&t->peer.sin_addr.s_addr;
++                const unsigned char *p = (const unsigned char *)&t->peer.sin_port;
++                rnet_rx_diag_note(&src, RNET_RXD_NOT_PEER,
++                                  "refused: not from this session's peer %u.%u.%u.%u:%u (%d bytes)", a[0], a[1], a[2],
++                                  a[3], (unsigned)(p[0] << 8 | p[1]), n);
+             }
+         }
+     }
+@@ -426,6 +517,11 @@
+ static void transport_note_peer(RNetTransport *t, const struct sockaddr_in *src,
+                                 int have_src)
+ {
++    t->last_src_known = have_src;
++    if (have_src)
++    {
++        t->last_src = *src;
++    }
+     if (!have_src || t->hub_mode)
+     {
+         return;
+--- a/src/transport/rnet_transport.h
++++ b/src/transport/rnet_transport.h
+@@ -41,6 +41,24 @@
+      * before the process has finished reading its own configuration. */
+     RNetNetSim *netsim;
+     int netsim_probed;
++    /* ffcc-pc 0010: the source of the datagram rnet_transport_recv returned
++     * last (LAN modes), for the session's receive diagnostics */
++    struct sockaddr_in last_src;
++    int last_src_known;
++};
++
++/* ffcc-pc 0010: one diagnostic line about `src` of kind `kind` (told once per
++ * address and kind; src NULL = no address) */
++void rnet_rx_diag_note(const struct sockaddr_in *src, int kind, const char *fmt, ...);
++enum
++{
++    RNET_RXD_FIRST = 1,     /* the first datagram from an address */
++    RNET_RXD_NOT_PEER,      /* LAN: not from the peer's address */
++    RNET_RXD_UNDECODABLE,   /* not this protocol / magic */
++    RNET_RXD_SESSION,       /* another session id */
++    RNET_RXD_SEATS,         /* HELLO with another seat count */
++    RNET_RXD_WIRE,          /* HELLO with another wire version */
++    RNET_RXD_HUB_SEAT       /* the hub learned (or moved) a seat's address */
+ };
+ 
+ void rnet_transport_init(RNetTransport *t);

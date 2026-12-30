@@ -1,0 +1,50 @@
+ffcc-pc patch 0005: push_uniform reuses the last range when the bytes are equal
+
+Why: the game's CChara::makeFurTex (at load time, before the first frame) draws 8 layers of 16,384
+hairs, each as a GX_LINESTRIP then a GX_POINTS of 5 vertices: 262,144 draws between two retraces.
+Each primitive-type change rebuilds Aurora's pipeline, which marks the uniform dirty, so every draw
+pushed a 256-byte-aligned copy of the same uniform, and the frame's fixed 24 MiB uniform buffer
+overflowed inside the first layer: abort() in push() (recording.cpp, buffer not owned), measured in
+the P1 boot. The port also ends the Aurora frame after each layer's EFB copy
+(port_gx_split_frame) for the vertex buffer.
+
+What: in push_uniform, if the frame packet and frame id are the ones of the previous push and the
+new bytes equal the bytes of the previous push, return that range. Otherwise push as before. The
+previous push's bytes are kept in a host copy: the frame's uniform buffer is a mapped staging
+buffer (write-combined upload memory), and reading it back is ~23 MB/s on D3D12 (the
+sampling profiler FFCC_SAMPLE: this compare was 83% of the GX thread's time in the dungeon
+replay, 12.7 ms a frame, and all of the 10 s boot stall: 8 x 1.1 s fur-texture frames).
+
+
+
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1497,7 +1497,26 @@
+   if (!check_recording("push_uniform")) {
+     return {};
+   }
+-  return push(current_frame_packet().uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
++  // ffcc-pc patch 0005: a uniform equal to the one pushed last in this frame reuses its range.
++  // A pipeline change marks the uniform dirty even when its bytes are unchanged, so alternating
++  // primitive types (GX_LINESTRIP / GX_POINTS per hair in a fur texture) pushed one aligned copy
++  // per draw and filled the frame's fixed uniform buffer (abort in push()). The compare reads a
++  // host copy of the last push, never the mapped staging buffer (write-combined: slow to read).
++  auto& frame = current_frame_packet();
++  thread_local uint64_t lastFrameId = UINT64_MAX;
++  thread_local const FramePacket* lastPacket = nullptr;
++  thread_local Range last{};
++  thread_local std::vector<uint8_t> lastBytes;
++  if (lastPacket == &frame && lastFrameId == frame.frameId && length != 0 && last.size == length &&
++      static_cast<size_t>(last.offset) + length <= frame.uniforms.size() && lastBytes.size() == length &&
++      std::memcmp(lastBytes.data(), data, length) == 0) {
++    return last;
++  }
++  last = push(frame.uniforms, data, length, resources().limits.minUniformBufferOffsetAlignment);
++  lastBytes.assign(data, data + length);
++  lastPacket = &frame;
++  lastFrameId = frame.frameId;
++  return last;
+ }
+ 
+ Range push_storage(const uint8_t* data, size_t length) {

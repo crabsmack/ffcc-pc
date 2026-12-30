@@ -1,0 +1,777 @@
+ffcc-pc patch 0028: an observer asks the hub's host for the input rows it is missing; its window is an observer's
+
+Why (ffcc-pc; 2026-12-18): a spectator in the planted session stopped at its
+tick 15 for the rest of the session ("WIRE_HOLE slot=0 sim=15 need=15 ... first_present=16", 91 times). A seat sends
+its rows from the lowest of the seats' acks (3+ seats) or from its one peer's ack (2 seats); an observer acks nothing
+and is counted in neither, and it sent no request, so a row it lost once every seat had it was never sent again.
+How it lost the row on a 0 % loss link (measured with the diagnostic below): an observer took a seat's row only up to
+a seat's live window (its sim + D + redundancy + 8: 13 rows past its sim at D 2); held at its boot digest gate at
+sim 1 (337 ms measured, 359 ms in the failed run) while the seats ran on, it refused rows 15-18 of every seat, and a
+row refused after the seats' re-send windows had moved on never came again.
+
+What:
+- an observer that waits on a row of a seat asks the hub's host for that seat's rows (RNET_PKT_INPUT_REQ: per seat,
+  the first tick and the run of rows missing from there, up to 64): at once when the seat has been seen sending past
+  it (in any of its INPUT, the window's refusals included), after RNET_OBS_REQ_TAIL_MS (250 ms) otherwise; every
+  50 ms, or, while no seat was seen past the row, doubling to 1 s as requests bring nothing (the seats paused); never
+  once the host has sent BYE. RNET_OBS_REQUEST=0: no requests (the control);
+- the host (any seat that plays; in practice the hub's: an observer's packets reach no one else) answers from its own
+  rows, every seat's (it plays them), 21 rows to an INPUT packet, to that observer alone (rnet_transport_send_to_slot),
+  its ack_tick RNET_INPUT_ANSWER_ACK, leaving out a seat's row it took in the last 100 ms (the hub relayed that copy
+  to the observer as it took it: still on its way); the hub never relays a request. Players' traffic is unchanged: a
+  seat sends nothing new, and a host sends an observer an answer only when asked;
+- an observer's live window reaches RNET_OBS_WINDOW_AHEAD (96) rows past its sim, not a seat's 13: it samples
+  nothing, and one that fell behind takes what the seats send. Measured without it: a 2-seat spectator 70 ticks
+  behind unpaced seats refused 77,140 copies, caught up 21 rows a request, slower than the seats ran, fell out of the
+  host's 128-row ring and stalled at tick 1474 of 4195;
+- said: an observer's refusal of a row outside its window (one line per row, up to 256), each request (up to 64, then
+  every 256th), each answer at the host (up to 64); counted in rnet_session_observer_rows;
+- the plant RNET_OBS_DROP_ROWS=S:T[,S:T] (validation only, up to 4): the observer refuses every copy of seat S's row T
+  until it has seen seat S's rows reach T + RNET_OBS_DROP_PAST (70, past every sender's re-send reach of 64), so on
+  every run the row is lost after the windows moved on; a copy in a seat's own bundle after that is counted (the
+  plant did not take);
+- the driver's commit-hold plant (patch 0027) gains COMMIT_HOLD_BOOT=1: tick 0's commit held too (its first version,
+  which lost a row this way; the measurement's).
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+index 2148624..8972db9 100644
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -582,6 +582,38 @@ rnet_u32 rnet_session_observers_seen(const RNetSession *s);
+ /* ... and, on, the observers seen are receivers of the authority's SRAM transfers (the card): their ACKs are awaited
+  * and what they lost is sent again (off by default: a host that doesn't expect spectators never waits on one). */
+ void rnet_session_set_observer_receivers(RNetSession *s, int on);
++/* ffcc-pc patch 0028: an observer's lost input rows. Seats re-send a row while some seat's ack says it is missing
++ * (3+ seats) or the one peer's ack does (2); an observer acks nothing, so a row it missed once every seat had it was
++ * never sent again, and the observer waited for it for ever (WIRE_HOLE). Now an observer that waits on a row its
++ * seat has already sent past (or on any row for 250 ms) asks the hub's host for the seats' rows from there
++ * (RNET_PKT_INPUT_REQ, up to 64 rows a seat; every 50 ms, or while no seat was seen past the row doubling to 1 s as
++ * asks bring nothing); the host answers from its own rows (every seat's: it plays them; its ring holds 128), to that
++ * observer alone. And an observer's live window reaches 96 rows past its sim, not its delay's few: one that falls
++ * behind (held at its start, or after a lost row) takes what the seats send instead of refusing it. Players' traffic
++ * is unchanged: the hub relays no request, and a host sends an answer only when asked. RNET_OBS_REQUEST=0: no
++ * requests (the control).
++ * The plant RNET_OBS_DROP_ROWS=S:T[,S:T...] (validation only, at most 4): the observer refuses every copy of seat
++ * S's row T until it has seen seat S's rows reach T + RNET_OBS_DROP_PAST (70: past every sender's re-send reach, 64),
++ * then takes what comes. */
++#define RNET_OBS_DROP_PAST 70u
++typedef struct RNetObsRowStats
++{
++    /* an observer */
++    rnet_u32 window_drops;       /* row copies refused as outside its window (ahead of what it may hold) */
++    rnet_u32 requests;           /* requests sent */
++    rnet_u32 answer_rows;        /* rows it took from the host's answers */
++    rnet_u32 plant_dropped;      /* the plant's refused copies */
++    rnet_u32 plant_released;     /* planted rows released (their seat's rows seen RNET_OBS_DROP_PAST past them) */
++    rnet_u32 plant_late_copies;  /* copies of a released planted row in a seat's own bundles (not an answer) */
++    rnet_u32 plant_recovered;    /* released planted rows that reached the ring */
++    rnet_u32 plant_n;            /* rows planted */
++    /* a hub's host */
++    rnet_u32 answers;            /* answer packets it sent (up to 21 rows of one seat each) */
++    rnet_u32 requests_seen;      /* requests it read */
++    rnet_u32 rows_sent;          /* rows it sent in answers */
++    rnet_u32 rows_unavailable;   /* requests whose first row it didn't hold (not yet played, or gone from its ring) */
++} RNetObsRowStats;
++void rnet_session_observer_rows(const RNetSession *s, RNetObsRowStats *out);
+ 
+ int rnet_session_send_rb_resolved(RNetSession *s, rnet_u32 resolved_through);
+ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through);
+diff --git a/src/protocol/rnet_protocol.c b/src/protocol/rnet_protocol.c
+index 33711f1..7c6e352 100644
+--- a/src/protocol/rnet_protocol.c
++++ b/src/protocol/rnet_protocol.c
+@@ -629,6 +629,33 @@ int rnet_proto_encode_rb_resolved(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet
+     return finish_packet(out, c, cap);
+ }
+ 
++/* ffcc-pc patch 0028: an observer's request for the rows it is missing (see RNET_PKT_INPUT_REQ) */
++int rnet_proto_encode_input_req(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
++                                rnet_u16 input_epoch, rnet_u8 n, const rnet_u8 *slots, const rnet_u32 *from,
++                                const rnet_u8 *count)
++{
++    rnet_u8 *c = out;
++    rnet_u8 i;
++    if (n == 0 || n > RNET_INPUT_REQ_MAX || slots == NULL || from == NULL || count == NULL ||
++        cap < (size_t)(10 + 4 + 6 * n + 4))
++    {
++        return -1;
++    }
++    write_u32(&c, magic);
++    write_u16(&c, RNET_PKT_INPUT_REQ);
++    write_u32(&c, session_id);
++    *c++ = local_slot;   /* body[0]: the hub learns the observer's address from it, as from any packet */
++    *c++ = n;
++    write_u16(&c, input_epoch);
++    for (i = 0; i < n; ++i)
++    {
++        *c++ = slots[i];
++        *c++ = count[i];
++        write_u32(&c, from[i]);
++    }
++    return finish_packet(out, c, cap);
++}
++
+ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RNetDecodedPacket *out)
+ {
+     const rnet_u8 *c;
+@@ -984,6 +1011,28 @@ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RN
+         (void)*c++;
+         out->rb_resolved_through = read_u32(&c);
+         break;
++    case RNET_PKT_INPUT_REQ:   /* ffcc-pc patch 0028 */
++    {
++        rnet_u8 k;
++        if ((size_t)(end - c) < 4)
++        {
++            return -1;
++        }
++        out->local_slot = *c++;
++        out->req_n = *c++;
++        out->input_epoch = read_u16(&c);
++        if (out->req_n == 0 || out->req_n > RNET_INPUT_REQ_MAX || (size_t)(end - c) != (size_t)out->req_n * 6u)
++        {
++            return -1;
++        }
++        for (k = 0; k < out->req_n; ++k)
++        {
++            out->req_slot[k] = *c++;
++            out->req_count[k] = *c++;
++            out->req_from[k] = read_u32(&c);
++        }
++        break;
++    }
+     default:
+         return -1;
+     }
+diff --git a/src/protocol/rnet_protocol.h b/src/protocol/rnet_protocol.h
+index f668da8..d83bdca 100644
+--- a/src/protocol/rnet_protocol.h
++++ b/src/protocol/rnet_protocol.h
+@@ -51,6 +51,12 @@ extern "C" {
+  * than silently truncated -- two different sets can share a prefix. */
+ #define RNET_PKT_MODSET 26      /* host->peer: canonical effective mod set */
+ #define RNET_PKT_MODSET_ACK 27  /* peer->host: can/cannot honour it, and why */
++/* ffcc-pc patch 0028: an observer -> the hub's host: the input rows it is missing, per seat (a first tick and how
++ * many it can take). The host answers with an INPUT packet per seat, sent to that observer alone, its ack_tick
++ * RNET_INPUT_ANSWER_ACK (an answer, not a seat's bundle). The hub never relays a request. */
++#define RNET_PKT_INPUT_REQ 28
++#define RNET_INPUT_REQ_MAX 8u
++#define RNET_INPUT_ANSWER_ACK 0xffffffffu
+ 
+ #define RNET_MODSET_TEXT_MAX 1024u
+ #define RNET_MODSET_REASON_MAX 96u
+@@ -199,6 +205,10 @@ int rnet_proto_encode_modset_ack(rnet_u8 *out, size_t cap, rnet_u32 magic,
+                                  rnet_u8 status, const char *reason);
+ int rnet_proto_encode_rb_resolved(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id,
+                                   rnet_u8 local_slot, rnet_u32 resolved_through);
++/* ffcc-pc patch 0028: n (1..RNET_INPUT_REQ_MAX) entries of (seat, first tick, rows wanted) */
++int rnet_proto_encode_input_req(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
++                                rnet_u16 input_epoch, rnet_u8 n, const rnet_u8 *slots, const rnet_u32 *from,
++                                const rnet_u8 *count);
+ 
+ typedef struct RNetDecodedPacket
+ {
+@@ -265,6 +275,11 @@ typedef struct RNetDecodedPacket
+     rnet_u16 sio_send;
+     rnet_u8 sio_confirm; /* Confirm IRQ watermark (pad lo byte) */
+     rnet_u8 sio_vblank;  /* local VBlank mod 256 (pad hi byte) */
++    /* INPUT_REQ (ffcc-pc patch 0028) */
++    rnet_u8 req_n;
++    rnet_u8 req_slot[RNET_INPUT_REQ_MAX];
++    rnet_u32 req_from[RNET_INPUT_REQ_MAX];
++    rnet_u8 req_count[RNET_INPUT_REQ_MAX];
+ } RNetDecodedPacket;
+ 
+ /* Add a generation trailer to rollback control packets. */
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index e0f5e2c..ae4834e 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -472,6 +472,7 @@ struct RNetRbDriver {
+      * held N ms before it goes into its chain, as a slow relay would deliver it (validation only) */
+ #define RB_COMMIT_HOLD 4096
+     int      commit_hold_ms;
++    int      commit_hold_boot;   /* patch 0028: tick 0's held too */
+     uint32_t hold_tick[RB_COMMIT_HOLD], hold_hash[RB_COMMIT_HOLD], hold_at[RB_COMMIT_HOLD];
+     uint8_t  hold_slot[RB_COMMIT_HOLD];
+     int      hold_head, hold_count;
+@@ -1937,6 +1938,10 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+     if (d->commit_hold_ms)
+         rb_log_raw(d, "rbe: COMMIT_HOLD_MS -- every peer FRAME_COMMIT read is held %d ms before it enters the "
+                       "chain (validation only)\n", d->commit_hold_ms);
++    d->commit_hold_boot = rb_env_int(d, "COMMIT_HOLD_BOOT", 0, 0, 1);   /* patch 0028 */
++    if (d->commit_hold_ms && d->commit_hold_boot)
++        rb_log_raw(d, "rbe: COMMIT_HOLD_BOOT -- tick 0's commit held too (the boot digest gate waits; validation "
++                      "only)\n");
+     if (!d->boot_commit_request)
+         rb_log_raw(d, "rbe: BOOT_COMMIT_REQUEST=0 -- two seats never ask for a lost commit "
+                       "(upstream; validation only)\n");
+@@ -3602,7 +3607,9 @@ static void rb_commit_in(RNetRbDriver *d, int slot, uint32_t tick, uint32_t hash
+ {
+     /* tick 0's commit is the boot digest gate's, never held: held, it kept an observer at tick 0 for 360 ms while the
+      * seats ran on, and one such observer then waited for ever on a row it had missed */
+-    if (d->commit_hold_ms <= 0 || tick == 0u) {
++    /* ffcc-pc patch 0028: COMMIT_HOLD_BOOT=1 holds tick 0's too (the plant's first version: the boot hold that lost
++     * an observer a row, measured with it) */
++    if (d->commit_hold_ms <= 0 || (tick == 0u && !d->commit_hold_boot)) {
+         rb_commit_note(d, slot, tick, hash);
+         return;
+     }
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+index cac6245..3241099 100644
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -20,6 +20,14 @@ rnet_u32 rnet_checksum(const void *data, size_t len)
+     return rnet_proto_checksum((const rnet_u8 *)data, len);
+ }
+ 
++/* ffcc-pc patch 0028: an observer's row requests (see rnet_session_observer_rows) */
++#define RNET_OBS_REQ_EVERY_MS 50u      /* the spacing of requests while rows come of them */
++#define RNET_OBS_REQ_EVERY_MAX_MS 1000u /* ... doubling to this while they bring nothing */
++#define RNET_OBS_REQ_TAIL_MS 250u      /* a wait on a row no seat has been seen sending past, before asking */
++#define RNET_OBS_WINDOW_AHEAD 96u      /* an observer takes rows this far past its sim (the ring holds 128) */
++#define RNET_OBS_ANSWER_MAX 64u        /* the most rows of one seat one request asks for (in up to 4 packets) */
++#define RNET_OBS_ANSWER_MIN_AGE_MS 100u /* a seat's row the hub took more recently is still on its way to the observer */
++
+ typedef enum RNetSessionPhase
+ {
+     RNET_PHASE_IDLE = 0,
+@@ -309,6 +317,33 @@ struct RNetSession
+     rnet_u32 observers_late;
+     rnet_u32 observers_seen;   /* every observer that sent READY to the authority */
+     int observer_receivers;    /* the authority's state transfers expect the observers seen too */
++    /* ffcc-pc patch 0028: an observer asks the hub's host for the rows it is missing; the host answers from its rings.
++     * obs_seen_tip: the highest row of each seat seen in any INPUT (its window or not); obs_need / _since: the tick
++     * the observer waits on and since when; obs_req_*: the last request and the spacing now (doubled while requests
++     * bring nothing, back to the base when one brings rows); obs_drop_logged: the last row each seat had a window
++     * drop line for. The plant (RNET_OBS_DROP_ROWS): rows the observer refuses until their seat's rows are seen
++     * RNET_OBS_DROP_PAST past them (every sender's re-send window has moved on). */
++    int obs_req_on;
++    rnet_u32 obs_seen_tip[RNET_MAX_SLOTS];
++    rnet_u8 obs_seen_valid[RNET_MAX_SLOTS];
++    rnet_u32 obs_need;
++    rnet_u64 obs_missing_since_ms;
++    rnet_u64 obs_req_last_ms;
++    rnet_u32 obs_req_every_ms;
++    rnet_u32 obs_rows_at_last_req;
++    rnet_u32 obs_drop_logged[RNET_MAX_SLOTS];
++    rnet_u8 obs_drop_logged_valid[RNET_MAX_SLOTS];
++    rnet_u32 obs_drop_lines;
++    rnet_u32 obs_req_lines;
++    rnet_u32 obs_answer_lines;
++    struct {
++        rnet_u8 slot;
++        rnet_u32 tick;
++        int released;
++        int recovered;
++    } obs_plant[4];
++    int obs_plant_n;
++    RNetObsRowStats obs;
+     int rb_ctrl_cap;           /* the episode-control queues' capacity (RNET_RB_CTRL_QUEUE, or the env's lower) */
+     /* ffcc-pc patch 0024: the queues' counters (rnet_session_rb_ctrl_stats): datagrams queued and refused by kind
+      * (RNET_RB_CTRL_SYNC.. order), and the most any queue held at once (and its kind) */
+@@ -503,6 +538,11 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+     }
+     lo = (s->sim_tick > slop) ? (s->sim_tick - slop) : 0u;
+     hi = tip + slop;
++    /* ffcc-pc patch 0028: an observer samples nothing, so its window is not its delay's: it takes the seats' rows up to
++     * RNET_OBS_WINDOW_AHEAD past its sim (inside the 128-row ring with lo's slop), so one behind the seats (held at its
++     * start, or after a lost row) catches up on what they send instead of refusing it (measured) */
++    if (s->is_observer)
++        hi = s->sim_tick + RNET_OBS_WINDOW_AHEAD;
+     if (tick >= lo && tick <= hi)
+     {
+         return 1;
+@@ -526,25 +566,56 @@ static int remote_tick_in_live_window(const RNetSession *s, rnet_u8 slot, rnet_u
+     return 0;
+ }
+ 
+-static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame *frame)
++/* ffcc-pc patch 0028: the last row the live window takes (above it: ahead of what this party may hold) */
++static rnet_u32 live_window_hi(const RNetSession *s)
++{
++    rnet_u32 slop = (rnet_u32)s->cfg.bundle_redundancy + 8u;
++    if (slop < 8u)
++    {
++        slop = 8u;
++    }
++    if (s->is_observer)
++        return s->sim_tick + RNET_OBS_WINDOW_AHEAD;
++    return rnet_wire_tick_from_sim(s->sim_tick, s->delay) + slop;
++}
++
++/* Returns 1 when the row was stored (ffcc-pc patch 0028; it was void). */
++static int store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame *frame)
+ {
+     RNetInputSample sample;
+     RNetInputSample existing;
+     if ((s == NULL) || (frame == NULL) || (slot >= s->cfg.slot_count) || (slot == s->cfg.local_slot))
+     {
+-        return;
++        return 0;
+     }
+     /* Drop previous-epoch residue after hard_resync (sim_tick→0). Those ticks
+      * share ring slots with the new tip via tick%HISTORY and first-wins would
+      * otherwise keep remotes_ready_for_sim failing until the peer stops. */
+     if (!remote_tick_in_live_window(s, slot, frame->tick))
+     {
+-        return;
++        /* ffcc-pc patch 0028: said, on an observer: a row it refused here comes again only while a seat still
++         * re-sends it, and no seat counts an observer. One line per row, the
++         * first copy (up to 256 lines), every copy counted. */
++        if (s->is_observer && s->phase == RNET_PHASE_RUNNING && frame->tick > live_window_hi(s))
++        {
++            s->obs.window_drops++;
++            if (s->phase == RNET_PHASE_RUNNING &&
++                (!s->obs_drop_logged_valid[slot] || frame->tick > s->obs_drop_logged[slot]) && s->obs_drop_lines < 256u)
++            {
++                s->obs_drop_logged[slot] = frame->tick;
++                s->obs_drop_logged_valid[slot] = 1;
++                s->obs_drop_lines++;
++                fprintf(stderr, "recomp-net: observer refuses seat %u's row %u: outside its window (sim %u, "
++                                "takes rows to %u)\n",
++                        (unsigned)slot, (unsigned)frame->tick, (unsigned)s->sim_tick, (unsigned)live_window_hi(s));
++            }
++        }
++        return 0;
+     }
+     /* First-wins: later retransmits must not overwrite a latched wire row. */
+     if (rnet_ring_get(&s->remote_rings[slot], frame->tick, &existing))
+     {
+-        return;
++        return 0;
+     }
+     memset(&sample, 0, sizeof(sample));
+     sample.tick = frame->tick;
+@@ -572,6 +643,221 @@ static void store_remote_frame(RNetSession *s, rnet_u8 slot, const RNetWireFrame
+         s->remote_arr_tick[slot][idx] = frame->tick;
+         s->remote_arr_ms[slot][idx] = now ? now : 1u;
+     }
++    return 1;
++}
++
++/* ffcc-pc patch 0028: the plant RNET_OBS_DROP_ROWS on an observer's INPUT. Returns 1 when this copy is refused. A
++ * planted row is refused until a packet of its seat carries a row RNET_OBS_DROP_PAST past it (then no sender's
++ * re-send window holds it any more); from then on a copy in a seat's own bundle (not an answer) is counted as late:
++ * the plant did not take. */
++static int observer_plant_refuses(RNetSession *s, const RNetDecodedPacket *pkt, const RNetWireFrame *frame,
++                                  int answer)
++{
++    int k;
++    for (k = 0; k < s->obs_plant_n; ++k)
++    {
++        if (s->obs_plant[k].slot != pkt->local_slot || s->obs_plant[k].tick != frame->tick)
++            continue;
++        if (!s->obs_plant[k].released)
++        {
++            s->obs.plant_dropped++;
++            return 1;
++        }
++        if (!answer)
++            s->obs.plant_late_copies++;
++    }
++    return 0;
++}
++
++static void observer_plant_release(RNetSession *s, const RNetDecodedPacket *pkt, rnet_u32 tip)
++{
++    int k;
++    for (k = 0; k < s->obs_plant_n; ++k)
++    {
++        if (s->obs_plant[k].released || s->obs_plant[k].slot != pkt->local_slot ||
++            tip < s->obs_plant[k].tick + RNET_OBS_DROP_PAST)
++            continue;
++        s->obs_plant[k].released = 1;
++        s->obs.plant_released++;
++        fprintf(stderr, "recomp-net: PLANT seat %u's row %u released: its rows seen to %u, %u copies refused "
++                        "(sim %u)\n",
++                (unsigned)pkt->local_slot, (unsigned)s->obs_plant[k].tick, (unsigned)tip,
++                (unsigned)s->obs.plant_dropped, (unsigned)s->sim_tick);
++    }
++}
++
++static void observer_plant_stored(RNetSession *s, rnet_u8 slot, rnet_u32 tick, int answer)
++{
++    int k;
++    for (k = 0; k < s->obs_plant_n; ++k)
++    {
++        if (s->obs_plant[k].slot != slot || s->obs_plant[k].tick != tick || s->obs_plant[k].recovered)
++            continue;
++        s->obs_plant[k].recovered = 1;
++        s->obs.plant_recovered++;
++        fprintf(stderr, "recomp-net: PLANT seat %u's row %u reached the observer (%s) at sim %u\n", (unsigned)slot,
++                (unsigned)tick, answer ? "the host's answer to its request" : "a seat's own bundle",
++                (unsigned)s->sim_tick);
++    }
++}
++
++/* ffcc-pc patch 0028: the hub's host answers an observer's request from its own rows (every seat's: it plays them),
++ * one INPUT packet per seat asked, to that observer alone, marked RNET_INPUT_ANSWER_ACK. */
++static void answer_input_req(RNetSession *s, const RNetDecodedPacket *pkt)
++{
++    rnet_u8 k;
++    s->obs.requests_seen++;
++    for (k = 0; k < pkt->req_n; ++k)
++    {
++        RNetWireFrame frames[RNET_MAX_BUNDLE];
++        const RNetInputRing *ring;
++        rnet_u8 buf[RNET_MAX_PACKET];
++        rnet_u8 slot = pkt->req_slot[k];
++        rnet_u32 from = pkt->req_from[k];
++        rnet_u32 want = pkt->req_count[k];
++        rnet_u32 t;
++        int count = 0;
++        int total = 0;
++        int len;
++        if (slot >= s->cfg.slot_count || !rnet_config_slot_occupied(&s->cfg, slot))
++            continue;
++        ring = (slot == s->cfg.local_slot) ? &s->local_ring : &s->remote_rings[slot];
++        if (want < 1u)
++            want = 1u;
++        if (want > RNET_OBS_ANSWER_MAX)
++            want = RNET_OBS_ANSWER_MAX;
++        {
++            RNetInputSample first;
++            if (!rnet_ring_get(ring, from, &first))
++                s->obs.rows_unavailable++;
++        }
++        /* the rows held, RNET_MAX_BUNDLE to a packet; not a seat's row the hub took in the last
++         * RNET_OBS_ANSWER_MIN_AGE_MS: it relayed that copy to the observer as it took it, so it is still on its way
++         * (measured: a 600 ms pause of every seat had the host answer 2 rows the observer then had twice) */
++        for (t = from; t <= from + want; ++t)
++        {
++            RNetInputSample sample;
++            const rnet_u32 ai = t % RNET_HISTORY_LENGTH;
++            const int fresh = slot != s->cfg.local_slot && s->remote_arr_tick[slot][ai] == t &&
++                              session_now(s) - s->remote_arr_ms[slot][ai] < (rnet_u64)RNET_OBS_ANSWER_MIN_AGE_MS;
++            if (t < from + want && !fresh && rnet_ring_get(ring, t, &sample))
++            {
++                frames[count].tick = sample.tick;
++                frames[count].size = sample.size;
++                memcpy(frames[count].bytes, sample.bytes, sample.size);
++                count++;
++            }
++            if (count == 0 || (count < RNET_MAX_BUNDLE && t < from + want))
++                continue;
++            len = rnet_proto_encode_input(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, slot,
++                                          s->input_epoch, RNET_INPUT_ANSWER_ACK, frames, count);
++            if (len >= 0 && rnet_transport_send_to_slot(&s->transport, pkt->local_slot, buf, (size_t)len) >= 0)
++            {
++                s->obs.answers++;
++                s->obs.rows_sent += (rnet_u32)count;
++                total += count;
++            }
++            count = 0;
++        }
++        if (s->obs_answer_lines < 64u)
++        {
++            s->obs_answer_lines++;
++            fprintf(stderr, "recomp-net: observer at wire slot %u asks for seat %u's rows %u..%u: %d sent "
++                            "(this seat at sim %u)\n",
++                    (unsigned)pkt->local_slot, (unsigned)slot, (unsigned)from, (unsigned)(from + want - 1u), total,
++                    (unsigned)s->sim_tick);
++        }
++    }
++}
++
++/* ffcc-pc patch 0028: an observer that waits on a row asks the hub's host for it (see rnet_session_observer_rows):
++ * at once when its seat has been seen sending past it, after RNET_OBS_REQ_TAIL_MS otherwise; for every seat missing
++ * it, as many rows as its window takes. */
++static void observer_request_rows(RNetSession *s)
++{
++    rnet_u8 slots[RNET_INPUT_REQ_MAX];
++    rnet_u32 from[RNET_INPUT_REQ_MAX];
++    rnet_u8 count[RNET_INPUT_REQ_MAX];
++    rnet_u8 buf[RNET_MAX_PACKET];
++    rnet_u8 n = 0;
++    rnet_u8 slot;
++    rnet_u32 need;
++    rnet_u32 hi;
++    rnet_u64 now;
++    int seen_past = 0;
++    int len;
++    if (!s->is_observer || !s->obs_req_on || s->phase != RNET_PHASE_RUNNING || s->state_stall_sim ||
++        state_any_active(s) || (s->peer_gone_mask & 1u))
++    {
++        return;
++    }
++    need = s->sim_tick;
++    hi = live_window_hi(s);
++    for (slot = 0; slot < s->cfg.slot_count && n < RNET_INPUT_REQ_MAX; ++slot)
++    {
++        RNetInputSample tmp;
++        rnet_u32 want;
++        if (!rnet_config_slot_occupied(&s->cfg, slot) || rnet_ring_get(&s->remote_rings[slot], need, &tmp))
++            continue;
++        /* the missing run from need: rows already held are not asked for again (measured: asking 64 from need had
++         * the host send 900-3,400 rows a planted session for 7-15 the observer lacked) */
++        want = 1u;
++        while (want < RNET_OBS_ANSWER_MAX && need + want <= hi &&
++               !rnet_ring_get(&s->remote_rings[slot], need + want, &tmp))
++            ++want;
++        slots[n] = slot;
++        from[n] = need;
++        count[n] = (rnet_u8)want;
++        if (s->obs_seen_valid[slot] && s->obs_seen_tip[slot] >= need)
++            seen_past = 1;
++        n++;
++    }
++    now = session_now(s);
++    if (n == 0)
++    {
++        s->obs_missing_since_ms = 0;
++        return;
++    }
++    if (s->obs_missing_since_ms == 0 || s->obs_need != need)
++    {
++        s->obs_need = need;
++        s->obs_missing_since_ms = now ? now : 1u;
++    }
++    if (!seen_past && now - s->obs_missing_since_ms < (rnet_u64)RNET_OBS_REQ_TAIL_MS)
++        return;
++    if (s->obs_req_last_ms != 0)
++    {
++        if (now - s->obs_req_last_ms < (rnet_u64)(seen_past ? RNET_OBS_REQ_EVERY_MS : s->obs_req_every_ms))
++            return;
++        /* the last request brought nothing: wait twice as long (a host with nothing to send: the seats paused). Not
++         * while a seat has been seen past the row: the host holds it, and only for its ring's 128 ticks */
++        if (!seen_past && s->obs.answer_rows == s->obs_rows_at_last_req)
++        {
++            s->obs_req_every_ms *= 2u;
++            if (s->obs_req_every_ms > RNET_OBS_REQ_EVERY_MAX_MS)
++                s->obs_req_every_ms = RNET_OBS_REQ_EVERY_MAX_MS;
++        }
++        else
++            s->obs_req_every_ms = RNET_OBS_REQ_EVERY_MS;
++    }
++    len = rnet_proto_encode_input_req(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id, s->wire_slot,
++                                      s->input_epoch, n, slots, from, count);
++    if (len < 0)
++        return;
++    send_raw(s, buf, len);
++    s->obs.requests++;
++    s->obs_req_last_ms = now ? now : 1u;
++    s->obs_rows_at_last_req = s->obs.answer_rows;
++    if (s->obs_req_lines < 64u || (s->obs.requests % 256u) == 0u)
++    {
++        s->obs_req_lines++;
++        fprintf(stderr, "recomp-net: observer asks the host for %u seat(s)' rows from %u (seat %u first; its rows "
++                        "seen to %d; %s; request %u, rows taken from answers so far %u)\n",
++                (unsigned)n, (unsigned)need, (unsigned)slots[0],
++                s->obs_seen_valid[slots[0]] ? (int)s->obs_seen_tip[slots[0]] : -1,
++                seen_past ? "a seat sent past it" : "waited", (unsigned)s->obs.requests,
++                (unsigned)s->obs.answer_rows);
++    }
+ }
+ 
+ static rnet_u32 hash_resolved_inputs(rnet_u32 sim_tick, const RNetInputSample *by_slot, int slots)
+@@ -808,6 +1094,36 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+         {
+             break;
+         }
++        /* ffcc-pc patch 0028: on an observer, the highest row seen of each seat (its window or not), the plant, and
++         * the rows its requests brought (an answer: ack_tick RNET_INPUT_ANSWER_ACK) */
++        if (s->is_observer && pkt->local_slot < s->cfg.slot_count && pkt->frame_count > 0)
++        {
++            const int answer = pkt->ack_tick == RNET_INPUT_ANSWER_ACK;
++            rnet_u32 tip = 0;
++            for (i = 0; i < pkt->frame_count; ++i)
++                if (pkt->frames[i].tick > tip)
++                    tip = pkt->frames[i].tick;
++            if (!s->obs_seen_valid[pkt->local_slot] || tip > s->obs_seen_tip[pkt->local_slot])
++            {
++                s->obs_seen_tip[pkt->local_slot] = tip;
++                s->obs_seen_valid[pkt->local_slot] = 1;
++            }
++            if (!answer)
++                observer_plant_release(s, pkt, tip);
++            for (i = 0; i < pkt->frame_count; ++i)
++            {
++                if (observer_plant_refuses(s, pkt, &pkt->frames[i], answer))
++                    continue;
++                if (store_remote_frame(s, pkt->local_slot, &pkt->frames[i]))
++                {
++                    if (answer)
++                        s->obs.answer_rows++;
++                    if (s->obs_plant_n)
++                        observer_plant_stored(s, pkt->local_slot, pkt->frames[i].tick, answer);
++                }
++            }
++            break;   /* an observer sends no input: the acks below are a seat's */
++        }
+         for (i = 0; i < pkt->frame_count; ++i)
+         {
+             store_remote_frame(s, pkt->local_slot, &pkt->frames[i]);
+@@ -831,6 +1147,14 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             s->highest_remote_ack = pkt->ack_tick;
+         }
+         break;
++    case RNET_PKT_INPUT_REQ:
++        /* ffcc-pc patch 0028: an observer's request (its wire slot at or past the seats'), to a seat that plays */
++        if (!s->is_observer && s->phase == RNET_PHASE_RUNNING && pkt->local_slot >= s->cfg.slot_count &&
++            pkt->local_slot < RNET_MAX_SLOTS && pkt->input_epoch == s->input_epoch)
++        {
++            answer_input_req(s, pkt);
++        }
++        break;
+     case RNET_PKT_DELAY_SYNC:
+         /* Immediate when already past effective_tick (or not RUNNING yet).
+          * Otherwise queue so both peers commit on the same sim tick. */
+@@ -2621,6 +2945,35 @@ RNetSession *rnet_session_create(const RNetConfig *cfg, const RNetHostVTable *ho
+         if (cap != NULL && atoi(cap) >= 1 && atoi(cap) <= RNET_RB_CTRL_QUEUE)
+             s->rb_ctrl_cap = atoi(cap);
+     }
++    /* ffcc-pc patch 0028: an observer asks for the rows it is missing (RNET_OBS_REQUEST=0: the control), and the plant */
++    s->obs_req_on = 1;
++    s->obs_req_every_ms = RNET_OBS_REQ_EVERY_MS;
++    if (s->is_observer)
++    {
++        const char *req = getenv("RNET_OBS_REQUEST");
++        const char *plant = getenv("RNET_OBS_DROP_ROWS");
++        if (req != NULL && req[0] == '0')
++        {
++            s->obs_req_on = 0;
++            fprintf(stderr, "recomp-net: observer row requests OFF (RNET_OBS_REQUEST=0: the control)\n");
++        }
++        while (plant != NULL && *plant && s->obs_plant_n < 4)
++        {
++            unsigned ps = 0, pt = 0;
++            if (sscanf(plant, "%u:%u", &ps, &pt) == 2 && ps < RNET_MAX_SLOTS)
++            {
++                s->obs_plant[s->obs_plant_n].slot = (rnet_u8)ps;
++                s->obs_plant[s->obs_plant_n].tick = (rnet_u32)pt;
++                s->obs_plant_n++;
++                fprintf(stderr, "recomp-net: PLANT observer refuses seat %u's row %u until seat %u's rows reach %u "
++                                "(validation only)\n", ps, pt, ps, pt + RNET_OBS_DROP_PAST);
++            }
++            plant = strchr(plant, ',');
++            if (plant)
++                ++plant;
++        }
++        s->obs.plant_n = (rnet_u32)s->obs_plant_n;
++    }
+     s->state_taken = -1;
+     s->session_start_ms = rnet_os_monotonic_ms();
+     s->last_peer_rx_ms = 0;
+@@ -3123,6 +3476,7 @@ void rnet_session_pump(RNetSession *s)
+             s->last_hello_ms = now;
+         }
+     }
++    observer_request_rows(s);   /* ffcc-pc patch 0028: an observer's missing rows (no-op on a seat) */
+     send_input_bundle(s);
+     /* Retransmit pending DELAY_SYNC until both peers apply (UDP). */
+     if (s->delay_pending && s->phase == RNET_PHASE_RUNNING)
+@@ -4420,6 +4774,8 @@ void rnet_session_hard_resync(RNetSession *s)
+     for (i = 0; i < RNET_MAX_SLOTS; ++i)
+         s->remote_contiguous_ack[i] = 0xffffffffu;
+     memset(s->peer_ack_seen, 0, sizeof(s->peer_ack_seen));
++    memset(s->obs_seen_valid, 0, sizeof(s->obs_seen_valid));   /* patch 0028: rows of the era just ended */
++    s->obs_missing_since_ms = 0;
+     s->last_input_tip_valid = 0;
+     /* Peers may have applied a load on different sim ticks; restart together. */
+     s->sim_tick = 0;
+@@ -4768,6 +5124,8 @@ void rnet_session_clear_remote_inputs(RNetSession *s)
+     for (i = 0; i < RNET_MAX_SLOTS; ++i)
+         s->remote_contiguous_ack[i] = 0xffffffffu;
+     memset(s->peer_ack_seen, 0, sizeof(s->peer_ack_seen));
++    memset(s->obs_seen_valid, 0, sizeof(s->obs_seen_valid));   /* patch 0028 */
++    s->obs_missing_since_ms = 0;
+ }
+ 
+ int rnet_session_send_rb_sync(RNetSession *s, rnet_u32 epoch_id, rnet_u32 mismatch_tick,
+@@ -4995,6 +5353,18 @@ void rnet_session_rb_ctrl_stats(const RNetSession *s, RNetRbCtrlStats *out)
+ }
+ 
+ /* ffcc-pc patch 0019 */
++void rnet_session_observer_rows(const RNetSession *s, RNetObsRowStats *out)
++{
++    if (out == NULL)
++        return;
++    if (s == NULL)
++    {
++        memset(out, 0, sizeof(*out));
++        return;
++    }
++    *out = s->obs;
++}
++
+ rnet_u32 rnet_session_observers_started(const RNetSession *s)
+ {
+     return (s != NULL) ? s->observers_started : 0u;
+diff --git a/src/transport/rnet_transport.c b/src/transport/rnet_transport.c
+index 03dbff2..429b973 100644
+--- a/src/transport/rnet_transport.c
++++ b/src/transport/rnet_transport.c
+@@ -293,6 +293,12 @@ static void hub_learn_and_forward(RNetTransport *t, const rnet_u8 *buf, int n, c
+             t->hub_slot_known[slot] = 1;
+             t->peer_known = 1;
+         }
++        /* ffcc-pc patch 0028: an observer's request for rows is the hub's to answer (from its own rows), never
++         * relayed: the seats would only drop it */
++        if (n >= RNET_HUB_HEADER_LEN && (rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8)) == RNET_PKT_INPUT_REQ)
++        {
++            return;
++        }
+     }
+     else
+     {
+@@ -409,6 +415,35 @@ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len)
+     return -1;
+ }
+ 
++/* ffcc-pc patch 0028: one datagram to the party at wire slot `slot` alone (a hub's answer to an observer's row
++ * request); not a hub, the one peer. Returns what the send returned, -1 when that party's address isn't known. */
++int rnet_transport_send_to_slot(RNetTransport *t, int slot, const rnet_u8 *buf, size_t len)
++{
++    if (t == NULL || buf == NULL || len == 0 || slot < 0 || slot >= RNET_MAX_SLOTS)
++    {
++        return -1;
++    }
++    if (t->mode == RNET_TRANSPORT_LAN_UDP && t->hub_mode)
++    {
++        if (!rnet_os_socket_valid(t->sock) || !t->hub_slot_known[slot])
++        {
++            return -1;
++        }
++        t->tx_datagrams++;
++        t->tx_bytes += (rnet_u64)len;
++        return rnet_os_sendto(t->sock, buf, len, &t->hub_slot_addr[slot]);
++    }
++    if (t->mode == RNET_TRANSPORT_ICE_HUB)
++    {
++        if (t->ice_send == NULL || t->hub_ice_ctx[slot] == NULL)
++        {
++            return -1;
++        }
++        return t->ice_send(t->hub_ice_ctx[slot], buf, len);
++    }
++    return rnet_transport_send(t, buf, len);
++}
++
+ /* One datagram straight off the wire. `out_src` is the sender when the mode
+  * has one; `out_have_src` says whether it was filled (ICE has no sockaddr).
+  *
+@@ -492,6 +527,11 @@ static int transport_recv_raw(RNetTransport *t, rnet_u8 *buf, size_t cap,
+                 t->peer_known = 1;
+                 for (j = 1; j < RNET_MAX_SLOTS; ++j)
+                 {
++                    /* ffcc-pc patch 0028: an observer's row request is answered here, never relayed */
++                    if ((rnet_u16)(buf[4] | ((rnet_u16)buf[5] << 8)) == RNET_PKT_INPUT_REQ)
++                    {
++                        break;
++                    }
+                     if (j == i || t->hub_ice_ctx[j] == NULL)
+                     {
+                         continue;
+diff --git a/src/transport/rnet_transport.h b/src/transport/rnet_transport.h
+index 10d21d9..89e6e28 100644
+--- a/src/transport/rnet_transport.h
++++ b/src/transport/rnet_transport.h
+@@ -77,6 +77,8 @@ int rnet_transport_start_ice_hub(RNetTransport *t,
+ /* Bind-only LAN hub for host-as-relay (multi-seat fan-out). */
+ int rnet_transport_start_lan_hub(RNetTransport *t, const char *bind_hostport);
+ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len);
++/* ffcc-pc patch 0028: to the party at wire slot `slot` alone (a hub's answer to an observer) */
++int rnet_transport_send_to_slot(RNetTransport *t, int slot, const rnet_u8 *buf, size_t len);
+ /* Returns bytes read, 0 if would-block/empty, -1 on hard error. */
+ int rnet_transport_recv(RNetTransport *t, rnet_u8 *buf, size_t cap);
+ /* Accept the source of the most recently received LAN datagram. */

@@ -1,0 +1,583 @@
+#include "ffcc/ptrarray.h"
+#include "global.h"
+#include "ffcc/pppYmLaser.h"
+#include "ffcc/pppLaserCommon.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/math.h"
+#include "ffcc/map.h"
+#include "ffcc/maphit.h"
+#include "ffcc/linkage.h"
+#include "ffcc/util.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppShape.h"
+#include "ffcc/pppYmEnv.h"
+#include "ffcc/textureman.h"
+
+#include <string.h>
+#if TARGET_PC
+#include "../../port/dm/gc_ptr.h"  // gc_color32: a colour word as the console loads it (FIX2)
+#endif /* TARGET_PC */
+
+
+static const char s_pppYmLaser_cpp[] = "pppYmLaser.cpp";
+
+typedef pppLaserWorkBase pppYmLaserWork;
+
+STATIC_ASSERT(offsetof(CMapCylinder, m_bottom) == 0x0);
+STATIC_ASSERT(offsetof(CMapCylinder, m_axis) == 0x18);
+STATIC_ASSERT(offsetof(CMapCylinder, m_radius) == 0x24);
+STATIC_ASSERT(offsetof(CMapCylinder, m_bound) == 0x28);
+
+STATIC_ASSERT(offsetof(pppYmLaser, m_workArea) == 0x80);
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d3780
+ * PAL Size: 152b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppConstructYmLaser(pppYmLaser* laser, _pppCtrlTable* ctrlTable)
+{
+	f32 randArg = 6.2831855f;
+	pppYmLaserWork* work = reinterpret_cast<pppYmLaserWork*>(laser->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+
+	work->m_length = 0.0f;
+	work->m_halfWidth = work->m_graphValue2 = work->m_graphValue3 = 0.0f;
+	work->m_lengthStep = work->m_graphValue0 = work->m_graphValue1 = 0.0f;
+	work->m_points = 0;
+	work->m_origin.x = work->m_origin.y = work->m_origin.z = 0.0f;
+	work->m_shapeReady = 0;
+	work->m_hitFrame = 0;
+	work->m_unused2E = 0;
+	work->m_shapeArg0 = 0;
+	work->m_shapeArg2 = 0;
+	work->m_shapeArg1 = 0;
+	work->m_shapeRotation = Math.RandF(randArg);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d373c
+ * PAL Size: 68b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppConstruct2YmLaser(pppYmLaser* laser, _pppCtrlTable* ctrlTable)
+{
+	pppYmLaserWork* work = reinterpret_cast<pppYmLaserWork*>(laser->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+
+	work->m_halfWidth = work->m_graphValue2 = work->m_graphValue3 = 0.0f;
+	work->m_lengthStep = work->m_graphValue0 = work->m_graphValue1 = 0.0f;
+	work->m_origin.x = work->m_origin.y = work->m_origin.z = 0.0f;
+	work->m_shapeReady = 0;
+}
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d36f0
+ * PAL Size: 76b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppDestructYmLaser(pppYmLaser* laser, _pppCtrlTable* ctrlTable)
+{
+	pppYmLaserWork* work = reinterpret_cast<pppYmLaserWork*>(laser->m_workArea + ctrlTable->m_serializedDataOffsets[2]);
+	void* stage = work->m_points;
+
+	if (stage != 0) {
+		pppMemFree(stage);
+		work->m_points = 0;
+	}
+}
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d31d4
+ * PAL Size: 1308b
+ * EN Address: 0x800D29A0
+ * EN Size: 1308b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppFrameYmLaser(pppYmLaser* laser, pppLaserStep* step, _pppCtrlTable* data)
+{
+	pppYmLaserWork* work;
+	Vec localB;
+	Vec localA;
+	Mtx tempMtx;
+	Mtx charaMtx;
+	int emptyHistory;
+	int i;
+
+	if ((ppvUserStopPartF == 0) && (step->m_stepValue != 0xFFFF)) {
+	work = reinterpret_cast<pppYmLaserWork*>(laser->m_workArea + data->m_serializedDataOffsets[2]);
+	emptyHistory = 0;
+
+	if (work->m_points == 0) {
+		work->m_points = (Vec*)pppMemAlloc(
+			(u32)step->m_laser.m_pointCount * 0xc, ppvEnv->m_stagePtr, const_cast<char*>(s_pppYmLaser_cpp), 0x5d);
+		memset(work->m_points, 0, (u32)step->m_laser.m_pointCount * 0xc);
+		emptyHistory = 1;
+	}
+
+	CalcGraphValue(
+		(_pppPObject*)laser, step->m_graphId, work->m_halfWidth, work->m_graphValue2, work->m_graphValue3,
+		step->m_laser.m_halfWidthBase,
+		step->m_laser.m_halfWidthVelocity, step->m_laser.m_halfWidthAccel);
+	CalcGraphValue(
+		(_pppPObject*)laser, step->m_graphId, work->m_lengthStep, work->m_graphValue0, work->m_graphValue1,
+		step->m_laser.m_lengthStepBase,
+		step->m_laser.m_lengthStepVelocity, step->m_laser.m_lengthStepAccel);
+
+	pppCalcFrameShape(
+		static_cast<long*>(ppvEnv->m_shapeTablePtr[step->m_stepValue]->m_animData), work->m_shapeArg1,
+		work->m_shapeArg2, work->m_shapeArg0, step->m_laser.m_shapeFrameStep);
+
+	for (i = 0; i < (int)((u32)step->m_laser.m_historyFrameCount + 1); i++) {
+		int max = (int)step->m_laser.m_pointCount - 2;
+
+		for (int j = max; (int)i <= j; j--) {
+			pppCopyVector(work->m_points[j + 1], work->m_points[j]);
+		}
+
+		localB.x = 0.0f;
+		localB.y = 0.0f;
+		localB.z = work->m_length;
+
+		if (i == 0) {
+			PSMTXConcat(ppvMng->m_matrix.value, laser->m_localMatrix.value, tempMtx);
+			work->m_origin.x = tempMtx[0][3];
+			work->m_origin.y = tempMtx[1][3];
+			work->m_origin.z = tempMtx[2][3];
+			PSMTXMultVec(tempMtx, &localB, work->m_points);
+		} else {
+			if (emptyHistory) {
+				continue;
+			}
+
+			s32 frameCount = step->m_laser.m_historyFrameCount + 1;
+			float t = -1.0f / (float)frameCount;
+			t *= (float)i;
+			if (GetCharaNodeFrameMatrix(ppvMng, t, charaMtx) == 0) {
+				emptyHistory = 1;
+				continue;
+			} else {
+				PSMTXConcat(charaMtx, laser->m_localMatrix.value, charaMtx);
+				PSMTXMultVec(charaMtx, &localB, &work->m_points[i]);
+			}
+		}
+
+		pppSubVector(localA, work->m_points[i], work->m_origin);
+		PSVECScale(&localA, &localA, 1.2f);
+
+		CMapCylinder cyl;
+		cyl.m_bottom = work->m_origin;
+		cyl.m_axis = localA;
+		cyl.m_radius = 0.0f;
+
+		int check = g_MapMng.CheckHitCylinderNear(&cyl, &localA, 0xffffffff);
+		int hit = 0;
+		if (check != 0) {
+			hit = 1;
+			g_MapMng.m_hitMapObj->CalcHitPosition(&work->m_points[i]);
+			work->m_length = PSVECDistance(&work->m_points[i], &work->m_origin);
+		} else {
+			if (i == 0) {
+				work->m_length += work->m_lengthStep;
+			}
+		}
+
+		if (i == 0) {
+			localB.x = 0.0f;
+			localB.y = 0.0f;
+			localB.z = work->m_length;
+			PSMTXMultVec(tempMtx, &localB, &work->m_points[i]);
+		}
+
+		if (step->m_laser.m_disableHitCylinder == 0) {
+			pppHitCylinderSendSystem(
+				ppvMng, &work->m_origin, &localA,
+				ppvMng->m_hitScale * step->m_laser.m_hitScale,
+				step->m_laser.m_hitRadius);
+		}
+
+		if (step->m_laser.m_disableHitObject == 0) {
+			int createHitObject = 0;
+			if (step->m_arg3 != -1) {
+				createHitObject = 1;
+			}
+			if (!hit) {
+				createHitObject = 0;
+			}
+
+			if (work->m_hitFrame < step->m_laser.m_hitInterval) {
+				work->m_hitFrame++;
+				createHitObject = 0;
+			} else {
+				work->m_hitFrame = 0;
+			}
+
+			if (createHitObject != 0) {
+				_pppPDataVal* dataVal = ppvMng->m_pppPDataVals + step->m_arg3;
+				_pppPObject* created;
+				if (dataVal == 0) {
+					created = 0;
+				} else {
+					created = pppCreatePObject(ppvMng, dataVal);
+					created->m_link.m_previous = &laser->m_link;
+				}
+
+				Vec* createdPos = (Vec*)(created->m_workArea + step->m_laser.m_spawnPositionOffset);
+				createdPos->x = work->m_points[i].x;
+				createdPos->y = work->m_points[i].y + step->m_laser.m_spawnYOffset;
+				createdPos->z = work->m_points[i].z;
+			}
+		}
+	}
+
+	if (emptyHistory) {
+		for (i = 0; i < (int)(u32)step->m_laser.m_pointCount; i++) {
+			pppCopyVector(work->m_points[i], work->m_points[0]);
+		}
+	}
+}
+}
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d2614
+ * PAL Size: 3008b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+extern "C" void pppRenderYmLaser(pppYmLaser* laser, pppLaserStep* step, _pppCtrlTable* data)
+{
+	pppYmLaserWork* work = reinterpret_cast<pppYmLaserWork*>(laser->m_workArea + data->m_serializedDataOffsets[2]);
+	VColor* colorData = reinterpret_cast<VColor*>(laser->m_workArea + data->m_serializedDataOffsets[1]);
+	s32 dataValIndex = step->m_dataValIndex;
+	u32 count;
+	s32 i;
+	u8 alphaStep;
+	u8 alphaMax;
+	float negHalfWidth;
+	float length;
+	float halfWidth;
+	float u0;
+	float uvStep;
+	pppFMATRIX mtxOut;
+	pppFMATRIX unitMtx;
+	Mtx shapeMtx;
+	Mtx rotateMtx;
+	Mtx debugMtx ATTRIBUTE_ALIGN(8);
+	Mtx pointMtx;
+	Mtx sphereMtx;
+	Vec shapePos;
+	Vec spherePos;
+	Vec debugSource;
+	_GXColor color;
+	CTexture* texture;
+	f32 zero = 0.0f;
+	f32 one = 1.0f;
+
+	if (dataValIndex == 0xFFFF) {
+		return;
+	}
+
+	texture = GetTextureFromRSD(dataValIndex, ppvEnv);
+	pppSetBlendMode(step->m_laser.m_blendMode);
+	_GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	pppSetDrawEnv(
+		&colorData->m_color, &laser->m_localMatrix, zero, step->m_laser.m_drawEnvColor1,
+		step->m_laser.m_drawEnvColor0, step->m_laser.m_blendMode, 0, 1, 1, 0);
+	GXSetNumTevStages(1);
+	GXSetNumTexGens(1);
+	GXSetNumChans(1);
+	GXSetCullMode(GX_CULL_NONE);
+	_GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
+	color = *(_GXColor*)&colorData->m_color;
+	_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+	GXSetTexCoordGen2((GXTexCoordID)0, (GXTexGenType)1, (GXTexGenSrc)4, 0x3C, GX_FALSE, 0x7D);
+	_GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
+	_GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_RASA);
+	_GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	Util.SetVtxFmt_POS_CLR_TEX();
+	GXLoadTexObj(&texture->m_texObj, GX_TEXMAP0);
+
+	halfWidth = work->m_halfWidth;
+	length = work->m_length;
+	negHalfWidth = -halfWidth;
+
+	pppUnitMatrix(unitMtx);
+	pppMulMatrix(mtxOut, ppvMng->m_matrix, laser->m_localMatrix);
+	pppMulMatrix(mtxOut, *(pppFMATRIX*)&ppvCameraMatrix, mtxOut);
+	GXLoadPosMtxImm(mtxOut.value, 0);
+
+	GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT7, 4);
+	GXPosition3f32(negHalfWidth, zero, zero);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(zero, zero);
+	GXPosition3f32(negHalfWidth, zero, length);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(zero, work->m_length);
+	GXPosition3f32(halfWidth, zero, zero);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(one, zero);
+	GXPosition3f32(halfWidth, zero, length);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(one, work->m_length);
+	GXEnd();
+
+	GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT7, 4);
+	GXPosition3f32(zero, negHalfWidth, zero);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(zero, zero);
+	GXPosition3f32(zero, negHalfWidth, length);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(zero, work->m_length);
+	GXPosition3f32(zero, halfWidth, zero);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(one, zero);
+	GXPosition3f32(zero, halfWidth, length);
+#if TARGET_PC
+	GXColor1u32(gc_color32(&color));
+#else
+	GXColor1u32(*(u32*)&color);
+#endif
+	GXTexCoord2f32(one, work->m_length);
+	GXEnd();
+
+	if (step->m_stepValue != 0xFFFF) {
+		pppShapeSt* shape = ppvEnv->m_shapeTablePtr[step->m_stepValue];
+		PSMTXIdentity(shapeMtx);
+		shapeMtx[0][0] = step->m_laser.m_shapeScale * ppvMng->m_scale.x;
+		shapeMtx[1][1] = step->m_laser.m_shapeScale * ppvMng->m_scale.y;
+		shapeMtx[2][2] = shapeMtx[0][0];
+		if (zero != work->m_shapeRotation) {
+			PSMTXRotRad(rotateMtx, 'z', work->m_shapeRotation);
+			PSMTXConcat(shapeMtx, rotateMtx, shapeMtx);
+		}
+		PSMTXMultVec(ppvCameraMatrix, work->m_points, &shapePos);
+		shapeMtx[0][3] = shapePos.x;
+		shapeMtx[1][3] = shapePos.y;
+		shapeMtx[2][3] = shapePos.z;
+		GXLoadPosMtxImm(shapeMtx, GX_PNMTX0);
+		pppDrawShp(static_cast<long*>(shape->m_animData), work->m_shapeArg2, ppvEnv->m_materialSetPtr,
+		           step->m_laser.m_blendMode);
+
+		count = step->m_laser.m_pointCount;
+		uvStep = one / (float)count;
+		if (step->m_initWOrk == 0xFFFF) {
+			_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+			_GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+		} else {
+			texture = GetTextureFromRSD(step->m_initWOrk, ppvEnv);
+			_GXSetTevOp(GX_TEVSTAGE0, GX_MODULATE);
+			GXLoadTexObj(&texture->m_texObj, GX_TEXMAP0);
+		}
+
+		GXLoadPosMtxImm(ppvCameraMatrix, GX_PNMTX0);
+		alphaMax = (u8)step->m_laser.m_trailAlpha;
+		color.r = step->m_laser.m_trailColorR;
+		color.g = step->m_laser.m_trailColorG;
+		color.b = step->m_laser.m_trailColorB;
+		color.a = alphaMax;
+		alphaStep = (u8)color.a / step->m_laser.m_pointCount;
+		GXBegin(GX_TRIANGLES, GX_VTXFMT7, (u16)((step->m_laser.m_pointCount - 1) * 3));
+		for (int j = 0; j < (int)(step->m_laser.m_pointCount - 1); j++) {
+			_GXColor trailStartColor;
+			trailStartColor.r = color.r;
+			trailStartColor.g = color.g;
+			trailStartColor.b = color.b;
+			trailStartColor.a = alphaMax - alphaStep * j;
+
+			_GXColor trailEndColor;
+			trailEndColor.r = color.r;
+			trailEndColor.g = color.g;
+			trailEndColor.b = color.b;
+			trailEndColor.a = alphaMax - alphaStep * (j + 1);
+
+			GXPosition3f32(work->m_origin.x, work->m_origin.y, work->m_origin.z);
+#if TARGET_PC
+			GXColor1u32(gc_color32(&trailStartColor));
+#else
+			GXColor1u32(*(u32*)&trailStartColor);
+#endif
+			u0 = uvStep * (float)j;
+			GXTexCoord2f32(u0, one);
+
+			GXPosition3f32(work->m_points[j].x, work->m_points[j].y, work->m_points[j].z);
+#if TARGET_PC
+			GXColor1u32(gc_color32(&trailStartColor));
+#else
+			GXColor1u32(*(u32*)&trailStartColor);
+#endif
+			GXTexCoord2f32(u0, zero);
+
+			GXPosition3f32(work->m_points[j + 1].x, work->m_points[j + 1].y, work->m_points[j + 1].z);
+#if TARGET_PC
+			GXColor1u32(gc_color32(&trailEndColor));
+#else
+			GXColor1u32(*(u32*)&trailEndColor);
+#endif
+			GXTexCoord2f32(uvStep * (float)(j + 1), zero);
+		}
+		GXEnd();
+
+		if ((CFlat.m_debugFlags & CFlatRuntimeDebugFlag_ParticleHitSpheres) != 0) {
+			Util.SetVtxFmt_POS_CLR();
+			_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+			_GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+			GXSetNumTexGens(0);
+			pppSetBlendMode(1);
+
+			color.r = 0x80;
+			color.g = 0xFF;
+			color.b = 0x80;
+			color.a = 0xFF;
+			GXSetChanAmbColor(GX_COLOR0A0, color);
+			GXSetPointSize(0x28, GX_TO_ZERO);
+			GXBegin(GX_POINTS, GX_VTXFMT7, (u16)(step->m_laser.m_pointCount - 1));
+			for (int j = 0; j < (int)(step->m_laser.m_pointCount - 1); j++) {
+				GXPosition3f32(work->m_points[j].x, work->m_points[j].y, work->m_points[j].z);
+#if TARGET_PC
+				GXColor1u32(gc_color32(&color));
+#else
+				GXColor1u32(*(u32*)&color);
+#endif
+			}
+			GXEnd();
+
+			color.r = 0x80;
+			color.g = 0x80;
+			color.b = 0xFF;
+			color.a = 0xFF;
+			GXSetChanAmbColor(GX_COLOR0A0, color);
+			GXSetLineWidth(0x14, GX_TO_ZERO);
+			GXBegin(GX_LINES, GX_VTXFMT7, (u16)((step->m_laser.m_pointCount - 1) * 4));
+			for (int j = 0; j < (int)(step->m_laser.m_pointCount - 1); j++) {
+				GXPosition3f32(work->m_points[j].x, work->m_points[j].y, work->m_points[j].z);
+#if TARGET_PC
+				GXColor1u32(gc_color32(&color));
+#else
+				GXColor1u32(*(u32*)&color);
+#endif
+				GXPosition3f32(work->m_points[j + 1].x, work->m_points[j + 1].y, work->m_points[j + 1].z);
+#if TARGET_PC
+				GXColor1u32(gc_color32(&color));
+#else
+				GXColor1u32(*(u32*)&color);
+#endif
+				GXPosition3f32(work->m_points[j].x, work->m_points[j].y, work->m_points[j].z);
+#if TARGET_PC
+				GXColor1u32(gc_color32(&color));
+#else
+				GXColor1u32(*(u32*)&color);
+#endif
+				GXPosition3f32(work->m_origin.x, work->m_origin.y, work->m_origin.z);
+#if TARGET_PC
+				GXColor1u32(gc_color32(&color));
+#else
+				GXColor1u32(*(u32*)&color);
+#endif
+			}
+			GXEnd();
+
+			GXSetLineWidth(8, GX_TO_ZERO);
+			GXSetPointSize(8, GX_TO_ZERO);
+			GXSetZMode(1, GX_LEQUAL, 0);
+
+			if ((CFlat.m_debugFlags & CFlatRuntimeDebugFlag_ParticleHitSpheres) != 0) {
+				float radius = ppvMng->m_hitScale * step->m_laser.m_hitScale;
+				float distance = PSVECDistance(work->m_points, &work->m_origin);
+				debugSource.x = zero;
+				debugSource.y = zero;
+				debugSource.z = one;
+				color.r = 0xFF;
+				color.g = 0xFF;
+				color.b = 0xFF;
+				color.a = 0xFF;
+				PSMTXIdentity(debugMtx);
+				debugMtx[0][0] = radius;
+				debugMtx[1][1] = radius;
+				debugMtx[2][2] = distance;
+				PSMTXConcat(laser->m_localMatrix.value, debugMtx, debugMtx);
+				PSMTXConcat(ppvMng->m_matrix.value, debugMtx, debugMtx);
+				PSMTXConcat(ppvCameraMatrix, debugMtx, debugMtx);
+				PSMTXMultVec(debugMtx, &debugSource, &spherePos);
+				debugMtx[0][3] = spherePos.x;
+				debugMtx[1][3] = spherePos.y;
+				debugMtx[2][3] = spherePos.z;
+				Graphic.DrawSphere(debugMtx, color);
+			}
+
+			GXLoadPosMtxImm(laser->m_drawMatrix.value, GX_PNMTX0);
+			color.r = 0xFF;
+			color.g = 0xFF;
+			color.b = 0xFF;
+			color.a = 0xFF;
+			for (i = 0; (int)i < (int)(u32)step->m_laser.m_pointCount; i++) {
+				Vec* pt = &work->m_points[i];
+				if ((pt->x == zero) && (pt->y == zero) && (pt->z == zero)) {
+					continue;
+				}
+				PSMTXScale(pointMtx, 2.0f, 2.0f,
+				            2.0f);
+				pointMtx[0][3] = work->m_points[i].x;
+				pointMtx[1][3] = work->m_points[i].y;
+				pointMtx[2][3] = work->m_points[i].z;
+				PSMTXConcat(ppvCameraMatrix, pointMtx, sphereMtx);
+				Graphic.DrawSphere(sphereMtx, color);
+			}
+
+			pointMtx[0][3] = work->m_origin.x;
+			pointMtx[1][3] = work->m_origin.y;
+			pointMtx[2][3] = work->m_origin.z;
+			PSMTXConcat(ppvCameraMatrix, pointMtx, sphereMtx);
+			Graphic.DrawSphere(sphereMtx, color);
+			pppInitBlendMode();
+		}
+	}
+}

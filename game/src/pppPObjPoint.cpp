@@ -1,0 +1,57 @@
+#include "global.h"
+#include "ffcc/pppPObjPoint.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include "dolphin/mtx.h"
+#include "ffcc/ppp_default_buffer.h"
+#include "ffcc/ppp_linkage.h"
+
+#if TARGET_PC
+#include "../../port/dm/gc_ptr.h"  // GCPtr<T>: GameCube 32-bit pointer slots
+#endif /* TARGET_PC */
+struct pppPObjPointWork {
+    float m_x;         // 0x0
+    float m_y;         // 0x4
+    float m_z;         // 0x8
+    u8 m_pad[4];       // 0xc
+#if TARGET_PC
+    GCPtr<Vec> m_source;     // 0x10
+#else
+    Vec* m_source;     // 0x10
+#endif /* TARGET_PC */
+};
+
+/*
+ * --INFO--
+ * PAL Address: 0x80060AEC
+ * PAL Size: 148b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppPObjPoint(_pppPObject* pObject, pppPObjPointStep* step, _pppCtrlTable* ctrlTable)
+{
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    pppPObjPointWork* objPtr = (pppPObjPointWork*)(
+        pObject->m_workArea + ctrlTable->m_serializedDataOffsets[0]);
+
+    if (step->m_graphId == pObject->m_graphId) {
+        Vec* source = (step->m_createProgramIndex == -1)
+                          ? (Vec*)gPppDefaultValueBuffer
+                          : (Vec*)(((_pppPObject*)ppvMng->m_pppPDataVals[step->m_createProgramIndex].m_pppPObjLink)->m_workArea
+                                  + step->m_sourceOffset);
+
+        objPtr->m_source = source;
+    }
+
+    objPtr->m_x = objPtr->m_source->x;
+    objPtr->m_y = objPtr->m_source->y;
+    objPtr->m_z = objPtr->m_source->z;
+}
+#if TARGET_PC
+#include "../../port/dm/gate/pppPObjPoint.inc"
+#endif

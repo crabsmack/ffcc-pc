@@ -1,0 +1,150 @@
+ffcc-pc patch 0060: EFB depth peeks with MSAA (sample 0 of the multisampled depth)
+
+Why: the split camera's scenery bound reads the picture's depth back
+(AuroraReadbackCapturePeeks, AURORA_READBACK_PEEK_Z) to see when the local view's eye sits in scenery.
+Upstream turns every asynchronous readback off with MSAA, and play's default is msaa 4x: the
+bound's 1,915 captures on mp2_apart were all refused.
+
+What: with MSAA, the EFB gather is built for a multisampled depth texture (texture_depth_multisampled_2d,
+textureLoad's sample 0) and readback is marked supported for depth peeks only: colour peeks and copy
+captures are refused (their sources are resolved only at a pass's end), as before. Without MSAA nothing
+changes.
+
+
+
+diff --git a/lib/gfx/readback/efb_gather.cpp b/lib/gfx/readback/efb_gather.cpp
+index e7e3249..31165b8 100644
+--- a/lib/gfx/readback/efb_gather.cpp
++++ b/lib/gfx/readback/efb_gather.cpp
+@@ -95,17 +95,22 @@ fn cs_main(@builtin(global_invocation_id) id: vec3u, @builtin(num_workgroups) gr
+ wgpu::BindGroupLayout g_bindGroupLayout;
+ wgpu::ComputePipeline g_pipeline;
+ 
+-std::string shader_source() {
++std::string shader_source(bool multisampled) {
+   std::string source;
+   source += efb_wgsl::z24();
+   source += efb_wgsl::Color;
+-  source += ShaderBody;
++  std::string body{ShaderBody};
++  if (multisampled) {   // ffcc-pc patch 0060: textureLoad's last argument is then the sample index (0)
++    const std::string_view from = "var depthTex: texture_depth_2d;";
++    body.replace(body.find(from), from.size(), "var depthTex: texture_depth_multisampled_2d;");
++  }
++  source += body;
+   return source;
+ }
+ } // namespace
+ 
+-void initialize_efb_gather() {
+-  constexpr std::array entries{
++void initialize_efb_gather(bool multisampled) {
++  const std::array entries{
+       wgpu::BindGroupLayoutEntry{
+           .binding = 0,
+           .visibility = wgpu::ShaderStage::Compute,
+@@ -113,6 +118,7 @@ void initialize_efb_gather() {
+               wgpu::TextureBindingLayout{
+                   .sampleType = wgpu::TextureSampleType::Depth,
+                   .viewDimension = wgpu::TextureViewDimension::e2D,
++                  .multisampled = multisampled,
+               },
+       },
+       wgpu::BindGroupLayoutEntry{
+@@ -147,7 +153,7 @@ void initialize_efb_gather() {
+   };
+   g_bindGroupLayout = g_device.CreateBindGroupLayout(&layoutDescriptor);
+ 
+-  const auto source = shader_source();
++  const auto source = shader_source(multisampled);
+   const wgpu::ShaderSourceWGSL wgslSource{wgpu::ShaderSourceWGSL::Init{.code = source.c_str()}};
+   const wgpu::ShaderModuleDescriptor moduleDescriptor{
+       .nextInChain = &wgslSource,
+diff --git a/lib/gfx/readback/gpu.cpp b/lib/gfx/readback/gpu.cpp
+index 22a8f59..c78d797 100644
+--- a/lib/gfx/readback/gpu.cpp
++++ b/lib/gfx/readback/gpu.cpp
+@@ -92,7 +92,12 @@ void initialize() {
+     return;
+   }
+   if (webgpu::g_graphicsConfig.msaaSamples > 1) {
+-    Log.info("Asynchronous readback is unavailable with MSAA");
++    // ffcc-pc patch 0060: depth peeks read sample 0 of the multisampled depth; copies and colour peeks
++    // (whose sources are resolved only at a pass's end) stay unavailable
++    Log.info("Asynchronous readback with MSAA: depth peeks only");
++    initialize_efb_gather(true);
++    set_msaa_peeks_only(true);
++    set_supported(true);
+     return;
+   }
+   initialize_efb_gather();
+diff --git a/lib/gfx/readback/gpu.hpp b/lib/gfx/readback/gpu.hpp
+index 43aabd7..4bac752 100644
+--- a/lib/gfx/readback/gpu.hpp
++++ b/lib/gfx/readback/gpu.hpp
+@@ -20,7 +20,7 @@ void release_buffer(wgpu::Buffer buffer, uint64_t bytes) noexcept;
+ void encode_job(const wgpu::CommandEncoder& cmd, detail::FramePacket& frame, const std::shared_ptr<Job>& job);
+ 
+ // EFB gather: writes EFB regions into `out` as tightly packed u32 words
+-void initialize_efb_gather();
++void initialize_efb_gather(bool multisampled = false);
+ void shutdown_efb_gather();
+ void encode_efb_gather(const wgpu::CommandEncoder& cmd, const Job& job, const wgpu::Buffer& out);
+ 
+diff --git a/lib/gfx/readback/readback.cpp b/lib/gfx/readback/readback.cpp
+index 6053984..ef8ef26 100644
+--- a/lib/gfx/readback/readback.cpp
++++ b/lib/gfx/readback/readback.cpp
+@@ -83,6 +83,14 @@ bool supported() noexcept { return g_supported.load(std::memory_order_acquire);
+ 
+ void set_supported(bool supported) noexcept { g_supported.store(supported, std::memory_order_release); }
+ 
++namespace {
++std::atomic_bool g_msaaPeeksOnly{false};   // ffcc-pc patch 0060
++} // namespace
++
++bool msaa_peeks_only() noexcept { return g_msaaPeeksOnly.load(std::memory_order_acquire); }
++
++void set_msaa_peeks_only(bool on) noexcept { g_msaaPeeksOnly.store(on, std::memory_order_release); }
++
+ StreamHandle create_stream() {
+   std::lock_guard lock{g_mutex};
+   uint32_t index;
+diff --git a/lib/gfx/readback/readback.hpp b/lib/gfx/readback/readback.hpp
+index ed95257..58a1fe4 100644
+--- a/lib/gfx/readback/readback.hpp
++++ b/lib/gfx/readback/readback.hpp
+@@ -136,6 +136,9 @@ void initialize();
+ void shutdown();
+ bool supported() noexcept;
+ void set_supported(bool supported) noexcept;
++// ffcc-pc patch 0060: with MSAA only depth peeks are supported (sample 0 of the multisampled depth)
++bool msaa_peeks_only() noexcept;
++void set_msaa_peeks_only(bool on) noexcept;
+ 
+ StreamHandle create_stream();
+ void destroy_stream(StreamHandle stream);
+diff --git a/lib/gx/readback.cpp b/lib/gx/readback.cpp
+index e79f6b2..a9d0e06 100644
+--- a/lib/gx/readback.cpp
++++ b/lib/gx/readback.cpp
+@@ -97,6 +97,9 @@ GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekReques
+     if (request.kind != AURORA_READBACK_PEEK_Z && request.kind != AURORA_READBACK_PEEK_ARGB) {
+       return reject(fmt::format("invalid peek kind {}", static_cast<int>(request.kind)));
+     }
++    if (request.kind == AURORA_READBACK_PEEK_ARGB && msaa_peeks_only()) {   // ffcc-pc patch 0060
++      return GX_FALSE;
++    }
+     if (request.x >= logical.x || request.y >= logical.y) {
+       return reject(
+           fmt::format("EFB point ({}, {}) is outside the {}x{} EFB", request.x, request.y, logical.x, logical.y));
+@@ -117,6 +120,9 @@ GXBool capture_peeks(AuroraReadbackStream stream, const AuroraReadbackPeekReques
+ 
+ GXBool capture_copies(AuroraReadbackStream stream, const AuroraReadbackCopySrc* srcs, u32 count) {
+   ZoneScoped;
++  if (msaa_peeks_only()) {   // ffcc-pc patch 0060: with MSAA only depth peeks
++    return GX_FALSE;
++  }
+   if (!validate_capture(stream, srcs, count)) {
+     return GX_FALSE;
+   }

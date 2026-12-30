@@ -1,0 +1,235 @@
+ffcc-pc patch 0066: texture copies at their logical size, box-filtered (the blur family's low-resolution copy)
+
+Why: (resolution Nx; play's default "window" scales the EFB with the window). Aurora scales every texture
+copy's destination with the EFB, so a 320x224 copy of a 2x EFB has 640x448 texels. FFCC's blurs are made of
+one such low-resolution copy: CGraphic::CreateSmallBackTexture draws the picture at half size and copies it,
+and the depth of field (RenderDOF), the screen blur (RenderBlur, pppScreenBlur) and the characters' blur
+(pppBlurChara) magnify it over the screen. With as many texels as the screen the copy is no blur at all:
+measured (ffcc-pc, mog_paint's close-up, picture_tests' FAR score: the background's detail
+over Dolphin's) 1.35-1.45 at resolution=2x against 1.00 at 1x (the depth of field off: 3.3-4.4).
+
+What: GXAuroraSetCopyNative(on) (new header include/aurora/copy_native.h) writes GX_AURORA_COPY_NATIVE
+(0x0F02, GXAurora.h) to the FIFO; while on, copy_tex makes the texture at the size the game gave
+GXSetTexCopyDst instead of the scaled one (counted: GXAuroraCopyNativeCount). resolve_pass_into gives the
+copy's conversion a box size (Uniforms.boxTaps, the whole ratio of the source rectangle to the texture,
+1-8), and tex_copy_conv's sample_efb averages that many source texels per axis when it is above 1 (every
+conversion and the blit share it), so the native copy holds the mean of the EFB pixels each texel covers,
+as the console's half-size picture holds its own. Off (the default), or with the EFB at its logical size,
+nothing changes: the box is 1 and the copy as before.
+
+
+
+diff --git a/include/aurora/copy_native.h b/include/aurora/copy_native.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/copy_native.h
+@@ -0,0 +1,35 @@
++#ifndef AURORA_COPY_NATIVE_H
++#define AURORA_COPY_NATIVE_H
++
++/*
++ * ffcc-pc patch 0066: texture copies at their logical size when the EFB renders above it.
++ *
++ * Aurora scales a texture copy's destination with the EFB (a 320x224 copy of a 2x EFB is 640x448 texels),
++ * which keeps copies of the picture sharp at any internal resolution. A game whose blur is a low-resolution
++ * copy (FFCC's CGraphic::CreateSmallBackTexture: the picture drawn at half size and copied, then magnified
++ * over the screen by the depth of field, the screen blur and the characters' blur) loses that blur when the
++ * copy has as many texels as the screen: at 2x the depth of field's background kept 1.35-1.45 times the
++ * console's detail (picture_tests' FAR score).
++ *
++ * GXAuroraSetCopyNative(on) is written to the GX FIFO (in order with the copies): while on, a GXCopyTex makes
++ * its texture at the logical size the game gave GXSetTexCopyDst, each texel the mean of the EFB pixels it
++ * covers (a box filter: tex_copy_conv's minifying copy). Off (the default) is upstream's behaviour. At an
++ * EFB of the logical size nothing changes. GXAuroraCopyNativeCount(): copies whose size it changed.
++ */
++
++#ifdef __cplusplus
++#include <cstdint>
++
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++void GXAuroraSetCopyNative(unsigned char on);
++uint64_t GXAuroraCopyNativeCount(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/include/dolphin/gx/GXAurora.h b/include/dolphin/gx/GXAurora.h
+--- a/include/dolphin/gx/GXAurora.h
++++ b/include/dolphin/gx/GXAurora.h
+@@ -162,6 +162,12 @@
+  * (0 = end the probe; 1 = a GXAuroraDepthProbe follows, field by field as u32/f32).
+  */
+ #define GX_AURORA_DEPTH_PROBE 0x0F01
++
++/**
++ * ffcc-pc patch 0066: the next texture copies at their logical size (aurora/copy_native.h), followed by a u8
++ * (1 = on, 0 = off).
++ */
++#define GX_AURORA_COPY_NATIVE 0x0F02
+ 
+ #define GX2_SET_POLYGON_OFFSET 0x1000
+ 
+diff --git a/lib/dolphin/gx/GXAurora.cpp b/lib/dolphin/gx/GXAurora.cpp
+--- a/lib/dolphin/gx/GXAurora.cpp
++++ b/lib/dolphin/gx/GXAurora.cpp
+@@ -1,5 +1,6 @@
+ #include "dolphin/gx/GXAurora.h"
+ #include <aurora/depth_probe.h>
++#include <aurora/copy_native.h>
+ 
+ #include <limits>
+ 
+@@ -95,6 +96,15 @@
+ 
+ extern "C" uint64_t GXAuroraDepthProbeDraws(void) { return aurora::gx::depth_probe_draws(); }
+ 
++// ffcc-pc patch 0066: the next copies at their logical size (aurora/copy_native.h); never into a display list
++extern "C" void GXAuroraSetCopyNative(unsigned char on) {
++  if (aurora::gx::fifo::in_display_list()) {
++    return;
++  }
++  GX_WRITE_AURORA(GX_AURORA_COPY_NATIVE);
++  GX_WRITE_U8(on != 0 ? 1 : 0);
++}
++
+ void GXSetViewportRender(f32 left, f32 top, f32 wd, f32 ht, f32 nearz, f32 farz) {
+   GX_WRITE_AURORA(GX_AURORA_LOAD_VIEWPORT_RENDER);
+   GX_WRITE_F32(left);
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -9,7 +9,9 @@
+ #include "../vi/vi_internal.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
++#include <cstdint>
+ 
+ namespace {
+ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
+@@ -39,12 +41,23 @@
+   return (n < g_tex_copies && g_tex_copies - n <= 64) ? g_tex_copy_dest[n % 64] : nullptr;
+ }
+ 
++// ffcc-pc patch 0066 (aurora/copy_native.h): copies whose size GX_AURORA_COPY_NATIVE changed
++static std::atomic<uint64_t> g_copy_native_count{0};
++extern "C" uint64_t GXAuroraCopyNativeCount(void) { return g_copy_native_count.load(std::memory_order_relaxed); }
++
+ namespace aurora::gx {
+ void copy_tex(const void* dest, GXBool clear) noexcept {
+   g_tex_copy_dest[g_tex_copies % 64] = dest;
+   ++g_tex_copies;
+   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
+-  const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
++  auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
++  // ffcc-pc patch 0066: a native copy keeps the logical size; tex_copy_conv box-filters the scaled EFB into it
++  if (g_gxState.texCopyNative &&
++      (dstWidth != g_gxState.texCopyDstWidth || dstHeight != g_gxState.texCopyDstHeight)) {
++    dstWidth = std::max<u32>(g_gxState.texCopyDstWidth, 1);
++    dstHeight = std::max<u32>(g_gxState.texCopyDstHeight, 1);
++    g_copy_native_count.fetch_add(1, std::memory_order_relaxed);
++  }
+   const auto texCopyFmt = g_gxState.texCopyFmt;
+   const auto copy = texture::resolve_copy_texture({
+       .dest = dest,
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -1121,10 +1121,19 @@
+   prevPass.resolveSourceFormat = sourceFormat;
+   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
+   const auto srcH = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
++  // ffcc-pc patch 0066: a copy into a texture smaller than its source rectangle (aurora/copy_native.h) averages
++  // the k x k source pixels each texel covers (k the whole ratio, the smaller axis's); 1 = one sample (upstream)
++  uint32_t boxTaps = 1;
++  if (const auto& dst = prevPass.resolveTarget; dst && dst->size.width > 0 && dst->size.height > 0) {
++    const uint32_t kx = static_cast<uint32_t>(rect.width) / dst->size.width;
++    const uint32_t ky = static_cast<uint32_t>(rect.height) / dst->size.height;
++    boxTaps = std::clamp<uint32_t>(std::min(kx, ky), 1u, 8u);
++  }
+   const tex_copy_conv::Uniforms uniforms{
+       .offset = {static_cast<float>(rect.x) / srcW, static_cast<float>(rect.y) / srcH},
+       .scale = {static_cast<float>(rect.width) / srcW, static_cast<float>(rect.height) / srcH},
+       .opaqueAlpha = !gx::efb_has_alpha(sourceFormat),
++      .boxTaps = boxTaps,
+   };
+   prevPass.resolveUniformRange = push_uniform(uniforms);
+   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
+diff --git a/lib/gfx/tex_copy_conv.cpp b/lib/gfx/tex_copy_conv.cpp
+--- a/lib/gfx/tex_copy_conv.cpp
++++ b/lib/gfx/tex_copy_conv.cpp
+@@ -29,6 +29,7 @@
+     offset: vec2f,
+     scale: vec2f,
+     opaqueAlpha: u32,
++    boxTaps: u32,
+ };
+ @group(0) @binding(2) var<uniform> ubuf: Uniforms;
+ 
+@@ -56,7 +57,22 @@
+ }
+ 
+ fn sample_efb(uv: vec2f) -> vec4f {
+-    let c = textureSample(src, src_samp, uv);
++    var c: vec4f;
++    if (ubuf.boxTaps > 1u) {
++        // ffcc-pc patch 0066: a minifying copy, the mean of the k x k source texels this texel covers (their centres)
++        let k = ubuf.boxTaps;
++        let texel = 1.0 / vec2f(textureDimensions(src));
++        let first = uv + (0.5 - 0.5 * f32(k)) * texel;
++        var sum = vec4f(0.0);
++        for (var j = 0u; j < k; j++) {
++            for (var i = 0u; i < k; i++) {
++                sum += textureSampleLevel(src, src_samp, first + vec2f(f32(i), f32(j)) * texel, 0.0);
++            }
++        }
++        c = sum / f32(k * k);
++    } else {
++        c = textureSample(src, src_samp, uv);
++    }
+     return vec4f(c.rgb, select(c.a, 1.0, ubuf.opaqueAlpha != 0u));
+ }
+ 
+diff --git a/lib/gfx/tex_copy_conv.hpp b/lib/gfx/tex_copy_conv.hpp
+--- a/lib/gfx/tex_copy_conv.hpp
++++ b/lib/gfx/tex_copy_conv.hpp
+@@ -17,7 +17,8 @@
+   Vec2<float> offset;
+   Vec2<float> scale{1.f, 1.f};
+   uint32_t opaqueAlpha = 0;
+-  std::array<uint32_t, 3> _pad{};
++  uint32_t boxTaps = 1;   // ffcc-pc patch 0066: source texels per destination texel on each axis (a minifying copy)
++  std::array<uint32_t, 2> _pad{};
+ };
+ static_assert(sizeof(Uniforms) == 32);
+ 
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -838,6 +838,8 @@
+     if (sReplay == nullptr) {
+       evict_copy_texture(dest);
+     }
++  } else if (subCmd == GX_AURORA_COPY_NATIVE) {   // ffcc-pc patch 0066 (aurora/copy_native.h)
++    g_gxState.texCopyNative = reader.read<u8>() != 0;
+   } else if (subCmd == GX_AURORA_DEPTH_PROBE) {   // ffcc-pc patch 0046 (aurora/depth_probe.h)
+     const bool on = reader.read<u8>() != 0;
+     auto& probe = g_gxState.depthProbe;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -412,6 +412,7 @@
+   u32 texCopyDstWidth = 0;
+   u32 texCopyDstHeight = 0;
+   bool texCopyDstWide = false;
++  bool texCopyNative = false;   // ffcc-pc patch 0066: copies at their logical size (aurora/copy_native.h)
+   const void* texCopyDest = nullptr;
+   absl::flat_hash_map<const void*, CopyTextureRef> copyTextures;
+   gfx::ClipRect dispCopySrc{0, 0, 640, 480};

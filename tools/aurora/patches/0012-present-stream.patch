@@ -1,0 +1,266 @@
+ffcc-pc patch 0012: a stream of present readbacks (every present over a range, as composited)
+
+Why: a constant flickering on
+the screen in play. Patch 0011 reads back one present at a time and a readback takes frames to come back, so
+it cannot show what consecutive presents put on the screen; port/present_log.h's probe and
+tools/port/present_tests.py need every present of a range.
+
+What: aurora_present_stream_request(count) / aurora_present_stream_next() (include/aurora/
+present_readback.h). The next `count` primary presents (record_xfb_present) are each read back as
+patch 0011's single readback is (render_readback: the very passes a surface gets, into an
+offscreen texture, mapped), queued in present order with the present's sequence number (primary
+presents since start) and whether that frame made a display copy (a pass with an xfbDst, i.e. a
+GXCopyDisp) of its own. Headless, each streamed present is recorded for the readback alone, as
+0011 does. Nothing changes without a request.
+
+
+
+diff --git a/include/aurora/present_readback.h b/include/aurora/present_readback.h
+index 9c224c6..2d5f1a0 100644
+--- a/include/aurora/present_readback.h
++++ b/include/aurora/present_readback.h
+@@ -29,6 +29,18 @@ extern "C" {
+ bool aurora_present_readback_request(void);
+ int aurora_present_readback_get(void* rgba8, size_t size, uint32_t* width, uint32_t* height);
+ 
++/*
++ * ffcc-pc patch 0012: a stream of present readbacks. aurora_present_stream_request(count) arms the
++ * next `count` primary presents; each is read back as above and queued in present order (false
++ * while a single readback or a stream is armed or in flight). aurora_present_stream_next() pops
++ * the oldest: 0 = none ready yet (some still in flight); -1 = the stream is done and empty;
++ * 2 = ready but `size` is short (*width, *height set, nothing popped); 1 = copied and popped, with
++ * *info = the present's sequence number (primary presents since start) << 1 | 1 when the frame
++ * presented had a display copy (GXCopyDisp) of its own; 3 = popped, that present's readback failed.
++ */
++bool aurora_present_stream_request(uint32_t count);
++int aurora_present_stream_next(void* rgba8, size_t size, uint32_t* width, uint32_t* height, uint64_t* info);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index bd10eda..aa8da3d 100644
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -16,6 +16,7 @@
+ #include <atomic>
+ #include <cstring>
+ #include <cmath>
++#include <deque>
+ #include <functional>
+ #include <mutex>
+ #include <ranges>
+@@ -386,11 +387,27 @@ struct Readback {
+   uint32_t width = 0;
+   uint32_t height = 0;
+   std::vector<uint8_t> rgba;
++  // ffcc-pc patch 0012: the present stream (one per present, queued in present order)
++  struct Item {
++    uint64_t info = 0;
++    bool ok = false;
++    uint32_t width = 0;
++    uint32_t height = 0;
++    std::vector<uint8_t> rgba;
++  };
++  uint32_t streamLeft = 0;       // presents still to take
++  uint32_t streamInflight = 0;   // taken, not yet queued
++  std::deque<Item> streamItems;
+ };
+ static Readback g_readback;
+ 
+-static void fail_readback() {
++static void fail_readback(const Request& request) {
+   std::lock_guard lock{g_readback.mutex};
++  if (request.stream) {
++    g_readback.streamItems.push_back({.info = request.streamInfo});
++    --g_readback.streamInflight;
++    return;
++  }
+   g_readback.taken = false;
+   g_readback.failed = true;
+ }
+@@ -401,7 +418,7 @@ static void render_readback(const Request& request) {
+   const auto format = request.target.format;
+   if (!width || !height || !request.source.view ||
+       (format != wgpu::TextureFormat::RGBA8Unorm && format != wgpu::TextureFormat::BGRA8Unorm)) {
+-    fail_readback();
++    fail_readback(request);
+     return;
+   }
+   const wgpu::TextureDescriptor textureDesc{
+@@ -437,13 +454,19 @@ static void render_readback(const Request& request) {
+   const auto commands = encoder.Finish(&bufferDescriptor);
+   webgpu::g_queue.Submit(1, &commands);
+   const bool bgra = format == wgpu::TextureFormat::BGRA8Unorm;
++  const bool stream = request.stream;
++  const uint64_t info = request.streamInfo;
+   buffer.MapAsync(wgpu::MapMode::Read, 0, bytes, wgpu::CallbackMode::AllowSpontaneous,
+-                  [buffer, width, height, rowPitch, bytes, bgra](wgpu::MapAsyncStatus status, wgpu::StringView) {
++                  [buffer, width, height, rowPitch, bytes, bgra, stream, info](wgpu::MapAsyncStatus status,
++                                                                              wgpu::StringView) {
+                     const auto* data = status == wgpu::MapAsyncStatus::Success
+                                            ? static_cast<const uint8_t*>(buffer.GetConstMappedRange(0, bytes))
+                                            : nullptr;
+                     if (data == nullptr) {
+-                      fail_readback();
++                      Request failed;
++                      failed.stream = stream;
++                      failed.streamInfo = info;
++                      fail_readback(failed);
+                       return;
+                     }
+                     std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+@@ -459,6 +482,12 @@ static void render_readback(const Request& request) {
+                     }
+                     buffer.Unmap();
+                     std::lock_guard lock{g_readback.mutex};
++                    if (stream) {
++                      g_readback.streamItems.push_back(
++                          {.info = info, .ok = true, .width = width, .height = height, .rgba = std::move(rgba)});
++                      --g_readback.streamInflight;
++                      return;
++                    }
+                     g_readback.rgba = std::move(rgba);
+                     g_readback.width = width;
+                     g_readback.height = height;
+@@ -477,6 +506,16 @@ bool take_readback_request() noexcept {
+   return true;
+ }
+ 
++bool take_stream_request() noexcept {
++  std::lock_guard lock{g_readback.mutex};
++  if (!g_readback.streamLeft) {
++    return false;
++  }
++  --g_readback.streamLeft;
++  ++g_readback.streamInflight;
++  return true;
++}
++
+ void submit(const Request& request) {
+   const auto& snapshot = request.target;
+   if (request.readback) {
+@@ -747,7 +786,7 @@ extern "C" {
+ bool aurora_present_readback_request(void) {
+   auto& rb = aurora::gfx::present::g_readback;
+   std::lock_guard lock{rb.mutex};
+-  if (rb.armed || rb.taken) {
++  if (rb.armed || rb.taken || rb.streamLeft || rb.streamInflight) {
+     return false;
+   }
+   rb.armed = true;
+@@ -780,4 +819,44 @@ int aurora_present_readback_get(void* rgba8, size_t size, uint32_t* width, uint3
+   rb.rgba.clear();
+   return 1;
+ }
++
++// ffcc-pc patch 0012: the present stream
++bool aurora_present_stream_request(uint32_t count) {
++  auto& rb = aurora::gfx::present::g_readback;
++  std::lock_guard lock{rb.mutex};
++  if (!count || rb.armed || rb.taken || rb.streamLeft || rb.streamInflight) {
++    return false;
++  }
++  rb.streamItems.clear();
++  rb.streamLeft = count;
++  return true;
++}
++
++int aurora_present_stream_next(void* rgba8, size_t size, uint32_t* width, uint32_t* height, uint64_t* info) {
++  auto& rb = aurora::gfx::present::g_readback;
++  std::lock_guard lock{rb.mutex};
++  if (rb.streamItems.empty()) {
++    return rb.streamLeft || rb.streamInflight ? 0 : -1;
++  }
++  auto& item = rb.streamItems.front();
++  if (info != nullptr) {
++    *info = item.info;
++  }
++  if (!item.ok) {
++    rb.streamItems.pop_front();
++    return 3;
++  }
++  if (width != nullptr) {
++    *width = item.width;
++  }
++  if (height != nullptr) {
++    *height = item.height;
++  }
++  if (rgba8 == nullptr || size < item.rgba.size()) {
++    return 2;
++  }
++  std::memcpy(rgba8, item.rgba.data(), item.rgba.size());
++  rb.streamItems.pop_front();
++  return 1;
++}
+ }
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index 35495c7..199aeca 100644
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -35,6 +35,10 @@ struct Request {
+   // ffcc-pc patch 0011: also render this present into an offscreen texture of the target's size
+   // and read it back (aurora_present_readback_*); with no target state (headless) only that
+   bool readback = false;
++  // ffcc-pc patch 0012: part of a present stream (aurora_present_stream_*): queued, not single;
++  // streamInfo = the present's sequence number << 1 | its frame had a display copy
++  bool stream = false;
++  uint64_t streamInfo = 0;
+ };
+ 
+ TargetSnapshot snapshot(PresentTargetId id, bool primary = false);
+@@ -42,6 +46,8 @@ void submit(const Request& request);
+ // ffcc-pc patch 0011: true once per aurora_present_readback_request (the game thread's next primary
+ // present takes it)
+ bool take_readback_request() noexcept;
++// ffcc-pc patch 0012: true when the next primary present belongs to an armed present stream (taken)
++bool take_stream_request() noexcept;
+ void shutdown();
+ void set_vsync(bool enabled) noexcept;
+ bool bind_xfb_surface(wgpu::Surface&& surface, const AuroraSurfaceDesc& desc);
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index 250126e..f318269 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -697,20 +697,39 @@ void record_xfb_present(imgui::DrawData drawData, wgpu::BindGroup rmlBindGroup,
+   const auto& efb = frame.efb;
+   // ffcc-pc patch 0011: an armed present readback is taken by this present; headless (no target)
+   // the present is recorded for the readback alone, at the display size (efb.size's native size)
++  // ffcc-pc patch 0012: a present stream's item is taken the same way (one per primary present);
++  // its info is the present's sequence number and whether this frame made a display copy
++  static uint64_t s_presentSeq = 0;
++  const uint64_t seq = s_presentSeq++;
+   present::TargetSnapshot target = efb.xfb;
++  bool stream = false;
++  bool readback = false;
+   if (!target.state) {
+-    if (!efb.size.native_fb_width || !efb.size.native_fb_height || !present::take_readback_request()) {
++    if (!efb.size.native_fb_width || !efb.size.native_fb_height) {
++      return;
++    }
++    stream = present::take_stream_request();
++    if (!stream && !present::take_readback_request()) {
+       return;
+     }
+     target.size = efb.size;
+     target.format = color_format();
++    readback = true;
++  } else {
++    stream = present::take_stream_request();
++    readback = stream || present::take_readback_request();
++  }
++  bool copied = false;
++  for (const auto& pass : current_render_passes()) {
++    copied = copied || static_cast<bool>(pass.xfbDst);
+   }
+-  const bool readback = !efb.xfb.state || present::take_readback_request();
+ 
+   const bool resample = !rmlBindGroup || rmlOverlay;
+   auto request = record_present(std::move(target), xfb_present_source(), resample);
+   request.primary = true;
+   request.readback = readback;
++  request.stream = stream;
++  request.streamInfo = seq << 1 | (copied ? 1u : 0u);
+   request.imguiDrawData = std::move(drawData);
+   request.rmlBindGroup = std::move(rmlBindGroup);
+   request.rmlOverlay = rmlOverlay;

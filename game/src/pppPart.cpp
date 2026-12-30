@@ -1,0 +1,2499 @@
+#include "ffcc/ptrarray.h"
+#include "ffcc/pppPart.h"
+
+#include "ffcc/cflat_runtime2.h"
+#include "ffcc/map.h"
+#include "ffcc/p_map.h"
+#include "ffcc/game.h"
+#include "ffcc/p_tina.h"
+#include "ffcc/memory.h"
+#include "ffcc/sound.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/graphic.h"
+#include "ffcc/p_light.h"
+#include "ffcc/linkage.h"
+#include "ffcc/materialman.h"
+#include "ffcc/math.h"
+#include "ffcc/gobject.h"
+#include "ffcc/mapmesh.h"
+#include "ffcc/pppGetRotMatrixXYZ.h"
+#include "ffcc/pppGetRotMatrixXZY.h"
+#include "ffcc/pppGetRotMatrixYXZ.h"
+#include "ffcc/pppGetRotMatrixYZX.h"
+#include "ffcc/pppGetRotMatrixZXY.h"
+#include "ffcc/pppGetRotMatrixZYX.h"
+#include "ffcc/pppDrawMng.h"
+#include "ffcc/pppShape.h"
+extern "C" {
+extern float ppvScreenMatrixZbuff;
+}
+#if TARGET_PC
+#include "../../port/p5/picture.h"   // widescreen: backdrop cards (port_p5_ws_card)
+// port/p5/poses.cpp: phase 0 before a particle set draws, 1 after
+extern "C" void port_p5_part_draw(_pppMngSt* mng, int phase);
+#include "../../port/p5/drawonly.h"   // P-W1: a split-camera-only set drawn without a trace
+#endif /* TARGET_PC */
+#include "ffcc/gxfunc.h"
+
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+
+#if defined(VERSION_GCCJGC)
+#define PPPPART_LINE(line, usLine, jpLine) (jpLine)
+#elif defined(VERSION_GCCE01)
+#define PPPPART_LINE(line, usLine, jpLine) (usLine)
+#else
+#define PPPPART_LINE(line, usLine, jpLine) (line)
+#endif
+
+STATIC_ASSERT(sizeof(pppShapeGroupRaw) == 0x8);
+STATIC_ASSERT(offsetof(pppShapeGroupRaw, m_meshIndex) == 0x0);
+STATIC_ASSERT(offsetof(pppShapeGroupRaw, m_vertexCount) == 0x2);
+STATIC_ASSERT(offsetof(pppShapeGroupRaw, m_vertexIndices) == 0x4);
+STATIC_ASSERT(sizeof(_pppDataHead) == 0x20);
+STATIC_ASSERT(offsetof(_pppDataHead, m_cacheChunks) == 0x10);
+STATIC_ASSERT(offsetof(_pppDataHead, m_models) == 0x14);
+STATIC_ASSERT(offsetof(_pppDataHead, m_shapes) == 0x18);
+STATIC_ASSERT(offsetof(_pppDataHead, m_shapeGroups) == 0x1C);
+STATIC_ASSERT(offsetof(_pppProgSetDef, m_drawFlags) == 0xC);
+STATIC_ASSERT(offsetof(_pppProgSetDef, m_startFrame) == 0x10);
+STATIC_ASSERT(offsetof(_pppProgSetDef, m_stages) == 0x28);
+
+
+_pppMngSt* ppvMng;
+_pppEnvSt* ppvEnv;
+extern "C" {
+float ppvScreenMatrixXbuff = 0.0f;
+float ppvScreenMatrixYbuff = 0.0f;
+float ppvScreenMatrixZbuff = 0.0f;
+int ppvMemAllocErrorF = 0;
+int ppvSysStopPartF = 0;
+int ppvSysGoPartF = 0;
+int ppvUserStopPartF = 0;
+int ppvEmptyLoop = 0;
+unsigned char ppvIsLoopCalc = 0;
+unsigned char ppvIs2ndCalc = 0;
+void* ppvHookFuncTbl = 0;
+unsigned int pobjcounter = 0;
+}
+static unsigned char s_light_mode = 0;
+static unsigned char s_blend_mode = 0;
+static unsigned char s_fog_mode = 0;
+static unsigned char s_fog_blend_mode = 0;
+static unsigned char s_cull_mode = 0;
+static unsigned char s_ztest = 0;
+static unsigned char s_rgbwrite = 0;
+static unsigned char s_zwrite = 0;
+static float s_zoff = 0.0f;
+pppDrawMng ppvDrawMng;
+Mtx ppvCameraMatrix0 ATTRIBUTE_ALIGN(8);
+Mtx ppvCameraMatrix ATTRIBUTE_ALIGN(8);
+Mtx ppvWorldMatrix ATTRIBUTE_ALIGN(8);
+Mtx ppvWorldMatrixWood ATTRIBUTE_ALIGN(8);
+Mtx ppvFpCameraMatrixWood ATTRIBUTE_ALIGN(8);
+float ppvScreenMatrix0[4][4] ATTRIBUTE_ALIGN(8);
+Mtx44 ppvScreenMatrix ATTRIBUTE_ALIGN(8);
+Mtx ppvLightMatrix ATTRIBUTE_ALIGN(8);
+Mtx ppvColorMatrix ATTRIBUTE_ALIGN(8);
+float ppvChrScl[3] ATTRIBUTE_ALIGN(8);
+Mtx ppvUnitMatrix ATTRIBUTE_ALIGN(8);
+Vec ppvZeroVector ATTRIBUTE_ALIGN(8);
+CAmemCacheSet ppvAmemCacheSet;
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x8006640C
+ * EN Size: 56b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapPcs::CalcHitPosition(Vec* hitPosition)
+{
+	g_MapMng.m_hitMapObj->CalcHitPosition(hitPosition);
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x80044720
+ * EN Size: 116b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CMapPcs::CheckHitCylinder(Vec* cylinderBottom, Vec* direction, float radius, unsigned long hitMask)
+{
+	CMapCylinder cylinder;
+
+	cylinder.m_bottom = *cylinderBottom;
+	cylinder.m_axis = *direction;
+	cylinder.m_radius = radius;
+
+	return g_MapMng.CheckHitCylinder(&cylinder, direction, hitMask);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005773C
+ * PAL Size: 88b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppStopSe(_pppMngSt* pppMngSt, PPPSEST* pppSest)
+{
+	if (pppSest->m_soundEffectSlot >= 0 && pppSest->m_soundEffectHandle >= 0)
+	{
+		Sound.FadeOutSe3D(pppSest->m_soundEffectHandle, pppSest->m_soundEffectFadeFrames);
+		pppSest->m_soundEffectHandle = -1;
+	}
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppUnitMatrix(pppFMATRIX& pppFMtx)
+{ 
+	PSMTXIdentity(pppFMtx.value);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005767C
+ * PAL Size: 160b
+ * EN Address: 0x8006222C
+ * EN Size: 144b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppRotMatrix(pppFMATRIX& dst, pppFMATRIX src, Vec rot)
+{
+	pppFMATRIX Rx;
+	pppFMATRIX Ry;
+	pppFMATRIX Rz;
+	pppFMATRIX R;
+
+	PSMTXRotRad(Rx.value, 'x', rot.x);
+	PSMTXRotRad(Ry.value, 'y', rot.y);
+	PSMTXRotRad(Rz.value, 'z', rot.z);
+	PSMTXConcat(Ry.value, Rz.value, R.value);
+	PSMTXConcat(Rx.value, R.value, R.value);
+	PSMTXConcat(R.value, src.value, dst.value);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppApplyMatrix(Vec& destination, pppFMATRIX pppFMatrix, Vec source)
+{ 
+	PSMTXMultVecSR(pppFMatrix.value, &source, &destination);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppAddVector(Vec& ab, Vec a, Vec b)
+{ 
+	PSVECAdd(&a, &b, &ab);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppScaleVectorXYZ(Vec& outVec, Vec inVec, float scale)
+{ 
+	PSVECScale(&inVec, &outVec, scale);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppScaleVector(Vec& outVec, Vec inVec, float scale)
+{
+	PSVECScale(&inVec, &outVec, scale);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppGetRowVector(pppFMATRIX& pppFMtx, Vec& vecA, Vec& vecB, Vec& vecC, Vec& vecD)
+{
+	vecA.x = pppFMtx.value[0][0];
+	vecA.y = pppFMtx.value[1][0];
+	vecA.z = pppFMtx.value[2][0];
+
+	vecB.x = pppFMtx.value[0][1];
+	vecB.y = pppFMtx.value[1][1];
+	vecB.z = pppFMtx.value[2][1];
+
+	vecC.x = pppFMtx.value[0][2];
+	vecC.y = pppFMtx.value[1][2];
+	vecC.z = pppFMtx.value[2][2];
+
+	vecD.x = pppFMtx.value[0][3];
+	vecD.y = pppFMtx.value[1][3];
+	vecD.z = pppFMtx.value[2][3];
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppSetRowVector(pppFMATRIX& pppFMtx, Vec& vecA, Vec& vecB, Vec& vecC, Vec& vecD)
+{
+	pppFMtx.value[0][0] = vecA.x;
+	pppFMtx.value[1][0] = vecA.y;
+	pppFMtx.value[2][0] = vecA.z;
+
+	pppFMtx.value[0][1] = vecB.x;
+	pppFMtx.value[1][1] = vecB.y;
+	pppFMtx.value[2][1] = vecB.z;
+
+	pppFMtx.value[0][2] = vecC.x;
+	pppFMtx.value[1][2] = vecC.y;
+	pppFMtx.value[2][2] = vecC.z;
+
+	pppFMtx.value[0][3] = vecD.x;
+	pppFMtx.value[1][3] = vecD.y;
+	pppFMtx.value[2][3] = vecD.z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 800574a0
+ * PAL Size: 84b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppNormalize(Vec& dest, Vec source)
+{ 
+	float zero = 0.0f;
+	if ((source.x == zero) && (source.y == zero) && (source.z == zero)) {
+		return;
+	}
+	PSVECNormalize(&source, &dest);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppOuterProduct(Vec& ab, Vec a, Vec b)
+{ 
+	PSVECCrossProduct(&a, &b, &ab);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppCopyMatrix(pppFMATRIX& dest, pppFMATRIX source)
+{ 
+	PSMTXCopy(source.value, dest.value);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppMulMatrix(pppFMATRIX& ab, pppFMATRIX a, pppFMATRIX b)
+{ 
+	PSMTXConcat(a.value, b.value, ab.value);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800573F0
+ * PAL Size: 28b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppCopyVector(Vec& dest, Vec source)
+{
+	dest.x = source.x;
+	dest.y = source.y;
+	dest.z = source.z;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppSubVector(Vec& dest, Vec a, Vec b)
+{ 
+	PSVECSubtract(&a, &b, &dest);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80057388
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+float pppVectorLength(Vec vec)
+{
+	Vec zeroVec;
+
+	zeroVec.x = 0.0f;
+	zeroVec.y = 0.0f;
+	zeroVec.z = 0.0f;
+
+	return PSVECDistance(&vec, &zeroVec);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppCreateHeap(_pppEnvSt* pppEnvSt, unsigned long heapSize)
+{
+	pppEnvSt->m_stagePtr = Memory.CreateStage(heapSize, "CPartPcs.heap", 0);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppDestroyHeap(_pppEnvSt* pppEnvSt)
+{
+	Memory.DestroyStage(pppEnvSt->m_stagePtr);
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 196b
+ * EN Address: 0x80063104
+ * EN Size: 300b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void pppDeletePObject(_pppPObject* object)
+{
+    _pppPDataVal* owner = object->m_link.m_owner;
+    _pppProgSetDef* progSet = owner->m_programSetDef;
+    for (int stageIndex = 0; stageIndex < progSet->m_numStages; stageIndex++) {
+        _pppCtrlTable* stage = &progSet->m_stages[stageIndex];
+        if (stage->m_prog != 0 && stage->m_prog->m_pppFunctionDestructor != 0) {
+            ((pppProgDestructCallback)stage->m_prog->m_pppFunctionDestructor)(&object->m_link, stage);
+        }
+    }
+    if (--owner->m_activeCount == 0) {
+        owner->m_pppPObjLink = 0;
+    } else if (owner->m_pppPObjLink == &object->m_link) {
+        owner->m_pppPObjLink = object->m_link.m_next;
+    }
+    if (object != 0) {
+        Memory.Free(object);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 260b
+ * EN Address: 0x80062718
+ * EN Size: 128b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline void pppFreePObjectPrio(_pppMngSt* mng)
+{
+    _pppPObject* obj = (_pppPObject*)mng->m_pppPObjLinkHead.m_next;
+    _pppPObjLink* prev = &mng->m_pppPObjLinkHead;
+    while (obj != 0) {
+        _pppPObject* next = (_pppPObject*)obj->m_link.m_next;
+        if (obj->m_link.m_owner->m_programSetDef->m_drawFlagBits.m_keepOnHeap == 0) {
+            prev->m_next = &next->m_link;
+            pppDeletePObject(obj);
+        } else {
+            prev = &obj->m_link;
+        }
+        obj = next;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 580b
+ * EN Address: 0x80062798
+ * EN Size: 284b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int pppFreeMngStPrioForHeap(char* denied)
+{
+    int i;
+    _pppMngSt* selectedMngSt = 0;
+    int selectedPrio = 1;
+    int selectedPrioTime;
+    for (i = 0; i < 0x180; i++) {
+        if (denied[i] == 0) {
+            _pppMngSt* candidate = &PartMng.m_pppMng[i];
+            if (candidate->m_baseTime != -0x1000 && candidate->m_kind != 0) {
+                u8 prio = candidate->m_prio;
+                if (prio > 1) {
+                    if (selectedPrio < prio) {
+                        selectedPrioTime = candidate->m_prioTime;
+                        selectedPrio = prio;
+                        selectedMngSt = candidate;
+                    } else if (selectedPrio == prio && selectedPrioTime < candidate->m_prioTime) {
+                        selectedPrioTime = candidate->m_prioTime;
+                        selectedMngSt = candidate;
+                    }
+                }
+            }
+        }
+    }
+    if (selectedMngSt == 0) {
+        return 0;
+    }
+    denied[selectedMngSt - PartMng.m_pppMng] = 1;
+    pppFreePObjectPrio(selectedMngSt);
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80057008
+ * PAL Size: 780b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void* pppMemAlloc(unsigned long allocSize, CMemory::CStage* stage, char* file, int line)
+{
+	int firstAllocFailure = 1;
+	int canRetry;
+	void* allocation;
+	char denied[0x180];
+
+	ppvMemAllocErrorF = 0;
+	do
+	{
+		allocation = Memory._Alloc(allocSize, stage, file, line, 1);
+		if (allocation != 0)
+		{
+			goto allocDone;
+		}
+
+		if (firstAllocFailure)
+		{
+			firstAllocFailure = 0;
+			memset(denied, 0, sizeof(denied));
+
+			s32 currentIdx = ppvMng - PartMng.m_pppMng;
+			denied[currentIdx] = 1;
+		}
+
+		canRetry = pppFreeMngStPrioForHeap(denied);
+	}
+	while (canRetry);
+
+	pppHeapCheckLeak(ppvEnv->m_stagePtr);
+	PartMng.pppDumpMngSt();
+	ppvMemAllocErrorF = 1;
+allocDone:
+	return allocation;
+}
+
+#ifdef VERSION_GCCP01
+/*
+ * --INFO--
+ * PAL Address: 80056d20
+ * PAL Size: 744b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void* pppMemAllocNoReport(unsigned long allocSize, CMemory::CStage* stage, char* file, int line)
+{
+	int firstAllocFailure = 1;
+	int canRetry;
+	void* allocation;
+	char denied[0x180];
+
+	ppvMemAllocErrorF = 0;
+	do
+	{
+		allocation = Memory._Alloc(allocSize, stage, file, line, 1);
+		if (allocation != 0)
+		{
+			goto allocDone;
+		}
+
+		if (firstAllocFailure)
+		{
+			firstAllocFailure = 0;
+			memset(denied, 0, sizeof(denied));
+
+			s32 currentIdx = ppvMng - PartMng.m_pppMng;
+			denied[currentIdx] = 1;
+		}
+
+		canRetry = pppFreeMngStPrioForHeap(denied);
+	}
+	while (canRetry);
+
+	ppvMemAllocErrorF = 1;
+	return 0;
+allocDone:
+	return allocation;
+}
+#endif
+
+/*
+ * --INFO--
+ * PAL Address: 0x80056CEC
+ * PAL Size: 52b
+ * EN Address: 0x80062A54
+ * EN Size: 64b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppMemFree(void* allocation)
+{
+	if (allocation != 0)
+	{
+		Memory.Free(allocation);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80056ca0
+ * PAL Size: 76b
+ * EN Address: 0x80062A94
+ * EN Size: 88b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+unsigned long pppHeapUseRate(CMemory::CStage* stage)
+{
+	unsigned long heapTotal;
+	unsigned long heapUseRate;
+	unsigned long heapUnused;
+
+	stage->heapInfo(heapTotal, heapUseRate, heapUnused);
+	if (heapTotal == 0) {
+		return 10000;
+	}
+
+	return (heapUseRate * 10000) / heapTotal;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80056c74
+ * PAL Size: 44b
+ * EN Address: 0x80062AEC
+ * EN Size: 52b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppHeapCheckLeak(CMemory::CStage* stage)
+{
+	stage->heapWalker(2, 0, 0xFFFFFFFF);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80056b0c
+ * PAL Size: 360b
+ * EN Address: 0x80062C50
+ * EN Size: 620b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC
+static int pppSlotCheckOn();
+static void pppSlotCheck(_pppPObject* obj, _pppProgSetDef* ps, int stage, const u32* before, const char* where);
+static void pppSlotSnap(_pppPObject* obj, _pppProgSetDef* ps, u32* out, const char* where);
+#endif
+static void callCon2Prog(_pppPObject* pObject)
+{
+	_pppPDataVal* owner = pObject->m_link.m_owner;
+	_pppProgSetDef* progSet = owner->m_programSetDef;
+
+	ppvIsLoopCalc = 1;
+
+	int stageIdx = 0;
+	u32* initWork = (u32*)(((u8*)pObject) + progSet->m_workBaseOffset);
+	for (; stageIdx < progSet->m_numStages; stageIdx++)
+	{
+		_pppCtrlTable* stage = &progSet->m_stages[stageIdx];
+		pppProg* prog = stage->m_prog;
+		if (prog != 0)
+		{
+			if (prog->m_pppFunctionConstructor3 != 0)
+			{
+				((pppProgConstruct3Callback)prog->m_pppFunctionConstructor3)(pObject, stage);
+			}
+			else
+			{
+				*initWork++ = stage->m_unk8;
+				if (prog->m_pppFunctionConstructor2 != 0)
+				{
+#if TARGET_PC
+					// the table's Con2 entries are (pObject, ctrlTable) functions (pppPointCon,
+					// pppAcceleCon, ...); the GameCube code calls them with r4 still holding `stage`
+					// (asm callCon2Prog: addi r4, r29, 0x28 stays live through the bctrl), so pass it
+					((pppProgConstruct3Callback)prog->m_pppFunctionConstructor2)(pObject, stage);
+#else
+					((pppProgConstruct2Callback)prog->m_pppFunctionConstructor2)(pObject);
+#endif /* TARGET_PC */
+				}
+			}
+		}
+	}
+
+	pObject->m_graphId = 0;
+	while (pObject->m_graphId <= progSet->m_endFrame)
+	{
+		int stageCount = 0;
+		for (; stageCount < progSet->m_numStages; stageCount++)
+		{
+			_pppCtrlTable* stage = &progSet->m_stages[stageCount];
+			pppProg* prog = stage->m_prog;
+#if TARGET_PC
+			// the per-stage slots are allocated sizeof(u32) each (pppCreatePObject): 32-bit slots
+			GCPtr<s32>* slotPtr = &((GCPtr<s32>*)(((u8*)pObject) + progSet->m_workBaseOffset))[stageCount];
+			s32* nextSlot = (s32*)(((u8*)slotPtr->get()) + stage->m_workOffset);
+#else
+			s32** slotPtr = &((s32**)(((u8*)pObject) + progSet->m_workBaseOffset))[stageCount];
+			s32* nextSlot = (s32*)(((u8*)*slotPtr) + stage->m_workOffset);
+#endif
+
+			if (*nextSlot == pObject->m_graphId)
+			{
+				*slotPtr = nextSlot;
+			}
+			if (prog != 0 && prog->m_pppFunctionOperation != 0 && prog->m_pppFunctionConstructor2 != 0)
+			{
+#if TARGET_PC
+				u32 snap[64];
+				if (pppSlotCheckOn()) pppSlotSnap(pObject, progSet, snap, "con2");
+				((pppProgOperationCallback)prog->m_pppFunctionOperation)(pObject, *slotPtr, stage);
+				if (pppSlotCheckOn()) pppSlotCheck(pObject, progSet, stageCount, snap, "con2");
+#else
+				((pppProgOperationCallback)prog->m_pppFunctionOperation)(pObject, *slotPtr, stage);
+#endif
+			}
+		}
+
+		pObject->m_graphId += 0x1000;
+	}
+
+	ppvIsLoopCalc = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 140b
+ * EN Address: 0x80062EBC
+ * EN Size: 256b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline void callConProg(_pppPObject* object)
+{
+	s32 stageIndex = 0;
+	_pppProgSetDef* freshSet = object->m_link.m_owner->m_programSetDef;
+	u32* initWork = (u32*)(((u8*)object) + freshSet->m_workBaseOffset);
+	for (; stageIndex < freshSet->m_numStages; stageIndex++)
+	{
+		_pppCtrlTable* entry = &freshSet->m_stages[stageIndex];
+		pppProg* prog = entry->m_prog;
+		*initWork++ = entry->m_unk8;
+		if (prog != 0 && prog->m_pppFunctionConstructor != 0)
+		{
+			((pppProgConstructCallback)prog->m_pppFunctionConstructor)(&object->m_link, entry);
+#if TARGET_PC
+			if (pppSlotCheckOn())
+			{
+				// the slots set so far hold their stages' first steps
+				u32 want[64];
+				for (s32 s = 0; s <= stageIndex && s < 64; s++)
+					want[s] = (u32)freshSet->m_stages[s].m_unk8;
+				for (s32 s = stageIndex + 1; s < freshSet->m_numStages && s < 64; s++)
+					want[s] = ((u32*)(((u8*)object) + freshSet->m_workBaseOffset))[s];
+				pppSlotCheck(object, freshSet, stageIndex, want, "construct");
+			}
+#endif
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800566ac
+ * PAL Size: 1120b
+ * EN Address: 0x80062FBC
+ * EN Size: 328b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+_pppPObject* pppCreatePObject(_pppMngSt* pppMngSt, _pppPDataVal* pppPDataVal)
+{
+	_pppProgSetDef* programSet = pppPDataVal->m_programSetDef;
+	_pppPObject* newObject = (_pppPObject*)pppMemAlloc(
+		programSet->m_workBaseOffset + programSet->m_numStages * sizeof(u32),
+		ppvEnv->m_stagePtr, "pppPart.cpp", PPPPART_LINE(0x305, 0x2DC, 0x2DB));
+
+	if (newObject == 0)
+	{
+		return 0;
+	}
+
+#if TARGET_PC
+	port_fr_born(newObject);   // an address used again is another particle object
+#endif
+	newObject->m_graphId = 0;
+	newObject->m_drawMatrixPtr = 0;
+	newObject->m_field74 = 0;
+	newObject->m_link.m_owner = pppPDataVal;
+	newObject->m_field7C = 1;
+
+	_pppPObjLink* iter = pppMngSt->m_pppPObjLinkHead.m_next;
+	if (iter == 0)
+	{
+		pppPDataVal->m_pppPObjLink = &newObject->m_link;
+		pppMngSt->m_pppPObjLinkHead.m_next = &newObject->m_link;
+		newObject->m_link.m_next = 0;
+	}
+	else if (pppPDataVal->m_pppPObjLink != 0)
+	{
+		newObject->m_link.m_next = pppPDataVal->m_pppPObjLink->m_next;
+		pppPDataVal->m_pppPObjLink->m_next = &newObject->m_link;
+	}
+	else
+	{
+		_pppPObjLink* prev = &pppMngSt->m_pppPObjLinkHead;
+		s16 sortKey = programSet->m_sortKey;
+		do
+		{
+			_pppProgSetDef* iterSet = iter->m_owner->m_programSetDef;
+			if (iterSet->m_sortKey >= sortKey)
+			{
+				pppPDataVal->m_pppPObjLink = &newObject->m_link;
+				prev->m_next = &newObject->m_link;
+				newObject->m_link.m_next = iter;
+				goto done_insert;
+			}
+			prev = iter;
+			iter = iter->m_next;
+		} while (iter != 0);
+		pppPDataVal->m_pppPObjLink = &newObject->m_link;
+		prev->m_next = &newObject->m_link;
+		newObject->m_link.m_next = 0;
+	}
+
+done_insert:
+	pppPDataVal->m_activeCount++;
+	callConProg(newObject);
+	return newObject;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 136b
+ * EN Address: 0x80064034
+ * EN Size: 176b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void pppCacheUnLoadModel(short* modelList, _pppDataHead* pppDataHead)
+{
+	short modelCount = *modelList;
+	modelList++;
+	short i;
+	_pppDataHead* const head = pppDataHead;
+	for (i = 0; i < modelCount; i++)
+	{
+		pppModelSt* model = head->m_models[*modelList++];
+		ppvAmemCacheSet.Release(model->m_cacheId);
+		model->pppCacheUnLoadModelTexture(PartMng.m_materialSet, &ppvAmemCacheSet);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 108b
+ * EN Address: 0x800640E4
+ * EN Size: 152b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void pppCacheUnLoadShape(short* shapeList, _pppDataHead* head)
+{
+	short shapeCount = *shapeList;
+	short i = 0;
+	shapeList++;
+	while (i < shapeCount)
+	{
+		short shapeIndex = *shapeList;
+		shapeList++;
+		pppShapeSt* shape = head->m_shapes[shapeIndex];
+		pppCacheUnLoadShapeTexture(shape, PartMng.m_materialSet);
+		i++;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 800563fc
+ * PAL Size: 688b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void _pppAllFreePObject(_pppMngSt* pppMngSt)
+{
+	Graphic._WaitDrawDone("pppPart.cpp", PPPPART_LINE(0x362, 0x339, 0x338));
+
+	_pppMngSt* oldMngSt = ppvMng;
+	ppvMng = pppMngSt;
+
+	pppStopSe(pppMngSt, &pppMngSt->m_soundEffectData);
+
+	for (_pppPObjLink* obj = pppMngSt->m_pppPObjLinkHead.m_next; obj != 0;)
+	{
+		_pppPObjLink* next = obj->m_next;
+		pppDeletePObject((_pppPObject*)obj);
+		obj = next;
+	}
+
+	pppMngSt->m_pppPObjLinkHead.m_next = 0;
+	if (pppMngSt->m_pppPDataVals != 0)
+	{
+		if (pppMngSt->m_pppPDataVals != 0)
+		{
+			Memory.Free(pppMngSt->m_pppPDataVals);
+		}
+		pppMngSt->m_pppPDataVals = 0;
+	}
+
+	ppvHookFuncTbl = 0;
+	pppMngSt->m_baseTime = -0x1000;
+
+	if (Game.m_currentSceneId != 7)
+	{
+		if (pppMngSt->m_hasMapRef != 0)
+		{
+			CPartMng::PppPdtSlot* slot = (CPartMng::PppPdtSlot*)pppMngSt->m_pppResSet;
+			pppCacheChunk* chunk = &slot->m_pppDataHead->m_cacheChunks[pppMngSt->m_partIndex];
+			if (chunk->m_cacheIndex != -1)
+			{
+				ppvAmemCacheSet.Release(chunk->m_cacheIndex);
+			}
+
+			if (pppMngSt->m_mapTexLoaded != 0)
+			{
+				long* pdt = chunk->m_pdt;
+				short* modelIndices = (short*)((u8*)pdt + pdt[4]);
+				short* shapeIndices = (short*)((u8*)pdt + pdt[5]);
+				pppCacheUnLoadModel(modelIndices, ((CPartMng::PppPdtSlot*)pppMngSt->m_pppResSet)->m_pppDataHead);
+				pppCacheUnLoadShape(shapeIndices, ((CPartMng::PppPdtSlot*)pppMngSt->m_pppResSet)->m_pppDataHead);
+			}
+		}
+
+		pppMngSt->m_mapTexLoaded = 0;
+		pppMngSt->m_hasMapRef = 0;
+	}
+
+	Graphic._WaitDrawDone("pppPart.cpp", PPPPART_LINE(0x3A1, 0x378, 0x377));
+	ppvMng = oldMngSt;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 108b
+ * EN Address: 0x80066190
+ * EN Size: 108b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float CGObject::GetModelAlpha()
+{
+	u8 hasModel = 0;
+	if (m_charaModelHandle != 0 && m_charaModelHandle->m_model != 0) {
+		hasModel = 1;
+	}
+	float alpha;
+	if (hasModel != 0) {
+		alpha = m_charaModelHandle->m_model->m_lightAlpha;
+	} else {
+		alpha = m_currentAlpha;
+	}
+	return alpha;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x800661FC
+ * EN Size: 64b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CGObject::IsDisp()
+{
+	return (m_displayFlags & 1) != 0 && (m_displayFlags & 0x400000) == 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x8006623C
+ * EN Size: 16b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CGObject::IsFirstDraw()
+{
+	return m_weaponNodeFlagBits.m_unk40;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 296b
+ * EN Address: 0x80063494
+ * EN Size: 260b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSetBindChrSync(_pppMngSt* pppMngSt)
+{
+	if (pppMngSt->m_ownerFacing == 0) {
+		pppMngSt->m_ownerFacing = pppMngSt->m_owner->IsFirstDraw();
+	}
+
+	if (pppMngSt->m_ownerFlagsInitialized == 0) {
+		pppMngSt->m_slotVisible = pppMngSt->m_owner->IsDisp();
+	}
+
+	if (pppMngSt->m_nodeScaleInitialized == 0) {
+		pppMngSt->m_ownerScale = pppMngSt->m_owner->GetModelAlpha();
+		if (0.0 == pppMngSt->m_ownerScale) {
+			pppMngSt->m_useOwnerScaleSign = 1;
+		} else if (1.0 == pppMngSt->m_ownerScale) {
+			pppMngSt->m_useOwnerScaleSign = 0;
+		} else {
+			pppMngSt->m_useOwnerScaleSign = 1;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80055b80
+ * PAL Size: 2172b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSetMatrix(_pppMngSt* pppMngSt)
+{
+	Vec tmpPos;
+	Mtx nodeMtx ATTRIBUTE_ALIGN(8);
+	Vec scaleAxis0;
+	Vec scaleAxis1;
+	Vec scaleAxis2;
+	Vec localAxis0;
+	Vec localAxis1;
+	Vec localAxis2;
+
+	switch (pppMngSt->m_rotationOrder) {
+	case 0:
+		pppGetRotMatrixXYZ(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	case 1:
+		pppGetRotMatrixXZY(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	case 2:
+		pppGetRotMatrixYXZ(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	case 3:
+		pppGetRotMatrixYZX(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	case 4:
+		pppGetRotMatrixZXY(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	case 5:
+		pppGetRotMatrixZYX(ppvMng->m_matrix, reinterpret_cast<pppIVECTOR4*>(&pppMngSt->m_rotation));
+		break;
+	default:
+		break;
+	}
+
+	int matrixMode = pppMngSt->m_matrixMode;
+	if (matrixMode == 5) {
+		goto MatrixMode5;
+	}
+	if (matrixMode >= 5) {
+		goto MatrixModeHigh;
+	}
+	if (matrixMode == 3) {
+		goto MatrixMode3;
+	}
+	if (matrixMode >= 3) {
+		goto MatrixMode4;
+	}
+	if (matrixMode >= 2) {
+		goto MatrixMode2;
+	}
+	goto LocalOnly;
+
+MatrixModeHigh:
+	if (matrixMode == 7) {
+		goto MatrixMode7;
+	}
+	if (matrixMode >= 7) {
+		goto LocalOnly;
+	}
+	goto MatrixMode6;
+
+MatrixMode2:
+	if (pppMngSt->m_mapObjIndex == -1) {
+		goto LocalOnly;
+	}
+	g_MapMng.GetMapObjWMtx(pppMngSt->m_mapObjIndex, nodeMtx);
+
+ApplyRotatedMatrix:
+	PSMTXMultVecSR(nodeMtx, &ppvMng->m_position, &tmpPos);
+	nodeMtx[0][3] += tmpPos.x;
+	nodeMtx[1][3] += tmpPos.y;
+	nodeMtx[2][3] += tmpPos.z;
+	PSMTXConcat(nodeMtx, ppvMng->m_matrix.value, ppvMng->m_matrix.value);
+
+ScaleOnly:
+	if (1.0f != pppMngSt->m_scale.x) {
+		scaleAxis0.x = ppvMng->m_matrix.value[0][0];
+		scaleAxis0.y = ppvMng->m_matrix.value[1][0];
+		scaleAxis0.z = ppvMng->m_matrix.value[2][0];
+		PSVECScale(&scaleAxis0, &scaleAxis0, pppMngSt->m_scale.x);
+		ppvMng->m_matrix.value[0][0] = scaleAxis0.x;
+		ppvMng->m_matrix.value[1][0] = scaleAxis0.y;
+		ppvMng->m_matrix.value[2][0] = scaleAxis0.z;
+	}
+
+	if (1.0f != pppMngSt->m_scale.y) {
+		scaleAxis1.x = ppvMng->m_matrix.value[0][1];
+		scaleAxis1.y = ppvMng->m_matrix.value[1][1];
+		scaleAxis1.z = ppvMng->m_matrix.value[2][1];
+		PSVECScale(&scaleAxis1, &scaleAxis1, pppMngSt->m_scale.y);
+		ppvMng->m_matrix.value[0][1] = scaleAxis1.x;
+		ppvMng->m_matrix.value[1][1] = scaleAxis1.y;
+		ppvMng->m_matrix.value[2][1] = scaleAxis1.z;
+	}
+
+	if (1.0f == pppMngSt->m_scale.z) {
+		return;
+	}
+
+	scaleAxis2.x = ppvMng->m_matrix.value[0][2];
+	scaleAxis2.y = ppvMng->m_matrix.value[1][2];
+	scaleAxis2.z = ppvMng->m_matrix.value[2][2];
+	PSVECScale(&scaleAxis2, &scaleAxis2, pppMngSt->m_scale.z);
+	ppvMng->m_matrix.value[0][2] = scaleAxis2.x;
+	ppvMng->m_matrix.value[1][2] = scaleAxis2.y;
+	ppvMng->m_matrix.value[2][2] = scaleAxis2.z;
+	return;
+
+MatrixMode3:
+	if (pppMngSt->m_bindNode == 0) {
+		goto LocalOnly;
+	}
+
+	pppSetBindChrSync(pppMngSt);
+
+	pppMngSt->m_owner->m_charaModelHandle->m_model->CalcSafeNodeWorldMatrix(nodeMtx, pppMngSt->m_bindNode);
+
+	goto ApplyRotatedMatrix;
+
+MatrixMode4:
+	g_MapMng.GetMapObjWMtx(pppMngSt->m_mapObjIndex, nodeMtx);
+
+ApplyTranslatedMatrix:
+	nodeMtx[0][3] += ppvMng->m_position.x;
+	nodeMtx[1][3] += ppvMng->m_position.y;
+	nodeMtx[2][3] += ppvMng->m_position.z;
+	PSMTXConcat(nodeMtx, ppvMng->m_matrix.value, ppvMng->m_matrix.value);
+	goto ScaleOnly;
+
+MatrixMode5:
+	if (pppMngSt->m_bindNode == 0) {
+		goto LocalOnly;
+	}
+
+	pppSetBindChrSync(pppMngSt);
+
+	pppMngSt->m_owner->m_charaModelHandle->m_model->CalcSafeNodeWorldMatrix(nodeMtx, pppMngSt->m_bindNode);
+
+	goto ApplyTranslatedMatrix;
+
+MatrixMode6:
+	if (pppMngSt->m_bindNode == 0) {
+		goto LocalOnly;
+	}
+
+	pppSetBindChrSync(pppMngSt);
+
+	pppMngSt->m_owner->m_charaModelHandle->m_model->CalcSafeNodeWorldMatrix(nodeMtx, pppMngSt->m_bindNode);
+
+	PSVECNormalize(reinterpret_cast<Vec*>(nodeMtx[0]), reinterpret_cast<Vec*>(nodeMtx[0]));
+	PSVECNormalize(reinterpret_cast<Vec*>(nodeMtx[1]), reinterpret_cast<Vec*>(nodeMtx[1]));
+	PSVECNormalize(reinterpret_cast<Vec*>(nodeMtx[2]), reinterpret_cast<Vec*>(nodeMtx[2]));
+	goto ApplyRotatedMatrix;
+
+MatrixMode7:
+	if (pppMngSt->m_bindNode == 0) {
+		goto LocalOnly;
+	}
+
+	pppSetBindChrSync(pppMngSt);
+
+	pppMngSt->m_owner->m_charaModelHandle->m_model->CalcSafeNodeWorldMatrix(nodeMtx, pppMngSt->m_bindNode);
+
+	PSMTXMultVecSR(nodeMtx, &ppvMng->m_position, &tmpPos);
+	ppvMng->m_matrix.value[0][3] = nodeMtx[0][3] + tmpPos.x;
+	ppvMng->m_matrix.value[1][3] = nodeMtx[1][3] + tmpPos.y;
+	ppvMng->m_matrix.value[2][3] = nodeMtx[2][3] + tmpPos.z;
+	goto ScaleOnly;
+
+LocalOnly:
+	localAxis0.x = ppvMng->m_matrix.value[0][0];
+	localAxis0.y = ppvMng->m_matrix.value[1][0];
+	localAxis0.z = ppvMng->m_matrix.value[2][0];
+	PSVECScale(&localAxis0, &localAxis0, pppMngSt->m_scale.x);
+	ppvMng->m_matrix.value[0][0] = localAxis0.x;
+	ppvMng->m_matrix.value[1][0] = localAxis0.y;
+	ppvMng->m_matrix.value[2][0] = localAxis0.z;
+
+	localAxis1.x = ppvMng->m_matrix.value[0][1];
+	localAxis1.y = ppvMng->m_matrix.value[1][1];
+	localAxis1.z = ppvMng->m_matrix.value[2][1];
+	PSVECScale(&localAxis1, &localAxis1, pppMngSt->m_scale.y);
+	ppvMng->m_matrix.value[0][1] = localAxis1.x;
+	ppvMng->m_matrix.value[1][1] = localAxis1.y;
+	ppvMng->m_matrix.value[2][1] = localAxis1.z;
+
+	localAxis2.x = ppvMng->m_matrix.value[0][2];
+	localAxis2.y = ppvMng->m_matrix.value[1][2];
+	localAxis2.z = ppvMng->m_matrix.value[2][2];
+	PSVECScale(&localAxis2, &localAxis2, pppMngSt->m_scale.z);
+	ppvMng->m_matrix.value[0][2] = localAxis2.x;
+	ppvMng->m_matrix.value[1][2] = localAxis2.y;
+	ppvMng->m_matrix.value[2][2] = localAxis2.z;
+
+	ppvMng->m_matrix.value[0][3] = pppMngSt->m_position.x;
+	ppvMng->m_matrix.value[1][3] = pppMngSt->m_position.y;
+	ppvMng->m_matrix.value[2][3] = pppMngSt->m_position.z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800558D4
+ * PAL Size: 684b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSetFpMatrix(_pppMngSt* pppMngSt)
+{
+	Vec worldPos;
+	Vec axisX ATTRIBUTE_ALIGN(8);
+	Vec axisY ATTRIBUTE_ALIGN(8);
+	Vec axisZ ATTRIBUTE_ALIGN(8);
+	Mtx mngMatrix;
+
+	PSMTXCopy(ppvMng->m_matrix.value, mngMatrix);
+	if (pppMngSt->m_fpBillboard != 0) {
+		PSMTXConcat(ppvCameraMatrix, ppvMng->m_matrix.value, ppvWorldMatrix);
+		worldPos.x = mngMatrix[0][3];
+		worldPos.y = mngMatrix[1][3];
+		worldPos.z = mngMatrix[2][3];
+		PSMTXMultVecSR(ppvCameraMatrix, &worldPos, &worldPos);
+		worldPos.y += CameraPcs.m_position.y;
+		ppvWorldMatrix[0][3] = worldPos.x;
+		ppvWorldMatrix[1][3] = worldPos.y;
+		ppvWorldMatrix[2][3] = worldPos.z;
+	} else {
+		PSMTXConcat(ppvCameraMatrix, ppvMng->m_matrix.value, ppvWorldMatrix);
+		worldPos.x = mngMatrix[0][3];
+		worldPos.y = mngMatrix[1][3];
+		worldPos.z = mngMatrix[2][3];
+		PSMTXMultVec(ppvCameraMatrix, &worldPos, &worldPos);
+		ppvWorldMatrix[0][3] = worldPos.x;
+		ppvWorldMatrix[1][3] = worldPos.y;
+		ppvWorldMatrix[2][3] = worldPos.z;
+	}
+
+	axisY.x = ppvWorldMatrix[0][1];
+	axisY.y = ppvWorldMatrix[1][1];
+	axisY.z = ppvWorldMatrix[2][1];
+	pppNormalize(axisY, axisY);
+
+	ppvWorldMatrixWood[0][1] = axisY.x;
+	ppvWorldMatrixWood[1][1] = axisY.y;
+	ppvWorldMatrixWood[2][1] = axisY.z;
+	axisX.x = axisY.y;
+	axisX.y = -axisY.x;
+	axisX.z = 0.0f;
+	pppNormalize(axisX, axisX);
+
+	ppvWorldMatrixWood[0][0] = axisX.x;
+	ppvWorldMatrixWood[1][0] = axisX.y;
+	ppvWorldMatrixWood[2][0] = axisX.z;
+	PSVECCrossProduct(&axisX, &axisY, &axisZ);
+	pppNormalize(axisZ, axisZ);
+
+	ppvWorldMatrixWood[0][2] = axisZ.x;
+	ppvWorldMatrixWood[1][2] = axisZ.y;
+	ppvWorldMatrixWood[2][2] = axisZ.z;
+	ppvWorldMatrixWood[0][3] = ppvWorldMatrix[0][3];
+	ppvWorldMatrixWood[1][3] = ppvWorldMatrix[1][3];
+	ppvWorldMatrixWood[2][3] = ppvWorldMatrix[2][3];
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 208b
+ * EN Address: 0x80063EA4
+ * EN Size: 248b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void pppCacheLoadModel(short* modelList, _pppDataHead* pppDataHead)
+{
+	short modelCount = *modelList;
+	modelList++;
+	short i;
+	_pppDataHead* const head = pppDataHead;
+	for (i = 0; i < modelCount; i++)
+	{
+		pppModelSt* mapMesh = head->m_models[*modelList++];
+		if (ppvAmemCacheSet.IsEnable(mapMesh->m_cacheId) == 0)
+		{
+			mapMesh->Ptr2Off();
+			mapMesh->m_meshData =
+#if TARGET_PC
+			    reinterpret_cast<void*>(gc_zext(ppvAmemCacheSet.GetData(mapMesh->m_cacheId, "pppPart.cpp", PPPPART_LINE(0x4E5, 0x4BC, 0x4BB))));
+#else
+			    reinterpret_cast<void*>(ppvAmemCacheSet.GetData(mapMesh->m_cacheId, "pppPart.cpp", PPPPART_LINE(0x4E5, 0x4BC, 0x4BB)));
+#endif /* TARGET_PC */
+			mapMesh->Off2Ptr();
+		}
+		ppvAmemCacheSet.AddRef(mapMesh->m_cacheId);
+		mapMesh->pppCacheLoadModelTexture(PartMng.m_materialSet, &ppvAmemCacheSet);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80055868
+ * PAL Size: 108b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppCacheLoadShape(short* shapeList, _pppDataHead* pppDataHead)
+{
+	short shapeCount = *shapeList;
+	shapeList++;
+	short i;
+	_pppDataHead* const head = pppDataHead;
+	for (i = 0; i < shapeCount; i++)
+	{
+		pppCacheLoadShapeTexture(head->m_shapes[*shapeList++], PartMng.m_materialSet);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 120b
+ * EN Address: 0x80062BD8
+ * EN Size: 120b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline void callInitProg(_pppMngSt* pppMngSt)
+{
+	for (int i = 0; i < pppMngSt->m_numControlPrograms; i++)
+	{
+#if TARGET_PC
+		// the control-program list is the .pdt's own s32 slots (pppInitPdt wrote 32-bit addresses)
+		pppProg* prog = ((GCPtr<pppProg>*)(void*)pppMngSt->m_pppPObjLinkHead.m_owner.get())[i].get();
+#else
+		pppProg* prog = ((pppProg**)pppMngSt->m_pppPObjLinkHead.m_owner)[i];
+#endif /* TARGET_PC */
+		if (prog->m_pppFunctionInit != 0)
+		{
+			prog->m_pppFunctionInit(pppMngSt);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80055308
+ * PAL Size: 1376b
+ * EN Address: 0x8006442C
+ * EN Size: 656b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void _pppStartPart(_pppMngSt* pppMngSt, long* pdt, int runControlPrograms)
+{
+	_pppProgSetDef* programSet = (_pppProgSetDef*)(pdt + 6);
+	ppvMng = pppMngSt;
+	pppMngSt->m_lifeEnd = (int)pdt[0];
+	pppMngSt->m_mode = (u8)pdt[1];
+	int* controlPrograms = (int*)((u8*)pdt + pdt[2]);
+	int* programs = (int*)((u8*)pdt + pdt[3]);
+	short* modelIndices = (short*)((u8*)pdt + pdt[4]);
+	short* shapeIndices = (short*)((u8*)pdt + pdt[5]);
+
+	if (Game.m_currentSceneId != 7)
+	{
+		pppCacheLoadModel(modelIndices, ((CPartMng::PppPdtSlot*)pppMngSt->m_pppResSet)->m_pppDataHead);
+		pppCacheLoadShape(shapeIndices, ((CPartMng::PppPdtSlot*)pppMngSt->m_pppResSet)->m_pppDataHead);
+
+		pppMngSt->m_mapTexLoaded = 1;
+	}
+
+	pppMngSt->m_isFinished = 0;
+	pppMngSt->m_numControlPrograms = *controlPrograms++;
+	pppMngSt->m_pppPObjLinkHead.m_owner = (_pppPDataVal*)controlPrograms;
+	pppMngSt->m_numPrograms = *programs++;
+	pppMngSt->m_programTable = programs;
+
+	if (pppMngSt->m_numPrograms != 0)
+	{
+		pppMngSt->m_pppPDataVals = (_pppPDataVal*)pppMemAlloc(
+			pppMngSt->m_numPrograms * sizeof(_pppPDataVal), ppvEnv->m_stagePtr,
+			"pppPart.cpp", PPPPART_LINE(0x585, 0x55C, 0x55B));
+	}
+	else
+	{
+		pppMngSt->m_pppPDataVals = 0;
+	}
+
+	u8 index;
+	_pppProgSetDef* programSetIt = programSet;
+	if (programSet->m_next != 0)
+	{
+		pppMngSt->m_pppPObjLinkHead.m_previous = 0;
+	}
+
+	pppMngSt->m_currentFrame = 0;
+	if (pppMngSt->m_numPrograms == 0)
+	{
+		pppMngSt->m_pppPObjLinkHead.m_previous = 0;
+	}
+	else
+	{
+		pppMngSt->m_pppPObjLinkHead.m_previous = (_pppPObjLink*)programSetIt;
+	}
+
+	pppMngSt->m_pppPObjLinkHead.m_next = 0;
+	pppMngSt->m_spawnedCount = 0;
+
+	index = 0;
+	_pppPDataVal* pDataVals = pppMngSt->m_pppPDataVals;
+	for (; programSetIt != 0; programSetIt = programSetIt->m_next)
+	{
+		pDataVals->m_programSetDef = programSetIt;
+		pDataVals->m_nextSpawnTime = programSetIt->m_startFrame;
+		pDataVals->m_pppPObjLink = 0;
+		pDataVals->m_activeCount = 0;
+		pDataVals->m_index = index;
+		index++;
+		pDataVals++;
+	}
+
+	if (runControlPrograms != 0)
+	{
+		callInitProg(pppMngSt);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 800550ac
+ * PAL Size: 604b
+ * EN Address: 0x800646BC
+ * EN Size: 556b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppInitPdt(long* progOffsetReconstructionTable, pppProg* pppProg)
+{
+	int i;
+	_pppProgSetDef* table = (_pppProgSetDef*)(progOffsetReconstructionTable + 6);
+#if TARGET_PC
+	int* pppProgRelocs = (int*)gc_zext(((int)progOffsetReconstructionTable + progOffsetReconstructionTable[2]));
+#else
+	int* pppProgRelocs = (int*)((int)progOffsetReconstructionTable + progOffsetReconstructionTable[2]);
+#endif /* TARGET_PC */
+#if TARGET_PC
+	int* pdtRelocs = (int*)gc_zext(((int)progOffsetReconstructionTable + progOffsetReconstructionTable[3]));
+#else
+	int* pdtRelocs = (int*)((int)progOffsetReconstructionTable + progOffsetReconstructionTable[3]);
+#endif /* TARGET_PC */
+	int pppProgRelocCount = *pppProgRelocs++;
+	int pdtRelocCount = *pdtRelocs++;
+
+	if (table->m_next == 0) {
+		return;
+	}
+
+	for (;;) {
+		table->m_next = (_pppProgSetDef*)((u8*)progOffsetReconstructionTable + (u32)table->m_next);
+		for (i = 0; i < table->m_numStages; i++) {
+			_pppCtrlTable* entry = &table->m_stages[i];
+			entry->m_prog = pppProg + (u32)entry->m_prog;
+			entry->m_unk8 = (int)progOffsetReconstructionTable + entry->m_unk8;
+			entry->m_serializedDataOffsets = (int*)((u8*)progOffsetReconstructionTable + (u32)entry->m_serializedDataOffsets);
+		}
+
+		_pppProgSetDef* next = table->m_next;
+		if (next->m_next == 0) {
+			table->m_next = 0;
+			break;
+		}
+		table = next;
+	}
+
+	for (i = 0; i < pppProgRelocCount; i++) {
+		pppProgRelocs[i] = (int)(pppProg + pppProgRelocs[i]);
+	}
+
+	for (i = 0; i < pdtRelocCount; i++) {
+		pdtRelocs[i] += (int)progOffsetReconstructionTable;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80054D88
+ * PAL Size: 804b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppInitData(_pppDataHead* pppDataHead, pppProg* pppProg, int cachePriority)
+{
+#if TARGET_PC
+	// the four head slots hold file offsets: relocate them in place as 32-bit addresses
+	pppDataHead->m_cacheChunks.m_addr += GCAddr(pppDataHead);
+	pppDataHead->m_models.m_addr += GCAddr(pppDataHead);
+	pppDataHead->m_shapes.m_addr += GCAddr(pppDataHead);
+	pppDataHead->m_shapeGroups.m_addr += GCAddr(pppDataHead);
+
+	int* chunkOffsets = reinterpret_cast<int*>(pppDataHead->m_cacheChunks.get());
+#else
+	pppDataHead->m_cacheChunks = reinterpret_cast<pppCacheChunk*>(
+	    reinterpret_cast<u32>(pppDataHead->m_cacheChunks) + reinterpret_cast<u32>(pppDataHead));
+	pppDataHead->m_models = reinterpret_cast<pppModelSt**>(
+	    reinterpret_cast<u32>(pppDataHead->m_models) + reinterpret_cast<u32>(pppDataHead));
+	pppDataHead->m_shapes = reinterpret_cast<pppShapeSt**>(
+	    reinterpret_cast<u32>(pppDataHead->m_shapes) + reinterpret_cast<u32>(pppDataHead));
+	pppDataHead->m_shapeGroups = reinterpret_cast<pppShapeGroupRaw*>(
+	    reinterpret_cast<u32>(pppDataHead->m_shapeGroups) + reinterpret_cast<u32>(pppDataHead));
+
+	int* chunkOffsets = reinterpret_cast<int*>(pppDataHead->m_cacheChunks);
+#endif
+	pppCacheChunk* cacheChunks = new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x620, 0x5F7, 0x5F6))
+	    pppCacheChunk[pppDataHead->m_cacheChunkCount];
+	pppDataHead->m_cacheChunks = cacheChunks;
+
+	u8* chunkData;
+	for (int i = 0; i < pppDataHead->m_cacheChunkCount; i++) {
+#if TARGET_PC
+		u8* chunkSrc = (u8*)gc_zext((chunkOffsets[0] + (int)pppDataHead));
+#else
+		u8* chunkSrc = (u8*)(chunkOffsets[0] + (int)pppDataHead);
+#endif /* TARGET_PC */
+		int chunkSize = chunkOffsets[1] - chunkOffsets[0];
+		chunkData = new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x626, 0x5FD, 0x5FC)) u8[chunkSize];
+
+		memcpy(chunkData, chunkSrc, chunkSize);
+		pppDataHead->m_cacheChunks[i].m_cacheIndex =
+		    ppvAmemCacheSet.SetData(chunkData, chunkSize, CAmemCache::PDT, cachePriority);
+		delete chunkData;
+		chunkOffsets++;
+	}
+
+#if TARGET_PC
+	char* modelName = reinterpret_cast<char*>(pppDataHead->m_models.get());
+#else
+	char* modelName = reinterpret_cast<char*>(pppDataHead->m_models);
+#endif
+	pppModelSt** modelRefs = new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x636, 0x60D, 0x60C))
+	    pppModelSt*[pppDataHead->m_modelCount];
+	pppDataHead->m_models = modelRefs;
+
+	for (int i = 0; i < pppDataHead->m_modelCount; i++) {
+		pppModelSt* model = PartMng.m_modelSet->Find(modelName, 0);
+		pppDataHead->m_models[i] = model;
+		pppDataHead->m_models[i]->AddRef();
+		modelName += 0x20;
+	}
+
+#if TARGET_PC
+	char* shapeName = reinterpret_cast<char*>(pppDataHead->m_shapes.get());
+#else
+	char* shapeName = reinterpret_cast<char*>(pppDataHead->m_shapes);
+#endif
+	pppShapeSt** shapeRefs = new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x643, 0x61A, 0x619))
+	    pppShapeSt*[pppDataHead->m_shapeCount];
+	pppDataHead->m_shapes = shapeRefs;
+
+	for (int i = 0; i < pppDataHead->m_shapeCount; i++) {
+		pppShapeSt* shape = PartMng.m_shapeSet->Find(shapeName, 0);
+		pppDataHead->m_shapes[i] = shape;
+		pppDataHead->m_shapes[i]->AddRef();
+		shapeName += 0x20;
+	}
+
+	pppShapeGroupRaw* shapeGroups = pppDataHead->m_shapeGroups;
+	pppDataHead->m_shapeGroups = new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x651, 0x628, 0x627))
+	    pppShapeGroupRaw[pppDataHead->m_shapeGroupCount];
+
+	for (int i = 0; i < pppDataHead->m_shapeGroupCount; i++, shapeGroups++) {
+		pppDataHead->m_shapeGroups[i].m_meshIndex = shapeGroups->m_meshIndex;
+		pppDataHead->m_shapeGroups[i].m_vertexCount = shapeGroups->m_vertexCount;
+		pppDataHead->m_shapeGroups[i].m_vertexIndices =
+		    new (PartPcs.m_usbStreamState.m_stageLoad, "pppPart.cpp", PPPPART_LINE(0x656, 0x62D, 0x62C)) u16[shapeGroups->m_vertexCount];
+
+#if TARGET_PC
+		shapeGroups->m_vertexIndices.m_addr += GCAddr(pppDataHead);
+#else
+		shapeGroups->m_vertexIndices = reinterpret_cast<u16*>(reinterpret_cast<u8*>(shapeGroups->m_vertexIndices) + reinterpret_cast<u32>(pppDataHead));
+#endif
+		memcpy(pppDataHead->m_shapeGroups[i].m_vertexIndices, shapeGroups->m_vertexIndices, shapeGroups->m_vertexCount * sizeof(u16));
+	}
+}
+
+#if TARGET_PC
+#include <stdlib.h>
+#include <stdio.h>
+// FFCC_PPP_SLOTCHECK=1 (a debug aid, off by default): a particle object's
+// per-stage step slots sit right behind its work area (m_workBaseOffset), so a work struct larger on
+// x64 than its .pdt-given room overwrites them. The check verifies the slots around every program
+// call (construct, calc, draw, the loop re-run) and on the first one changed or not in MEM1 prints the
+// program that did it and the set's stages (stderr), then aborts.
+static int pppSlotCheckOn()
+{
+	static int on = -1;
+	if (on < 0)
+	{
+		const char* e = getenv("FFCC_PPP_SLOTCHECK");
+		on = (e && *e && *e != '0') ? 1 : 0;
+	}
+	return on;
+}
+static void pppSlotDump(_pppPObject* obj, _pppProgSetDef* ps)
+{
+	fprintf(stderr, "[ppp_slot] set %p workBase 0x%x numStages %d obj %p\n", (void*)ps, ps->m_workBaseOffset, ps->m_numStages, (void*)obj);
+	GCPtr<void>* slots = (GCPtr<void>*)((u8*)obj + ps->m_workBaseOffset);
+	for (int s = 0; s < ps->m_numStages; s++)
+	{
+		_pppCtrlTable* st = &ps->m_stages[s];
+		pppProg* pr = st->m_prog;
+		int* offs = st->m_serializedDataOffsets;
+		fprintf(stderr, "[ppp_slot]  stage %d prog %s workOffset 0x%x flags 0x%x unk8 0x%x slot %p offs %d %d %d %d\n", s,
+				pr ? pr->m_pppName : "(null)", st->m_workOffset, st->m_workFlags, st->m_unk8, slots[s].get(),
+				offs ? offs[0] : -1, offs ? offs[1] : -1, offs ? offs[2] : -1, offs ? offs[3] : -1);
+	}
+	fflush(stderr);
+}
+static void pppSlotCheck(_pppPObject* obj, _pppProgSetDef* ps, int stage, const u32* before, const char* where)
+{
+	GCPtr<void>* slots = (GCPtr<void>*)((u8*)obj + ps->m_workBaseOffset);
+	for (int s = 0; s < ps->m_numStages && s < 64; s++)
+	{
+		u32 now = (u32)(uintptr_t)slots[s].get();
+		if (now != before[s])
+		{
+			pppProg* pr = ps->m_stages[stage].m_prog;
+			fprintf(stderr, "[ppp_slot] %s: stage %d (%s) changed slot %d: 0x%08x -> 0x%08x\n", where, stage,
+					pr ? pr->m_pppName : "(null)", s, before[s], now);
+			pppSlotDump(obj, ps);
+			abort();
+		}
+	}
+}
+static void pppSlotSnap(_pppPObject* obj, _pppProgSetDef* ps, u32* out, const char* where)
+{
+	GCPtr<void>* slots = (GCPtr<void>*)((u8*)obj + ps->m_workBaseOffset);
+	for (int s = 0; s < ps->m_numStages && s < 64; s++)
+	{
+		out[s] = (u32)(uintptr_t)slots[s].get();
+		if (!GCInMem1((void*)(uintptr_t)out[s]))
+		{
+			fprintf(stderr, "[ppp_slot] %s: slot %d already bad 0x%08x before the call\n", where, s, out[s]);
+			pppSlotDump(obj, ps);
+			abort();
+		}
+	}
+}
+
+#endif
+/*
+ * --INFO--
+ * PAL Address: 0x80054C58
+ * PAL Size: 304b
+ * EN Address: 0x80064BE4
+ * EN Size: 1228b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void pppCalcPartStd(_pppMngSt* pppMngSt)
+{
+	for (s32 i = 0; i < pppMngSt->m_numPrograms; i++)
+	{
+		_pppPDataVal* pDataVal = &pppMngSt->m_pppPDataVals[i];
+		_pppProgSetDef* progSet;
+		if (pDataVal != 0 && (progSet = pDataVal->m_programSetDef) != 0)
+		{
+			pobjcounter += pDataVal->m_activeCount;
+
+			if (pDataVal->m_activeCount != 0)
+			{
+				for (s32 stage = 0; stage < progSet->m_numStages; stage++)
+				{
+					_pppCtrlTable* stageIter = &progSet->m_stages[stage];
+					pppProg* prog = stageIter->m_prog;
+					if (prog != 0)
+					{
+						u32 count;
+						pppProgOperationCallback fn = (pppProgOperationCallback)prog->m_pppFunctionOperation;
+						_pppPObjLink* obj = pDataVal->m_pppPObjLink;
+						if (fn != 0)
+						{
+							count = pDataVal->m_activeCount;
+
+							do
+							{
+								if (((_pppPObject*)obj)->m_field7C == 0)
+								{
+									_pppPObjLink* next = obj->m_next;
+#if TARGET_PC
+									u32 snap[64];
+									if (pppSlotCheckOn()) pppSlotSnap((_pppPObject*)obj, progSet, snap, "calc");
+									fn((_pppPObject*)obj,
+									   ((GCPtr<void>*)((u8*)obj + progSet->m_workBaseOffset))[stage].get(),
+									   stageIter);
+									if (pppSlotCheckOn()) pppSlotCheck((_pppPObject*)obj, progSet, stage, snap, "calc");
+#else
+									fn((_pppPObject*)obj,
+									   ((void**)((u8*)obj + progSet->m_workBaseOffset))[stage],
+									   stageIter);
+#endif
+									obj = next;
+								}
+								else
+								{
+									obj = obj->m_next;
+								}
+							}
+							while (--count != 0);
+						}
+					}
+					else
+					{
+						printf("\nERROR!!!! prog=NULL\n\n");
+					}
+				}
+			}
+		}
+	}
+
+	if (pppMngSt->m_prioTime < 0xFFFF)
+	{
+		pppMngSt->m_prioTime++;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80054B30
+ * PAL Size: 296b
+ * EN Address: 0x80054818
+ * EN Size: 280b
+ * JP Address: 0x80054284
+ * JP Size: 280b
+ */
+static void pppDrawPartStd(_pppMngSt* pppMngSt)
+{
+	for (s32 i = 0; i < pppMngSt->m_numPrograms; i++)
+	{
+		_pppPDataVal* pDataVal = &pppMngSt->m_pppPDataVals[i];
+		_pppProgSetDef* progSet;
+		if (pDataVal != 0 && (progSet = pDataVal->m_programSetDef) != 0)
+		{
+			if (progSet->m_drawFlagBits.m_skipDraw != 0)
+			{
+				continue;
+			}
+			if (pDataVal->m_activeCount == 0)
+			{
+				continue;
+			}
+			for (s32 stage = 0; stage < progSet->m_numStages; stage++)
+			{
+				_pppCtrlTable* stageIter = &progSet->m_stages[stage];
+				pppProg* prog = stageIter->m_prog;
+				if (prog != 0)
+				{
+					u32 count;
+					_pppPObjLink* obj = pDataVal->m_pppPObjLink;
+					pppProgRenderCallback fn = (pppProgRenderCallback)prog->m_pppFunctionRender;
+					if (fn != 0)
+					{
+						count = pDataVal->m_activeCount;
+
+						do
+						{
+							if (((_pppPObject*)obj)->m_field7C == 0)
+							{
+#if TARGET_PC
+								// the particle object owns its loads (blended across
+								// logic frames), aged graphId / 0x1000 frames (a recycled object,
+								// young again, is never paired with the one before it)
+								port_fr_particle(obj, (i << 8) | stage, ((_pppPObject*)obj)->m_graphId >> 12);
+								port_fr_prog((const void*)fn);
+								u32 snap[64];
+								if (pppSlotCheckOn()) pppSlotSnap((_pppPObject*)obj, progSet, snap, "draw");
+								fn((_pppPObject*)obj,
+								   ((GCPtr<void>*)((u8*)obj + progSet->m_workBaseOffset))[stage].get(),
+								   stageIter);
+								if (pppSlotCheckOn()) pppSlotCheck((_pppPObject*)obj, progSet, stage, snap, "draw");
+#else
+								fn((_pppPObject*)obj,
+								   ((void**)((u8*)obj + progSet->m_workBaseOffset))[stage],
+								   stageIter);
+#endif
+							}
+							count--;
+							obj = obj->m_next;
+						}
+						while (count != 0);
+
+						Graphic.SetDrawDoneDebugDataPartControl(0x7FFF);
+					}
+				}
+				else
+				{
+					printf("\nERROR!!!! prog=NULL\n\n");
+				}
+			}
+		}
+	}
+}
+/*
+ * --INFO--
+ * PAL Address: 80054818
+ * PAL Size: 792b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void _pppDeadPart(_pppMngSt* pppMngSt)
+{
+	_pppMngSt* mng = pppMngSt;
+	u32 maxDeleteFrame;
+
+	if (ppvUserStopPartF == 0)
+	{
+		maxDeleteFrame = 0;
+		_pppPObjLink* obj = mng->m_pppPObjLinkHead.m_next;
+		_pppPObjLink* prev = &mng->m_pppPObjLinkHead;
+		for (; obj != 0;)
+		{
+			_pppPObjLink* next = obj->m_next;
+			if (((_pppPObject*)obj)->m_field7C == 0)
+			{
+				_pppPDataVal* owner = (_pppPDataVal*)obj->m_owner;
+				_pppProgSetDef* progSet = owner->m_programSetDef;
+				((_pppPObject*)obj)->m_graphId += 0x1000;
+
+				for (int stageIdx = 0; stageIdx < progSet->m_numStages; stageIdx++)
+				{
+					_pppCtrlTable* stage = &progSet->m_stages[stageIdx];
+					pppProg* prog = stage->m_prog;
+#if TARGET_PC
+					GCPtr<s32>* slotPtr = &((GCPtr<s32>*)((u8*)obj + progSet->m_workBaseOffset))[stageIdx];
+					s32* nextSlot = (s32*)(((u8*)slotPtr->get()) + stage->m_workOffset);
+#else
+					s32** slotPtr = &((s32**)((u8*)obj + progSet->m_workBaseOffset))[stageIdx];
+					s32* nextSlot = (s32*)(((u8*)*slotPtr) + stage->m_workOffset);
+#endif
+					if (*nextSlot == ((_pppPObject*)obj)->m_graphId)
+					{
+						*slotPtr = nextSlot;
+					}
+				}
+
+				if (mng->m_particleEnded == 0 &&
+					((_pppPObject*)obj)->m_graphId >= progSet->m_loopFrame &&
+					progSet->m_loopFrame != 0x70000000)
+				{
+					((_pppPObject*)obj)->m_graphId = progSet->m_endFrame;
+					callCon2Prog((_pppPObject*)obj);
+				}
+				else
+				{
+					maxDeleteFrame |= progSet->m_deadFrame;
+					if ((u32)((_pppPObject*)obj)->m_graphId >= (u32)progSet->m_deadFrame)
+					{
+						prev->m_next = next;
+						pppDeletePObject((_pppPObject*)obj);
+						goto nextIter;
+					}
+				}
+			}
+
+			prev = obj;
+		nextIter:
+			obj = next;
+		}
+
+		if (mng->m_particleEnded != 0 && maxDeleteFrame == 0x70000000)
+		{
+			for (_pppPObjLink* obj = mng->m_pppPObjLinkHead.m_next; obj != 0;)
+			{
+				_pppPObjLink* next = obj->m_next;
+				pppDeletePObject((_pppPObject*)obj);
+				obj = next;
+			}
+
+			mng->m_pppPObjLinkHead.m_next = 0;
+		}
+	}
+
+	if (ppvUserStopPartF == 0)
+	{
+		mng->m_previousFrame2 = mng->m_currentFrame;
+		mng->m_currentFrame += 0x1000;
+
+		if (mng->m_mode != 0)
+		{
+			if (mng->m_particleEnded != 0)
+			{
+				mng->m_isFinished = (mng->m_pppPObjLinkHead.m_next == 0) ? 1 : 0;
+			}
+			else if (mng->m_currentFrame >= 0x70000000)
+			{
+				mng->m_previousFrame2 = 0x6FFFF000;
+				mng->m_currentFrame = 0x70000000;
+			}
+		}
+		else
+		{
+			mng->m_isFinished = (mng->m_currentFrame >= mng->m_lifeEnd) ? 1 : 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 800547ec
+ * PAL Size: 44b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void _pppInitPart(_pppMngSt* pppMngSt)
+{
+	if (ppvUserStopPartF != 0)
+	{
+		return;
+	}
+
+	for (_pppPObjLink* obj = pppMngSt->m_pppPObjLinkHead.m_next; obj != 0; obj = obj->m_next)
+	{
+		((_pppPObject*)obj)->m_field7C = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 264b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void pppPlaySe(_pppMngSt* pppMngSt, PPPSEST* se)
+{
+	pppFMATRIX* mtx = &pppMngSt->m_matrix;
+
+	if (se->m_soundEffectSlot >= 0 &&
+		pppMngSt->m_currentFrame >= se->m_soundEffectStartFrame)
+	{
+		switch ((s32)se->m_soundEffectStopFlag)
+		{
+		case 0:
+		{
+			Vec soundPos;
+			soundPos.x = mtx->value[0][3];
+			soundPos.y = mtx->value[1][3];
+			soundPos.z = mtx->value[2][3];
+
+			if (se->m_soundEffectHandle < 0)
+			{
+				if (se->m_soundEffectStartedOnce == 0)
+				{
+					u32 soundTableKind = (u32)se->m_soundEffectKind;
+					se->m_soundEffectHandle = Sound.PlaySe3D(
+						se->m_soundEffectSlot, &soundPos,
+						PartMng.m_soundNearDistance[soundTableKind],
+						PartMng.m_soundFarDistance[soundTableKind], 0);
+					se->m_soundEffectStartedOnce = 1;
+				}
+			}
+			else
+			{
+				Sound.ChangeSe3DPos(se->m_soundEffectHandle, &soundPos);
+			}
+			break;
+		}
+		}
+	}
+
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 352b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline void apeaPObject(_pppMngSt* pppMngSt)
+{
+	for (s32 i = 0; i < pppMngSt->m_numPrograms; i++)
+	{
+		_pppPDataVal* pDataVals = pppMngSt->m_pppPDataVals;
+		_pppPDataVal* pDataVal = &pDataVals[i];
+		if (pDataVals != 0 && pDataVal != 0 &&
+			pppMngSt->m_currentFrame >= pDataVal->m_nextSpawnTime)
+		{
+			pDataVal->m_nextSpawnTime = 0x7FFFFFFF;
+			_pppPObject* pObject = pppCreatePObject(pppMngSt, pDataVal);
+			if (pObject == 0)
+			{
+				break;
+			}
+			pObject->m_field7C = 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80054698
+ * PAL Size: 340b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void _pppCalcPart(_pppMngSt* pppMngSt)
+{
+	ppvMng = pppMngSt;
+	pppPlaySe(pppMngSt, &pppMngSt->m_soundEffectData);
+	apeaPObject(pppMngSt);
+	pppCalcPartStd(pppMngSt);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80054674
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC
+// P-W1: a set the split camera alone draws (the game's own cull leaves it out;
+// partMng.cpp marks it) is drawn without leaving a trace: before the draw sets ppvEnv, ppvMng and the
+// world matrices, the set, its particle objects (their draw matrices: measured, mp2_apart from tick
+// 4,868, pppPart.cpp blocks at +0x40) and those statics are kept, and put back after its draw
+// (port/p5/drawonly.h port_drawonly_keep). Returns 1 when kept: the caller calls port_drawonly_keep_return.
+int pppPortKeepSplitSet(_pppMngSt* mng)
+{
+	if (!port_drawonly_split_is(mng)) {
+		return 0;
+	}
+	port_drawonly_keep(mng, sizeof(*mng));
+	port_drawonly_keep(ppvWorldMatrix, sizeof(Mtx));
+	port_drawonly_keep(ppvWorldMatrixWood, sizeof(Mtx));
+	port_drawonly_keep(&ppvMng, sizeof(ppvMng));
+	port_drawonly_keep(&ppvEnv, sizeof(ppvEnv));
+	for (s32 i = 0; i < mng->m_numPrograms; i++) {
+		_pppPDataVal* pDataVal = &mng->m_pppPDataVals[i];
+		_pppProgSetDef* progSet = pDataVal->m_programSetDef;
+		if (progSet == 0) {
+			continue;
+		}
+		const u32 size = progSet->m_workBaseOffset + progSet->m_numStages * sizeof(u32);
+		_pppPObjLink* obj = pDataVal->m_pppPObjLink;
+		for (u32 n = pDataVal->m_activeCount; n != 0 && obj != 0; n--) {
+			port_drawonly_keep(obj, size);
+			obj = obj->m_next;
+		}
+	}
+	return 1;
+}
+#endif /* TARGET_PC */
+void _pppDrawPart(_pppMngSt* pppMngSt)
+{
+	ppvMng = pppMngSt;
+#if TARGET_PC
+	port_p5_part_draw(pppMngSt, 0);   // the owner's render alpha lent to the set's colours
+#endif
+	pppDrawPartStd(pppMngSt);
+#if TARGET_PC
+	port_p5_part_draw(pppMngSt, 1);   // ... and the game's put back
+	port_fr_owner(0, 0, 0);   // the particle objects' keys end with the set
+#endif
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80054588
+ * PAL Size: 236b
+ * EN Address: 0x80054270
+ * EN Size: 236b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppDrawMesh(pppModelSt* model, Vec* positions, int usePartMaterial)
+{
+	MaterialMan.LockEnv();
+
+#if TARGET_PC
+	// a .pmd/.pdt model is a CMapMesh (ReadOtmMesh builds every array through Get*, so
+	// little-endian), and `positions` is a host-computed copy of its vertices (pppDrawVtMime's morph,
+	// m_vertexCount Vecs): true sizes, le = true; the colours are bytes
+	{
+		const u32 vtx = static_cast<u32>(model->m_vertexCount) * 0xC;
+		GXSetArray((GXAttr)9, positions == 0 ? (void*)model->m_vertices : (void*)positions, vtx, 0xC, true);
+		GXSetArray((GXAttr)0xB, model->m_colors, static_cast<u32>(model->m_colorCount) * 4, 4, true);
+		GXSetArray((GXAttr)0xD, model->m_uvPairs, static_cast<u32>(model->m_uvCount) * 4, 4, true);
+		GXSetArray((GXAttr)0xE, model->m_uvPairs, static_cast<u32>(model->m_uvCount) * 4, 4, true);
+		const u32 nrm = static_cast<u32>(model->m_normalCount) * 6;
+		MaterialMan.SetNRM(model->m_normals, nrm, true);
+		if (usePartMaterial == 0)
+		{
+			GXSetArray((GXAttr)10, model->m_normals, nrm, 6, true);
+		}
+	}
+#else
+	if (positions == 0)
+	{
+		GXSetArray((GXAttr)9, model->m_vertices, 0xC);
+	}
+	else
+	{
+		GXSetArray((GXAttr)9, positions, 0xC);
+	}
+
+	GXSetArray((GXAttr)0xB, model->m_colors, 4);
+	GXSetArray((GXAttr)0xD, model->m_uvPairs, 4);
+	GXSetArray((GXAttr)0xE, model->m_uvPairs, 4);
+	MaterialMan.SetNRM(model->m_normals);
+
+	if (usePartMaterial == 0)
+	{
+		GXSetArray((GXAttr)10, model->m_normals, 6);
+	}
+#endif /* TARGET_PC */
+
+#if TARGET_PC
+	// widescreen: a flat backdrop card cut to the 4:3 view is drawn wide enough for the picture (port/p5/picture.h)
+	const float* portMtx = (positions == 0 && usePartMaterial != 0) ? port_p5_part_mtx_get() : 0;
+	int portWide = 0;
+	if (portMtx != 0) {
+		Mtx wide;
+		const CBound* b = model->GetBound();
+		portWide = port_p5_ws_card(portMtx, &b->m_min.x, &b->m_max.x, ppvScreenMatrix[0][0], ppvScreenMatrix[1][1], &wide[0][0]);
+		if (portWide) {
+			GXLoadPosMtxImm(wide, GX_PNMTX0);
+		}
+	}
+#endif
+	model->DrawPart(ppvEnv->m_materialSetPtr, usePartMaterial);
+#if TARGET_PC
+	if (portWide) {
+		GXLoadPosMtxImm(reinterpret_cast<const float (*)[4]>(portMtx), GX_PNMTX0);
+	}
+#endif
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void pppInitBlendMode()
+{
+	s_blend_mode = 0xFF;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80054440
+ * PAL Size: 316b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSetBlendMode(unsigned char blendMode)
+{
+	if ((blendMode != 0xFF) && (s_blend_mode != blendMode))
+	{
+		s_blend_mode = blendMode;
+		switch (blendMode) {
+		case 0:
+			_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)5, (_GXLogicOp)5);
+			_GXSetAlphaCompare((_GXCompare)7, 0, (_GXAlphaOp)0, (_GXCompare)7, 0xFF);
+			GXSetZCompLoc((GXBool)1);
+			break;
+		case 1:
+			_GXSetBlendMode((_GXBlendMode)1, (_GXBlendFactor)4, (_GXBlendFactor)1, (_GXLogicOp)5);
+			_GXSetAlphaCompare((_GXCompare)7, 0, (_GXAlphaOp)0, (_GXCompare)7, 0xFF);
+			GXSetZCompLoc((GXBool)1);
+			break;
+		case 2:
+			_GXSetBlendMode((_GXBlendMode)3, (_GXBlendFactor)4, (_GXBlendFactor)1, (_GXLogicOp)5);
+			_GXSetAlphaCompare((_GXCompare)7, 0, (_GXAlphaOp)0, (_GXCompare)7, 0xFF);
+			GXSetZCompLoc((GXBool)1);
+			break;
+		case 3:
+			_GXSetBlendMode((_GXBlendMode)0, (_GXBlendFactor)6, (_GXBlendFactor)5, (_GXLogicOp)5);
+			_GXSetAlphaCompare((_GXCompare)7, 0, (_GXAlphaOp)0, (_GXCompare)7, 0xFF);
+			GXSetZCompLoc((GXBool)1);
+			break;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 800543f8
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppClearDrawEnv()
+{
+	if (0.0f != s_zoff) {
+		s_zoff = 0.0f;
+		ppvScreenMatrix[2][3] = ppvScreenMatrixZbuff;
+		GXSetProjection(ppvScreenMatrix, GX_PERSPECTIVE);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80054108
+ * PAL Size: 752b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSetDrawEnv(pppCVECTOR* pppColor, pppFMATRIX* pppMtx, float depth, unsigned char lightTarget, unsigned char fogIndex, unsigned char fogParam, unsigned char cullMode, unsigned char zEnable, unsigned char colorUpdate, unsigned char zWrite)
+{
+	if (0.0 != (double)depth) {
+		depth *= 5000.0f;
+		depth /= -ppvMng->m_sortDepth;
+	}
+
+	if ((double)s_zoff != (double)depth) {
+		s_zoff = depth;
+		ppvScreenMatrix[2][3] = ppvScreenMatrixZbuff + depth;
+		GXSetProjection(ppvScreenMatrix, GX_PERSPECTIVE);
+	}
+
+	MaterialMan.InitEnv();
+	MaterialMan.LockEnv();
+
+	if (s_light_mode != lightTarget) {
+		s_light_mode = lightTarget;
+		LightPcs.SetPart(static_cast<CLightPcs::TARGET>(2), ppvMng, lightTarget);
+	}
+
+#if TARGET_PC
+	port_p5_part_mtx(pppMtx != 0 ? &pppMtx->value[0][0] : 0);   // widescreen: pppDrawMesh's backdrop cards
+#endif
+	if (pppMtx != 0) {
+		GXLoadPosMtxImm(pppMtx->value, GX_PNMTX0);
+		if (lightTarget != 0) {
+			Mtx nrmMtx;
+			nrmMtx[0][0] = pppMtx->value[0][0];
+			nrmMtx[1][0] = pppMtx->value[1][0];
+			nrmMtx[2][0] = pppMtx->value[2][0];
+			nrmMtx[0][1] = pppMtx->value[0][1];
+			nrmMtx[1][1] = pppMtx->value[1][1];
+			nrmMtx[2][1] = pppMtx->value[2][1];
+			nrmMtx[0][2] = pppMtx->value[0][2];
+			nrmMtx[1][2] = pppMtx->value[1][2];
+			nrmMtx[2][2] = pppMtx->value[2][2];
+			nrmMtx[0][3] = 0.0f;
+			nrmMtx[1][3] = 0.0f;
+			nrmMtx[2][3] = 0.0f;
+			GXLoadNrmMtxImm(nrmMtx, GX_PNMTX0);
+		}
+	}
+
+	_GXColor fixedColor = {255, 255, 255, 255};
+	if (lightTarget <= 1) {
+		if (pppColor != 0) {
+			GXSetChanAmbColor(GX_COLOR0A0, *(_GXColor*)pppColor->rgba);
+		}
+		GXSetChanMatColor(GX_COLOR0A0, fixedColor);
+	} else {
+		if (pppColor != 0) {
+			GXSetChanMatColor(GX_COLOR0A0, *(_GXColor*)pppColor->rgba);
+		}
+		GXSetChanAmbColor(GX_COLOR0A0, fixedColor);
+	}
+
+	if ((s_fog_mode != fogIndex) || (s_fog_blend_mode != fogParam)) {
+		s_fog_mode = fogIndex;
+		s_fog_blend_mode = fogParam;
+		Graphic.SetFog(fogIndex, fogParam == 1 || fogParam == 2);
+	}
+
+	if (s_cull_mode != cullMode) {
+		s_cull_mode = cullMode;
+		GXSetCullMode((GXCullMode)cullMode);
+	}
+
+	if ((s_ztest != zEnable) || (s_zwrite != zWrite)) {
+		s_ztest = zEnable;
+		s_zwrite = zWrite;
+		GXSetZMode(zEnable, GX_LEQUAL, zWrite);
+	}
+
+	if (s_rgbwrite != colorUpdate) {
+		s_rgbwrite = colorUpdate;
+		GXSetColorUpdate(colorUpdate);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80054070
+ * PAL Size: 152b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppInitDrawEnv(unsigned char useZeroDepth)
+{
+	MaterialMan.InitVtxFmt(
+		-1,
+		(_GXCompType)4,
+		0,
+		(_GXCompType)3,
+		0xE,
+		(_GXCompType)3,
+		10
+	);
+
+	s_light_mode = 0xFF;
+	s_blend_mode = 0xFF;
+	s_fog_mode = 0xFF;
+	s_cull_mode = 0xFF;
+	s_ztest = 0xFF;
+	s_rgbwrite = 0xFF;
+	s_zwrite = 0xFF;
+
+	if (useZeroDepth != 0)
+	{
+		s_zoff = 0.0f;
+	}
+	else
+	{
+		s_zoff = -1000000000000.0f;
+	}
+
+	LightPcs.SetNumDiffuse(0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053d04
+ * PAL Size: 876b
+ * EN Address: 0x80065E74
+ * EN Size: 796b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int pppHitCylinderSendSystem(_pppMngSt* pppMngSt, Vec* origin, Vec* vector, float radius, float cylScale)
+{
+	int hadHit = 0;
+
+	if (0.0f != cylScale)
+	{
+		if (MapPcs.CheckHitCylinder(origin, vector, cylScale, pppMngSt->m_cylinderAttribute) != 0)
+		{
+			if (Game.m_currentSceneId == 7)
+			{
+				pppMngSt->m_hitBgFlag = 1;
+				pppStopSe(pppMngSt, &pppMngSt->m_soundEffectData);
+			}
+			else
+			{
+				Vec hitPos;
+				MapPcs.CalcHitPosition(&hitPos);
+				s32 partIndex = pppMngSt - PartMng.m_pppMng;
+				Game.HitParticleBG(partIndex, pppMngSt->m_kind, pppMngSt->m_nodeIndex, &hitPos, &pppMngSt->m_hitParams);
+			}
+			hadHit = 1;
+		}
+	}
+
+	if (Game.m_currentSceneId != 7 && pppMngSt->m_hitParams.m_hitObjectCount < 0x10)
+	{
+		s32 partIndex = pppMngSt - PartMng.m_pppMng;
+
+		for (CGObject* gObject = CFlat.FindGObjFirst(); gObject != 0;
+			 gObject = CFlat.FindGObjNext(gObject))
+		{
+			int previousCount = pppMngSt->m_hitParams.m_hitObjectCount;
+			int objectSlot;
+			for (objectSlot = 0; objectSlot < previousCount; objectSlot++)
+			{
+				if (pppMngSt->m_hitParams.m_hitObjectIds[objectSlot] == gObject->m_particleId)
+				{
+					break;
+				}
+			}
+
+			if (objectSlot == previousCount)
+			{
+				for (s32 colliderIndex = 0; colliderIndex < 8; colliderIndex++)
+				{
+					CGObject::DamageCol* damageCol = &gObject->m_damageColliders[colliderIndex];
+
+					if ((gObject->m_bgColMask & 0x80000) == 0 ||
+						(damageCol->m_hitMask & pppMngSt->m_objHitMask) == 0)
+					{
+						continue;
+					}
+
+					if ((0.0f == damageCol->m_horizontalRadius) &&
+						(0.0f == damageCol->m_verticalRadius))
+					{
+						continue;
+					}
+
+					Vec hitPos;
+					if (Math.CrossCheckEllipseCapsule(
+					        &hitPos, 0, origin, vector, radius, &damageCol->m_worldPosition,
+					        damageCol->m_horizontalRadius, damageCol->m_verticalRadius) == 0)
+					{
+						continue;
+					}
+
+					hadHit = 1;
+
+					if (Game.m_currentSceneId == 7)
+					{
+						Graphic._WaitDrawDone("pppPart.cpp", PPPPART_LINE(0xADB, 0xAB2, 0xAB1));
+						_pppAllFreePObject(pppMngSt);
+						Graphic._WaitDrawDone("pppPart.cpp", PPPPART_LINE(0xADD, 0xAB4, 0xAB3));
+					}
+					else
+					{
+						gObject->HitParticle(partIndex, pppMngSt->m_kind, pppMngSt->m_nodeIndex, colliderIndex, &hitPos,
+											 &pppMngSt->m_hitParams);
+						int newCount = pppMngSt->m_hitParams.m_hitObjectCount;
+						if (previousCount != newCount)
+						{
+							previousCount = newCount;
+							int updatedSlot;
+							for (updatedSlot = 0; updatedSlot < newCount; updatedSlot++)
+							{
+								if (pppMngSt->m_hitParams.m_hitObjectIds[updatedSlot] == gObject->m_particleId)
+								{
+									break;
+								}
+							}
+							if (updatedSlot < newCount)
+							{
+								break;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return hadHit;
+}

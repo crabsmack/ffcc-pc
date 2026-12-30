@@ -1,0 +1,505 @@
+ffcc-pc patch 0067: what each EFB copy depends on, and the taint of copies
+
+Why: and R6. A rollback's replay drew every field whose last
+run copied the EFB into a texture and the last 2 fields, at ~6.4 ms a drawn field, to keep the pictures
+after a replay correct: the rollback's p99 went from 27.5 ms to 49-63 ms. The port can draw only the fields whose
+draws a later picture needs if it knows, field by field, which draws each copy holds and which copies later draws
+sample; and it can prove that what it presented was drawn whole if every copy carries a taint.
+
+What (include/aurora/resim.h): an ordered log of DRAW / SAMPLE / COPY / CLEAR / OFF_BEGIN / OFF_END events
+(aurora_gx_copy_events, aurora_gx_copy_event, aurora_gx_copy_events_mark), in every mode and outside a frame
+replay; a sample is a draw whose TEV or indirect stages reference a texture map bound to a copy's destination. The
+taint: a copy takes its target's (a draw dropped by resimulation mode since the target began, a tainted texture
+sampled by a recorded draw), aurora_gx_taint_copies_since marks content from after a restored point,
+aurora_gx_efb_taint and aurora_gx_tainted_samples report it, aurora_gx_plant_skip_copy is the plant. Also patch
+0029's rule on GX_AURORA_DRAW_INDEXED (GXBeginIndexed: a resimulated draw there was recorded; the port issues none),
+and a dropped draw's dependency scan hands its dirty bits back when recording resumes. Nothing else changes: a run
+that reads none of it draws as before.
+
+
+
+diff --git a/include/aurora/resim.h b/include/aurora/resim.h
+--- a/include/aurora/resim.h
++++ b/include/aurora/resim.h
+@@ -16,6 +16,73 @@ bool aurora_gx_resim(void);
+  * destination of copy n (0-based) while it is among the last 64 (else NULL) */
+ unsigned long long aurora_gx_tex_copies(void);
+ const void* aurora_gx_tex_copy_dest(unsigned long long n);
++
++/* ffcc-pc patch 0067: what each EFB copy depends on, and what its texture's content is worth.
++ *
++ * The log: every recorded GX stream's events, in order, outside a frame replay (patch 0026), in every mode:
++ *   DRAW    the first draw since the last boundary event (a draw: recorded, or dropped by resim mode), and again
++ *           when what draws may write changes (`flags`: AURORA_GX_CLEAR_COLOR / _ALPHA / _DEPTH, the update enables);
++ *   SAMPLE  the first draw since the last boundary event whose TEV stages (or indirect stages) reference a
++ *           texture map bound to the destination of an EFB-to-texture copy (`dest`), one per destination;
++ *   COPY    an EFB-to-texture copy into `dest` from the rect (render-target pixels) of the current target;
++ *   CLEAR   a clear of a rect: a copy's clear (logged right after its COPY), GX_AURORA_CLEAR, a display copy's
++ *           clear with XFB emulation; `flags` say what it cleared;
++ *   OFF_BEGIN / OFF_END  an offscreen pass (GXCreateFrameBuffer / GXRestoreFrameBuffer, patch 0062) starts / ends.
++ * Boundary events: COPY, CLEAR, OFF_BEGIN, OFF_END and aurora_gx_copy_events_mark(). With FIFO processing on its
++ * own thread the log runs behind the caller; it is exact with inline processing (the port's P6).
++ *
++ * The taint: a copy's texture takes the taint of the target it copies (bit 1: a draw was dropped by resim mode
++ * since the target began; a recorded draw that sampled a tainted texture passes that texture's bits on);
++ * aurora_gx_taint_copies_since() adds bits to copies made since a copy number (a rollback's restore: content
++ * from after the restored point); a planted skip (bit 4) taints its destination. A frame's end clears the main
++ * target's taint. aurora_gx_efb_taint() and the counts of tainted samples by recorded draws let the caller
++ * prove that what it presents was drawn whole. */
++enum {
++  AURORA_GX_EV_DRAW = 1,
++  AURORA_GX_EV_SAMPLE = 2,
++  AURORA_GX_EV_COPY = 3,
++  AURORA_GX_EV_CLEAR = 4,
++  AURORA_GX_EV_OFF_BEGIN = 5,
++  AURORA_GX_EV_OFF_END = 6,
++};
++enum {
++  AURORA_GX_CLEAR_COLOR = 1,
++  AURORA_GX_CLEAR_ALPHA = 2,    /* alpha cleared, or the pixel format stores none (with COLOR or DEPTH) */
++  AURORA_GX_CLEAR_DEPTH = 4,
++  AURORA_GX_CLEAR_WHOLE = 8,    /* the rect covers the whole current target */
++  AURORA_GX_CLEAR_FULL = 16,    /* color and depth (and alpha where the pixel format has it): nothing before it shows */
++  AURORA_GX_EV_OFFSCREEN = 32,  /* COPY or CLEAR: of an offscreen pass's target */
++  AURORA_GX_EV_RESIM = 64,      /* made in resimulation mode (a DRAW: dropped) */
++};
++enum {
++  AURORA_GX_TAINT_DROPPED = 1,  /* a draw of the target was dropped (resimulation mode) */
++  AURORA_GX_TAINT_RESTORED = 2, /* content from after a restored point (aurora_gx_taint_copies_since) */
++  AURORA_GX_TAINT_PLANT = 4,    /* a planted skipped copy (aurora_gx_plant_skip_copy) */
++};
++typedef struct AuroraGxCopyEvent {
++  unsigned int kind;    /* AURORA_GX_EV_* */
++  unsigned int flags;   /* CLEAR: AURORA_GX_CLEAR_*; COPY / CLEAR: AURORA_GX_EV_OFFSCREEN; AURORA_GX_EV_RESIM */
++  unsigned int taint;   /* SAMPLE: the texture's taint then; COPY: the taint the texture took */
++  int x, y, w, h;       /* COPY: its source rect; CLEAR: the cleared rect (render-target pixels) */
++  const void* dest;     /* SAMPLE, COPY */
++  unsigned long long seq; /* COPY: its number (aurora_gx_tex_copies before it) */
++} AuroraGxCopyEvent;
++/* events logged since start; event n while it is among the last 4096 (1), else 0 */
++unsigned long long aurora_gx_copy_events(void);
++int aurora_gx_copy_event(unsigned long long n, AuroraGxCopyEvent* out);
++/* a boundary: the next draw and samples are logged again (the caller's VI wait, its field boundary) */
++void aurora_gx_copy_events_mark(void);
++/* the main target's taint since its frame began (AURORA_GX_TAINT_*) */
++unsigned int aurora_gx_efb_taint(void);
++/* recorded draws (resimulation off) that sampled a texture whose taint has `bit`, since start */
++unsigned long long aurora_gx_tainted_samples(unsigned int bit);
++/* adds `bits` to the taint of every copy texture whose content was made by copy number >= `seq`, and of the
++ * targets (the main one and an open offscreen pass): a restore's, whose recording holds the tip's draws */
++void aurora_gx_taint_copies_since(unsigned long long seq, unsigned int bits);
++/* a plant (the picture check): after `skip` more copies into `dest`, the next one is made into a throwaway texture
++ * instead (its clear still happens), and `dest` keeps its old content, tainted AURORA_GX_TAINT_PLANT; `skip` ~0u:
++ * every copy into `dest` is skipped until the plant is set again. NULL: none */
++void aurora_gx_plant_skip_copy(const void* dest, unsigned int skip);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -8,6 +8,8 @@
+ #include "../../gx/texture.hpp"
+ #include "../vi/vi_internal.hpp"
+ 
++#include <aurora/resim.h>   // ffcc-pc patch 0067
++
+ #include <algorithm>
+ #include <atomic>
+ #include <cmath>
+@@ -31,6 +33,26 @@ aurora::Vec2<uint32_t> scale_copy_dst(u32 logicalWidth, u32 logicalHeight) {
+   const auto scaledHeight = std::max<u32>(static_cast<u32>(std::lround(static_cast<float>(logicalHeight) * scaleY)), 1);
+   return {scaledWidth, scaledHeight};
+ }
++
++// ffcc-pc patch 0067 (aurora/resim.h): what a clear of `rect` on the current target cleared
++u32 clear_flags(const aurora::gfx::ClipRect& rect, bool color, bool alpha, bool depth) {
++  u32 f = (color ? AURORA_GX_CLEAR_COLOR : 0u) | (alpha ? AURORA_GX_CLEAR_ALPHA : 0u) | (depth ? AURORA_GX_CLEAR_DEPTH : 0u);
++  if (f == 0) {
++    return 0;
++  }
++  if (!aurora::gx::efb_has_alpha(g_gxState.pixelFmt)) {
++    f |= AURORA_GX_CLEAR_ALPHA;   // nothing to clear: no alpha is kept
++  }
++  const auto [width, height] = aurora::gfx::get_render_target_size();
++  if (rect.x <= 0 && rect.y <= 0 && rect.x + rect.width >= static_cast<int32_t>(width) &&
++      rect.y + rect.height >= static_cast<int32_t>(height)) {
++    f |= AURORA_GX_CLEAR_WHOLE;
++  }
++  if (color && depth && (alpha || !aurora::gx::efb_has_alpha(g_gxState.pixelFmt))) {
++    f |= AURORA_GX_CLEAR_FULL;
++  }
++  return f;
++}
+ } // namespace
+ 
+ // ffcc-pc patch 0058 (aurora/resim.h)
+@@ -59,8 +81,13 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+     g_copy_native_count.fetch_add(1, std::memory_order_relaxed);
+   }
+   const auto texCopyFmt = g_gxState.texCopyFmt;
++  const auto clearColor = clear && g_gxState.colorUpdate;
++  const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
++  const auto clearDepth = clear && g_gxState.depthUpdate;
++  // ffcc-pc patch 0067: logged with its clear; a planted skip resolves into a throwaway key instead
++  const void* into = copydeps_copy(dest, rect, clear_flags(rect, clearColor, clearAlpha, clearDepth));
+   const auto copy = texture::resolve_copy_texture({
+-      .dest = dest,
++      .dest = into,
+       .width = dstWidth,
+       .height = dstHeight,
+       .format = texCopyFmt,
+@@ -68,14 +95,11 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+   if (gfx::is_offscreen()) {   // ffcc-pc patch 0062: a copy out of an offscreen pass, its host size
+     gfx::note_framebuffer_copy(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, dstWidth, dstHeight);
+   }
+-  auto& current = g_gxState.copyTextures[dest];
++  auto& current = g_gxState.copyTextures[into];
+   current.width = g_gxState.texCopyDstWidth;
+   current.height = g_gxState.texCopyDstHeight;
+   current.pixelFormat = g_gxState.pixelFmt;
+ 
+-  const auto clearColor = clear && g_gxState.colorUpdate;
+-  const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+-  const auto clearDepth = clear && g_gxState.depthUpdate;
+   gfx::resolve_pass_into(copy.handle, rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor,
+                          clear_depth_value(), texCopyFmt, g_gxState.pixelFmt);
+ }
+@@ -90,6 +114,9 @@ void copy_disp(GXBool clear) noexcept {
+   const auto clearColor = clear && g_gxState.colorUpdate;
+   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
+   const auto clearDepth = clear && g_gxState.depthUpdate;
++  if (const u32 f = clear_flags(rect, clearColor, clearAlpha, clearDepth); f != 0) {
++    copydeps_clear(rect, f);   // ffcc-pc patch 0067
++  }
+   gfx::copy_disp(rect, clearColor, clearAlpha, clearDepth, g_gxState.clearColor, clear_depth_value());
+ }
+ 
+@@ -108,6 +135,10 @@ void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearCol
+       static_cast<float>(color.b) / 255.f,
+       static_cast<float>(color.a) / 255.f,
+   };
++  const bool clearAlphaStored = clearAlpha && efb_has_alpha(g_gxState.pixelFmt);
++  if (const u32 f = clear_flags(rect, clearColor, clearAlphaStored, clearDepth); f != 0) {
++    copydeps_clear(rect, f);   // ffcc-pc patch 0067
++  }
+   gfx::clear_rect(rect, clearColor, clearAlpha && efb_has_alpha(g_gxState.pixelFmt), clearDepth, clearColorValue,
+                   clear_depth_value(z));
+ }
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -26,7 +26,16 @@
+ 
+ // ffcc-pc patch 0029 (aurora/resim.h)
+ static bool g_resim = false;
+-extern "C" void aurora_gx_set_resim(bool on) { g_resim = on; }
++// ffcc-pc patch 0067: the dirty bits a dropped draw's dependency scan took (copydeps_note_draw) come back when
++// recording resumes, so the next recorded draw rebuilds what it would have
++static u32 g_resimOwedDirty = 0;
++extern "C" void aurora_gx_set_resim(bool on) {
++  if (!on && g_resim) {
++    aurora::gx::g_gxState.dirty |= g_resimOwedDirty;
++    g_resimOwedDirty = 0;
++  }
++  g_resim = on;
++}
+ extern "C" bool aurora_gx_resim(void) { return g_resim; }
+ 
+ // ffcc-pc patch 0064 (aurora/gx_mem_reads.h): every read of the game's memory the processor makes
+@@ -581,6 +590,9 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader&
+   vtxCount = trunc_vtx_count(prim, vtxCount);
+   if (vtxCount == 0)
+     UNLIKELY { return; }
++  if (sReplay == nullptr) {
++    copydeps_note_draw();   // ffcc-pc patch 0067 (aurora/resim.h)
++  }
+   if (g_resim)
+     UNLIKELY { return; } // ffcc-pc patch 0029: a replayed field's draw is not recorded
+ 
+@@ -821,8 +833,14 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const u32 width = reader.read<u32>();
+     const u32 height = reader.read<u32>();
+     gfx::begin_offscreen(width, height, true);   // ffcc-pc patch 0062: at the framebuffer scale
++    if (sReplay == nullptr) {
++      copydeps_offscreen(true);   // ffcc-pc patch 0067
++    }
+   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
+     gfx::end_offscreen();
++    if (sReplay == nullptr) {
++      copydeps_offscreen(false);   // ffcc-pc patch 0067
++    }
+   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
+     const u32 id = reader.read<u32>();
+     if (sReplay == nullptr) {   // ffcc-pc patch 0026: a replay leaves what the live stream destroyed
+@@ -911,7 +929,6 @@ void handle_aurora(ByteReader& reader) noexcept {
+     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
+     // Index data is always host-endian; push it to the GPU buffer as-is
+     const auto indexData = reader.take(idxBytes);
+-    const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
+     u32 vtxSize;
+     if (g_gxState.lastVtxFmt == fmt) {
+       vtxSize = g_gxState.lastVtxSize;
+@@ -920,9 +937,15 @@ void handle_aurora(ByteReader& reader) noexcept {
+     }
+     const u32 totalVtxBytes = vtxCount * vtxSize;
+     const auto vertexData = reader.take(totalVtxBytes);
+-    const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
+-    if (indexCount != 0) {
+-      push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
++    if (indexCount != 0 && sReplay == nullptr) {
++      copydeps_note_draw();   // ffcc-pc patch 0067 (aurora/resim.h)
++    }
++    if (!g_resim) {   // ffcc-pc patch 0067: patch 0029's rule on this draw path too (its data consumed above)
++      const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
++      const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
++      if (indexCount != 0) {
++        push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, indexCount);
++      }
+     }
+   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
+     auto label = reader.read_string();
+@@ -955,10 +978,225 @@ void clear_draw_cache() noexcept {
+   sDrawCache.uniformRange = {};
+   sDrawCache.fogRange = {};
+   sDrawCache.hasFogRange = false;
++  copydeps_frame_end();   // ffcc-pc patch 0067
+ }
+ 
+ } // namespace aurora::gx::fifo
+ 
++// ffcc-pc patch 0067 (aurora/resim.h): the EFB-copy dependency log and the taint of copies
++namespace aurora::gx {
++namespace {
++constexpr unsigned long long kCopyEventRing = 4096;
++AuroraGxCopyEvent sCopyEvents[kCopyEventRing] = {};
++unsigned long long sCopyEventCount = 0;
++unsigned long long sEpoch = 1;       // bumped at every boundary event: the next draw and samples are logged again
++unsigned long long sDrawEpoch = 0;   // the epoch the last DRAW was logged in
++u32 sDrawWrites = 0;                 // and what it could write
++unsigned long long sScanEpoch = 0;   // the epoch of the last sample scan
++unsigned sScanTaint = 0;             // the taint of the textures the current TEV setup samples (the last scan)
++struct CopyMeta {
++  unsigned long long seq = 0;            // the copy that made the content
++  unsigned taint = 0;
++  unsigned long long sampledEpoch = 0;   // a SAMPLE logged in this epoch
++};
++absl::flat_hash_map<const void*, CopyMeta> sCopyMeta;
++unsigned sEfbTaint = 0;   // the main target's, since its frame began
++unsigned sOffTaint = 0;   // an offscreen pass's, since it began
++bool sOffscreen = false;
++unsigned long long sTaintedSamples[3] = {};   // recorded draws that sampled a texture with taint bit 1 << i
++const void* sPlantSkip = nullptr;
++unsigned sPlantAfter = 0;   // copies into sPlantSkip still to be made before the skipped one
++constexpr unsigned kPlantEvery = ~0u;   // every copy into sPlantSkip skipped, until the plant is set again
++
++unsigned& target_taint() noexcept { return sOffscreen ? sOffTaint : sEfbTaint; }
++
++void log_event(const AuroraGxCopyEvent& ev) noexcept {
++  sCopyEvents[sCopyEventCount % kCopyEventRing] = ev;
++  ++sCopyEventCount;
++}
++
++void boundary() noexcept { ++sEpoch; }
++
++bool in_replay() noexcept { return fifo::sReplay != nullptr; }
++} // namespace
++
++const void* copydeps_copy(const void* dest, const gfx::ClipRect& rect, u32 clearFlags) noexcept {
++  if (in_replay()) {
++    return dest;
++  }
++  const void* into = dest;
++  auto& meta = sCopyMeta[dest];
++  const unsigned long long seq = aurora_gx_tex_copies() - 1;   // patch 0058 counted this copy already
++  AuroraGxCopyEvent ev{};
++  ev.kind = AURORA_GX_EV_COPY;
++  ev.flags = (sOffscreen ? AURORA_GX_EV_OFFSCREEN : 0u) | (g_resim ? AURORA_GX_EV_RESIM : 0u);
++  ev.x = rect.x;
++  ev.y = rect.y;
++  ev.w = rect.width;
++  ev.h = rect.height;
++  ev.dest = dest;
++  ev.seq = seq;
++  if (sPlantSkip != nullptr && sPlantSkip == dest && sPlantAfter > 0 && sPlantAfter != kPlantEvery) {
++    --sPlantAfter;   // an earlier copy into it than the planted one: made
++    meta.seq = seq;
++    meta.taint = target_taint();
++  } else if (sPlantSkip != nullptr && sPlantSkip == dest) {   // the plant: dest keeps its old content
++    if (sPlantAfter != kPlantEvery) {
++      sPlantSkip = nullptr;
++    }
++    into = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(dest) ^ (uintptr_t{1} << 61));
++    meta.taint |= AURORA_GX_TAINT_PLANT;
++  } else {
++    meta.seq = seq;
++    meta.taint = target_taint();
++  }
++  ev.taint = meta.taint;
++  log_event(ev);
++  boundary();
++  if (clearFlags != 0) {
++    copydeps_clear(rect, clearFlags);
++  }
++  return into;
++}
++
++void copydeps_clear(const gfx::ClipRect& rect, u32 clearFlags) noexcept {
++  if (in_replay()) {
++    return;
++  }
++  AuroraGxCopyEvent ev{};
++  ev.kind = AURORA_GX_EV_CLEAR;
++  ev.flags = clearFlags | (sOffscreen ? AURORA_GX_EV_OFFSCREEN : 0u) | (g_resim ? AURORA_GX_EV_RESIM : 0u);
++  ev.x = rect.x;
++  ev.y = rect.y;
++  ev.w = rect.width;
++  ev.h = rect.height;
++  log_event(ev);
++  boundary();
++}
++
++void copydeps_offscreen(bool begin) noexcept {
++  AuroraGxCopyEvent ev{};
++  ev.kind = begin ? AURORA_GX_EV_OFF_BEGIN : AURORA_GX_EV_OFF_END;
++  ev.flags = g_resim ? AURORA_GX_EV_RESIM : 0u;
++  log_event(ev);
++  boundary();
++  sOffscreen = begin;
++  sOffTaint = 0;   // a pass starts afresh (begin) or is gone (end)
++}
++
++void copydeps_frame_end() noexcept {
++  sEfbTaint = 0;
++  sOffTaint = 0;
++  sOffscreen = false;
++  boundary();
++}
++
++void copydeps_note_draw() noexcept {
++  constexpr u32 kScanBits = DirtyPipeline | DirtyTextures;
++  // what the draw may write (AURORA_GX_CLEAR_COLOR / _ALPHA / _DEPTH bits): a DRAW is logged again when it changes
++  const u32 writes = (g_gxState.colorUpdate ? AURORA_GX_CLEAR_COLOR : 0u) |
++                     (g_gxState.alphaUpdate ? AURORA_GX_CLEAR_ALPHA : 0u) |
++                     (g_gxState.depthUpdate ? AURORA_GX_CLEAR_DEPTH : 0u);
++  if (sDrawEpoch != sEpoch || sDrawWrites != writes) {
++    sDrawEpoch = sEpoch;
++    sDrawWrites = writes;
++    AuroraGxCopyEvent ev{};
++    ev.kind = AURORA_GX_EV_DRAW;
++    ev.flags = writes | (sOffscreen ? AURORA_GX_EV_OFFSCREEN : 0u) | (g_resim ? AURORA_GX_EV_RESIM : 0u);
++    log_event(ev);
++  }
++  if (!sCopyMeta.empty() && ((g_gxState.dirty & kScanBits) != 0 || sScanEpoch != sEpoch)) {
++    // the texture maps the TEV stages sample, as build_shader_info reads them (a superset where it is simpler:
++    // an indirect stage's map whenever a stage uses that indirect stage)
++    sScanEpoch = sEpoch;
++    sScanTaint = 0;
++    u32 maps = 0;
++    const auto colorTex = [](GXTevColorArg a) { return a == GX_CC_TEXC || a == GX_CC_TEXA; };
++    for (u32 i = 0; i < g_gxState.numTevStages && i < MaxTevStages; ++i) {
++      const auto& st = g_gxState.tevStages[i];
++      const u32 id = static_cast<u32>(st.texMapId);
++      const bool ind = st.indTexMtxId != GX_ITM_OFF || st.channelId == GX_ALPHA_BUMP || st.channelId == GX_ALPHA_BUMPN;
++      const bool own = colorTex(st.colorPass.a) || colorTex(st.colorPass.b) || colorTex(st.colorPass.c) ||
++                       colorTex(st.colorPass.d) || st.alphaPass.a == GX_CA_TEXA || st.alphaPass.b == GX_CA_TEXA ||
++                       st.alphaPass.c == GX_CA_TEXA || st.alphaPass.d == GX_CA_TEXA || ind || st.indTexAddPrev;
++      if (own && id < MaxTextures) {
++        maps |= 1u << id;
++      }
++      if (ind && static_cast<u32>(st.indTexStage) < g_gxState.numIndStages && st.indTexStage < MaxIndStages) {
++        const u32 iid = static_cast<u32>(g_gxState.indStages[st.indTexStage].texMapId);
++        if (iid < MaxTextures) {
++          maps |= 1u << iid;
++        }
++      }
++    }
++    for (u32 id = 0; maps != 0; ++id, maps >>= 1) {
++      if ((maps & 1) == 0 || g_gxState.loadedTextures[id].data == nullptr) {
++        continue;
++      }
++      const auto it = sCopyMeta.find(g_gxState.loadedTextures[id].data);
++      if (it == sCopyMeta.end()) {
++        continue;
++      }
++      sScanTaint |= it->second.taint;
++      if (it->second.sampledEpoch != sEpoch) {
++        it->second.sampledEpoch = sEpoch;
++        AuroraGxCopyEvent ev{};
++        ev.kind = AURORA_GX_EV_SAMPLE;
++        ev.flags = (sOffscreen ? AURORA_GX_EV_OFFSCREEN : 0u) | (g_resim ? AURORA_GX_EV_RESIM : 0u);
++        ev.taint = it->second.taint;
++        ev.dest = it->first;
++        log_event(ev);
++      }
++    }
++  }
++  if (g_resim) {
++    target_taint() |= AURORA_GX_TAINT_DROPPED;
++    g_resimOwedDirty |= g_gxState.dirty & kScanBits;   // back at aurora_gx_set_resim(false)
++    g_gxState.dirty &= ~kScanBits;
++  } else if (sScanTaint != 0) {
++    target_taint() |= sScanTaint;
++    for (u32 b = 0; b < 3; ++b) {
++      if (sScanTaint & (1u << b)) {
++        ++sTaintedSamples[b];
++      }
++    }
++  }
++}
++} // namespace aurora::gx
++
++extern "C" unsigned long long aurora_gx_copy_events(void) { return aurora::gx::sCopyEventCount; }
++extern "C" int aurora_gx_copy_event(unsigned long long n, AuroraGxCopyEvent* out) {
++  using namespace aurora::gx;
++  if (out == nullptr || n >= sCopyEventCount || sCopyEventCount - n > kCopyEventRing) {
++    return 0;
++  }
++  *out = sCopyEvents[n % kCopyEventRing];
++  return 1;
++}
++extern "C" void aurora_gx_copy_events_mark(void) { aurora::gx::boundary(); }
++extern "C" unsigned int aurora_gx_efb_taint(void) { return aurora::gx::sEfbTaint; }
++extern "C" unsigned long long aurora_gx_tainted_samples(unsigned int bit) {
++  for (unsigned b = 0; b < 3; ++b) {
++    if (bit == (1u << b)) {
++      return aurora::gx::sTaintedSamples[b];
++    }
++  }
++  return 0;
++}
++extern "C" void aurora_gx_taint_copies_since(unsigned long long seq, unsigned int bits) {
++  for (auto& [dest, meta] : aurora::gx::sCopyMeta) {
++    if (meta.seq >= seq) {
++      meta.taint |= bits;
++    }
++  }
++  aurora::gx::sEfbTaint |= bits;
++  aurora::gx::sOffTaint |= bits;
++}
++extern "C" void aurora_gx_plant_skip_copy(const void* dest, unsigned int skip) {
++  aurora::gx::sPlantSkip = dest;
++  aurora::gx::sPlantAfter = skip;
++}
++
+ // ffcc-pc patch 0026: a recorded stream parsed again in the current frame (aurora/frame_replay.h)
+ bool aurora_replay(const uint8_t* data, uint32_t size, const AuroraReplayHooks* hooks) {
+   using namespace aurora::gx::fifo;
+diff --git a/lib/gx/gx.hpp b/lib/gx/gx.hpp
+--- a/lib/gx/gx.hpp
++++ b/lib/gx/gx.hpp
+@@ -472,6 +472,14 @@ void copy_tex(const void* dest, GXBool clear) noexcept;
+ void copy_disp(GXBool clear) noexcept;
+ void clear_efb(const gfx::ClipRect& logicalRect, bool wholeTarget, bool clearColor, bool clearAlpha, bool clearDepth,
+                GXColor color, u32 z) noexcept;
++// ffcc-pc patch 0067 (aurora/resim.h): the copy-dependency log and taint (command_processor.cpp). copydeps_copy
++// logs a copy (and its clear, `clearFlags` != 0) and returns the destination to resolve into: `dest`, or a
++// throwaway key for a planted skip; copydeps_clear logs a clear (AURORA_GX_CLEAR_* flags)
++const void* copydeps_copy(const void* dest, const gfx::ClipRect& rect, u32 clearFlags) noexcept;
++void copydeps_clear(const gfx::ClipRect& rect, u32 clearFlags) noexcept;
++void copydeps_note_draw() noexcept;              // a draw (recorded or dropped by resimulation mode)
++void copydeps_offscreen(bool begin) noexcept;    // an offscreen pass begins / ends
++void copydeps_frame_end() noexcept;              // the frame's recording ends (the main target starts afresh)
+ const gfx::TextureBind& get_texture(GXTexMapID id) noexcept;
+ void resolve_sampled_textures(const ShaderInfo& info) noexcept;
+ 

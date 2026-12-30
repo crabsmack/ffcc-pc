@@ -1,0 +1,220 @@
+ffcc-pc patch 0032: a raw card's state for a rollback snapshot (async mode), unused by default
+
+Why: rollback snapshots hold the card too: with patch 0009's async writes the
+card image lives in memory and every CARD op changes it at once; a rollback took game memory back
+but not the card, so a replay after a write made on an abandoned timeline read that write back.
+Patch 0031's hold mode holds only the writes to disk.
+
+What: aurora_card_rb_generation (a process-wide unique value that changes with the image, a new mount
+included), aurora_card_rb_meta / _image (the header, directories, BATs and their working copies, the
+current dir/BAT, the dirty flag; the image), aurora_card_rb_restore (puts them back; a restored image
+is staged whole to the async writer, so the disk follows). Nothing calls them unless the host does.
+m_currentDir / m_currentBat start at 0 (uninitialized until the card was opened: two processes on the
+same card differed there at boot).
+
+
+
+diff --git a/include/aurora/card.h b/include/aurora/card.h
+--- a/include/aurora/card.h
++++ b/include/aurora/card.h
+@@ -93,6 +93,19 @@
+ size_t aurora_card_gci_filename(const char* game, const char* maker, const char* fileName, char* buffer,
+                                 size_t capacity);
+ 
++/**
++ * ffcc-pc patch 0032 (rollback): a raw card channel's state in async mode (patch 0009), for a snapshot.
++ * generation: a process-wide unique value that changes whenever the channel's image does (a new
++ * mount included); 0 when the channel has no raw async card. meta: the header, directories and
++ * BATs (and their working copies), the current dir/BAT and the dirty flag; image: the whole image;
++ * each returns the size needed and copies when cap holds it (0: no card). restore: puts a saved
++ * meta back and, when image is not null, the image (its size must match), queued whole to the disk.
++ */
++u64 aurora_card_rb_generation(s32 chan);
++size_t aurora_card_rb_meta(s32 chan, void* out, size_t cap);
++size_t aurora_card_rb_image(s32 chan, void* out, size_t cap);
++bool aurora_card_rb_restore(s32 chan, const void* meta, size_t metaLen, const void* image, size_t imageLen);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/card/CardRawFile.hpp b/lib/card/CardRawFile.hpp
+--- a/lib/card/CardRawFile.hpp
++++ b/lib/card/CardRawFile.hpp
+@@ -64,8 +64,8 @@
+   std::array<BlockAllocationTable, 2> m_bats;
+   std::array<Directory, 2> m_tmpDirs;
+   std::array<BlockAllocationTable, 2> m_tmpBats;
+-  uint8_t m_currentDir;
+-  uint8_t m_currentBat;
++  uint8_t m_currentDir = 0;   // ffcc-pc patch 0032: set before open (was uninitialized until then)
++  uint8_t m_currentBat = 0;
+ 
+   uint16_t m_maxBlock;
+   char m_game[5] = {'\0'};
+@@ -473,5 +473,18 @@
+    * @return Whether or not the card is within a ready state.
+    */
+   explicit operator bool() const { return getError() == ECardResult::READY; }
++
++  // ffcc-pc patch 0032 (rollback, async mode only): the state a snapshot holds. rbGeneration: a
++  // process-wide unique value that changes whenever the image does (0: not async). rbMeta: the header,
++  // the directories and BATs (and their working copies), the current dir/BAT and the dirty flag.
++  // rbRestore: puts them back (image: null = unchanged) and queues the restored image to the disk.
++  uint64_t rbGeneration() const { return m_writer ? m_rbGen : 0; }
++  size_t rbMeta(void* out, size_t cap) const;
++  const std::vector<uint8_t>& rbImage() const { return m_image; }
++  bool rbRestore(const void* meta, size_t metaLen, const void* image, size_t imageLen);
++
++private:
++  uint64_t m_rbGen = 0;   // ffcc-pc patch 0032
++  static uint64_t rbNextGeneration();
+ };
+ } // namespace aurora::card
+diff --git a/lib/card/CardRawFile.cpp b/lib/card/CardRawFile.cpp
+--- a/lib/card/CardRawFile.cpp
++++ b/lib/card/CardRawFile.cpp
+@@ -215,6 +215,7 @@
+     return false;
+   }
+   std::memcpy(m_image.data() + offset, src, size);
++  m_rbGen = rbNextGeneration();   // ffcc-pc patch 0032
+   return m_writer->stage(offset, src, size);
+ }
+ 
+@@ -254,6 +255,7 @@
+   }
+   m_image = std::move(*data);
+   m_writer = std::make_unique<CardAsyncWriter>(m_filename, m_image);
++  m_rbGen = rbNextGeneration();   // ffcc-pc patch 0032: a newly read image
+ }
+ 
+ void CardRawFile::_stopWriter() {
+@@ -297,6 +299,7 @@
+   m_async = other.m_async;   // ffcc-pc patch 0009
+   m_image = std::move(other.m_image);
+   m_writer = std::move(other.m_writer);
++  m_rbGen = other.m_rbGen;   // ffcc-pc patch 0032
+ }
+ 
+ CardRawFile& CardRawFile::operator=(CardRawFile&& other) {
+@@ -316,6 +319,7 @@
+   m_async = other.m_async;   // ffcc-pc patch 0009 (close() above drained ours)
+   m_image = std::move(other.m_image);
+   m_writer = std::move(other.m_writer);
++  m_rbGen = other.m_rbGen;   // ffcc-pc patch 0032
+ 
+   return *this;
+ }
+@@ -1335,4 +1339,69 @@
+ 
+   return ECardResult::READY;
+ }
++
++// ---- ffcc-pc patch 0032: a rollback snapshot's card state ------------------------------------------
++uint64_t CardRawFile::rbNextGeneration() {
++  static std::atomic<uint64_t> s_gen{0};
++  return s_gen.fetch_add(1) + 1;
++}
++
++namespace {
++constexpr size_t kRbMetaBlocks = 2 + 2 * 4;   // header + working header, dirs, bats, working dirs, bats
++}
++
++size_t CardRawFile::rbMeta(void* out, size_t cap) const {
++  const size_t need = kRbMetaBlocks * BlockSize + 3;
++  if (out == nullptr || cap < need) {
++    return need;
++  }
++  auto* p = static_cast<uint8_t*>(out);
++  auto put = [&](const std::array<uint8_t, BlockSize>& raw) {
++    std::memcpy(p, raw.data(), BlockSize);
++    p += BlockSize;
++  };
++  put(m_ch.raw);
++  put(m_tmpCh.raw);
++  for (int i = 0; i < 2; ++i) {
++    put(m_dirs[i].raw);
++    put(m_bats[i].raw);
++    put(m_tmpDirs[i].raw);
++    put(m_tmpBats[i].raw);
++  }
++  *p++ = m_currentDir;
++  *p++ = m_currentBat;
++  *p++ = m_dirty ? 1 : 0;
++  return need;
++}
++
++bool CardRawFile::rbRestore(const void* meta, size_t metaLen, const void* image, size_t imageLen) {
++  if (!m_writer || metaLen != kRbMetaBlocks * BlockSize + 3 || (image != nullptr && imageLen != m_image.size())) {
++    return false;
++  }
++  const auto* p = static_cast<const uint8_t*>(meta);
++  auto get = [&](std::array<uint8_t, BlockSize>& raw) {
++    std::memcpy(raw.data(), p, BlockSize);
++    p += BlockSize;
++  };
++  get(m_ch.raw);
++  get(m_tmpCh.raw);
++  for (int i = 0; i < 2; ++i) {
++    get(m_dirs[i].raw);
++    get(m_bats[i].raw);
++    get(m_tmpDirs[i].raw);
++    get(m_tmpBats[i].raw);
++  }
++  m_currentDir = *p++;
++  m_currentBat = *p++;
++  m_dirty = *p++ != 0;
++  if (image != nullptr) {
++    // the whole image, staged as one op: the disk follows the restored state (any later op re-stages
++    // what it changes)
++    std::memcpy(m_image.data(), image, imageLen);
++    m_writer->stage(0, m_image.data(), m_image.size());
++    m_writer->kick();
++    m_rbGen = rbNextGeneration();
++  }
++  return true;
++}
+ } // namespace aurora::card
+diff --git a/lib/dolphin/card.cpp b/lib/dolphin/card.cpp
+--- a/lib/dolphin/card.cpp
++++ b/lib/dolphin/card.cpp
+@@ -950,4 +950,38 @@
+   }
+   return res;
+ }
+-}
++
++// ffcc-pc patch 0032: a rollback snapshot's card state (aurora/card.h)
++u64 aurora_card_rb_generation(const s32 chan) {
++  if (chan < 0 || chan > 1 || RawChannels[chan] == nullptr) {
++    return 0;
++  }
++  return RawChannels[chan]->rbGeneration();
++}
++
++size_t aurora_card_rb_meta(const s32 chan, void* out, const size_t cap) {
++  if (aurora_card_rb_generation(chan) == 0) {
++    return 0;
++  }
++  return RawChannels[chan]->rbMeta(out, cap);
++}
++
++size_t aurora_card_rb_image(const s32 chan, void* out, const size_t cap) {
++  if (aurora_card_rb_generation(chan) == 0) {
++    return 0;
++  }
++  const std::vector<uint8_t>& img = RawChannels[chan]->rbImage();
++  if (out != nullptr && cap >= img.size()) {
++    std::memcpy(out, img.data(), img.size());
++  }
++  return img.size();
++}
++
++bool aurora_card_rb_restore(const s32 chan, const void* meta, const size_t metaLen, const void* image,
++                            const size_t imageLen) {
++  if (aurora_card_rb_generation(chan) == 0) {
++    return false;
++  }
++  return RawChannels[chan]->rbRestore(meta, metaLen, image, imageLen);
++}
++}

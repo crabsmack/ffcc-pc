@@ -1,0 +1,80 @@
+ffcc-pc patch 0055: the directory cards are mounted from (a netplay session's card copy), off by default
+
+Why: an online session's run copy of the
+card was <user>/MemoryCardA.USA.raw, the player's own online card, so a guest's card was overwritten
+by the host's at every session. The session now plays from a copy in <user>/online/session/.
+Upstream's CARDSetBasePath does that per channel but resolves the region from g_gameName, a char[4]
+read with strlen.
+
+What: aurora_card_set_dir(dir) (include/aurora/card.h), before CARDInit: CARDInit and
+aurora_card_get_path resolve both channels' paths under dir instead of the user directory. Null or
+empty restores the user directory; after CARDInit it does nothing and returns false.
+
+
+
+diff --git a/include/aurora/card.h b/include/aurora/card.h
+--- a/include/aurora/card.h
++++ b/include/aurora/card.h
+@@ -119,6 +119,14 @@ size_t aurora_card_rb_meta(s32 chan, void* out, size_t cap);
+ size_t aurora_card_rb_image(s32 chan, void* out, size_t cap);
+ bool aurora_card_rb_restore(s32 chan, const void* meta, size_t metaLen, const void* image, size_t imageLen);
+ 
++/**
++ * ffcc-pc patch 0055 (a netplay session's card copy): before CARDInit, the directory the cards
++ * are mounted from instead of the user directory (raw images: <dir>/MemoryCard{A,B}.<region>.raw; GCI
++ * folders: <dir>/<region>/Card {A,B}). Null or empty: the user directory, as before. Ignored after
++ * CARDInit (false returned).
++ */
++bool aurora_card_set_dir(const char* dir);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/card.cpp b/lib/dolphin/card.cpp
+--- a/lib/dolphin/card.cpp
++++ b/lib/dolphin/card.cpp
+@@ -49,6 +49,7 @@ const char* get_card_region(const char* gameName) {
+ #define CARD_STUB Log.debug("{} is stubbed.", __FUNCTION__);
+ 
+ bool Initialized = false;
++std::filesystem::path CardDirOverride;   // ffcc-pc patch 0055 (aurora_card_set_dir)
+ CARDFileType SelectedFileType = CARD_GCIFOLDER;
+ bool UseFastMode = false;
+ 
+@@ -120,7 +121,9 @@ size_t aurora_card_get_path(const char* gameName, const AuroraCardType type, con
+   }
+ 
+   std::filesystem::path basePath;
+-  if (aurora::g_config.userPath != nullptr) {
++  if (!CardDirOverride.empty()) {   // ffcc-pc patch 0055
++    basePath = CardDirOverride;
++  } else if (aurora::g_config.userPath != nullptr) {
+     basePath = aurora::io::fs_path_from_string(aurora::g_config.userPath);
+   } else {
+     basePath = std::filesystem::current_path();
+@@ -354,6 +357,14 @@ void CARDSetBasePath(const char* path, const s32 chan) {
+ 
+ void CARDSetLoadType(CARDFileType type) { SelectedFileType = type; }
+ 
++bool aurora_card_set_dir(const char* dir) {   // ffcc-pc patch 0055
++  if (Initialized) {
++    return false;
++  }
++  CardDirOverride = (dir != nullptr && dir[0] != '\0') ? aurora::io::fs_path_from_string(dir) : std::filesystem::path{};
++  return true;
++}
++
+ void CARDInit(const char* game, const char* maker) {
+   if (Initialized) {
+     return;
+@@ -378,7 +389,9 @@ void CARDInit(const char* game, const char* maker) {
+   }
+ 
+   std::filesystem::path cardWorkingDir;
+-  if (aurora::g_config.userPath != nullptr)
++  if (!CardDirOverride.empty())   // ffcc-pc patch 0055
++    cardWorkingDir = CardDirOverride;
++  else if (aurora::g_config.userPath != nullptr)
+     cardWorkingDir = aurora::io::fs_path_from_string(aurora::g_config.userPath);
+   else
+     cardWorkingDir = std::filesystem::current_path();

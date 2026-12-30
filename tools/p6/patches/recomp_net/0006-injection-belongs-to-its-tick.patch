@@ -1,0 +1,40 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 8b10dce..9ab26f2 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -273,6 +273,7 @@ struct RNetRbDriver {
+      * takes the seat's next row instead. Per seat: deferred, and when armed. */
+     uint8_t  force_mispredict_defer[RB_MAX_SLOTS];
+     uint32_t force_armed_ms;
++    uint32_t force_armed_sim;   /* 0006: the tick an armed injection belongs to */
+ #define RB_INJECT_YIELD_MS 2000u
+ 
+     /* Episodes opened, by role. The harness counts log lines; these are the
+@@ -4036,6 +4037,19 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+          * after "RB abort epoch=1394", injected at 5589, and confirmed it
+          * with slot 3 = 0040 (the others 0000); the timelines forked at 5590. */
+         const int inject_ok = !d->rb || d->sim > rnet_rb_resolved_through(d->rb);
++        /* ffcc-pc (0006): an injection belongs to the tick it was armed
++         * on. One armed, then stalled into an episode that rewound the sim,
++         * fired on the re-run of an earlier tick whose real row had already
++         * been used (4 seats, 0 ms: seat 2 ran tick 1036 again with slot 3 =
++         * 0040 after following epoch 107 back to 1035, and confirmed it). */
++        if (d->force_invent_slot == slot && d->sim != d->force_armed_sim) {
++            rb_log_raw(d, "rbe: injected mispredict deferred slot=%d sim=%u "
++                          "— armed for tick %u (the sim moved); the real row "
++                          "is used, the seat's next row is injected\n",
++                       slot, (unsigned)d->sim, (unsigned)d->force_armed_sim);
++            d->force_invent_slot = -1;
++            d->force_mispredict_defer[slot] = 1;
++        }
+         if (d->force_invent_slot == slot && !inject_ok) {
+             rb_log_raw(d, "rbe: injected mispredict deferred slot=%d sim=%u "
+                           "— the tick is already resolved (a re-run); the real "
+@@ -4060,6 +4074,7 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+                     d->force_mispredict_defer[slot] = 0;
+                     d->force_invent_slot = slot;
+                     d->force_armed_ms = rb_now(d);
++                    d->force_armed_sim = d->sim;
+                     rb_log_raw(d, "rbe: forced late row slot=%d sim=%u "
+                                   "(invent + corrupt%s)\n",
+                                slot, (unsigned)d->sim, deferred ? ", deferred" : "");

@@ -1,0 +1,32 @@
+ffcc-pc patch 0006: a texgen from a texcoord the vertex lacks reads (0, 0), as on Dolphin
+
+Why: the Giant Crab's fight (`ffcc.exe -f river_1`, the walk) aborts at row 17-31 in the
+pipeline worker: Aurora's vtx_attr() FATALs "unmapped vtx attr 14" (GX_VA_TEX1) when a texture
+coordinate generator's source is GX_TG_TEX1 and the current vertex descriptor has no TEX1. The
+GameCube draws it: Dolphin, the project's oracle, starts every texgen's input at
+vec4(0.0, 0.0, 1.0, 1.0) and replaces it with the vertex's texcoord only when the vertex has one
+(VideoCommon/VertexShaderGen.cpp at the oracle pin 2609b, the `default:` case of the texgen source
+switch).
+
+What: in vtx_attr(), a missing GX_VA_TEX0..TEX7 is "vec2f(0.0, 0.0)", so the texgen's
+`vec4f(<attr>, 1.0, 1.0)` is (0, 0, 1, 1), Dolphin's value. Missing NRM and CLR already have
+defaults there; everything else still FATALs.
+
+
+
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -568,6 +568,12 @@
+     if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
+       return "vec4f(0.0, 0.0, 0.0, 0.0)"s;
+     }
++    if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
++      // ffcc-pc patch 0006: a texgen whose source texcoord is not in the vertex gets (0, 0), so
++      // its input is (0, 0, 1, 1), as Dolphin's VertexShaderGen does ("coord = vec4(0.0, 0.0, 1.0,
++      // 1.0)" unless the vertex has that texcoord)
++      return "vec2f(0.0, 0.0)"s;
++    }
+     UNLIKELY FATAL("unmapped vtx attr {}", underlying(attr));
+   }
+   if (attr == GX_VA_POS) {

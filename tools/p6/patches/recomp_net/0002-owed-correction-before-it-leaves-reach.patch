@@ -1,0 +1,82 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 847a765..fa255bd 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -220,6 +220,9 @@ struct RNetRbDriver {
+     uint32_t owed_tick[RNET_INPUT_HIST_DEPTH];
+     int8_t   owed_slot[RNET_INPUT_HIST_DEPTH];   /* -1 = none owed */
+     uint32_t owed_retry_after;   /* sim tick before which no retry is tried */
++    /* ffcc-pc: set while an owed correction is retried past the
++     * cooldown because it is about to leave the snapshot ring (rb_owed_urgent). */
++    int      owed_urgent;
+ 
+     /* Live-tip restore. Loading the baseline rewinds the engine; an abort
+      * after that (baseline fork, missing row) used to leave it on the load
+@@ -2464,7 +2467,7 @@ static int rb_begin_episode(RNetRbDriver *d, uint32_t mismatch_tick, int slot,
+                    (unsigned)peer_epoch, rb_stage_name(d->stage));
+         return 0;
+     }
+-    if (as_initiator && rb_cooldown_active(d))
++    if (as_initiator && rb_cooldown_active(d) && !d->owed_urgent)
+         return 0;
+     /* Draining: nothing new opens, and saying so is what keeps a stop from
+      * hiding a correction -- the tick stays simulated on the predicted row,
+@@ -3519,9 +3522,34 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+     if (!s)
+         return;
+ 
++    /* ffcc-pc: the cooldown after an abort (RB_COOLDOWN_TICKS,
++     * 30) and the retry back-off (the same) are longer than the snapshot ring
++     * reaches (22 ticks in ffcc-pc), so a correction deferred by them was
++     * retried only once no peer held its load tick any more: measured at 3
++     * seats, 60 ms, "correction deferred tick=549 — cooldown until 570", the
++     * retry at 570 refused by both followers ("no snapshot at load tick (ring
++     * oldest=554, our sim=576)"), the correction LOST and the timelines forked
++     * at 549. A peer may run up to P + D ticks ahead of us, so its ring reaches
++     * back to (its sim - depth); once an owed tick is that close to leaving,
++     * it is retried through the cooldown, and a refused urgent retry backs off
++     * by two ticks, not thirty. */
++    int urgent = 0;
++    d->owed_urgent = 0;
++    if (d->stage == kRbIdle && d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
++        uint32_t t0;
++        int s0;
++        if (rb_owed_first(d, &t0, &s0) && d->sim > t0) {
++            uint32_t reach = d->cfg.snap_depth * (d->snap_interval ? d->snap_interval : 1u);
++            uint32_t ahead = (uint32_t)d->prediction_cap + (uint32_t)rb_input_delay(d) + 2u;
++            uint32_t lim = reach > ahead + 2u ? reach - ahead : 2u;
++            if (d->sim - t0 >= lim)
++                urgent = 1;
++        }
++    }
+     /* A correction owed from an episode that did not commit comes first: it is
+      * the oldest thing wrong with our timeline. */
+-    if (d->stage == kRbIdle && !rb_cooldown_active(d) && d->sim >= d->owed_retry_after &&
++    if (d->stage == kRbIdle && (!rb_cooldown_active(d) || urgent) &&
++        (d->sim >= d->owed_retry_after || urgent) &&
+         d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
+         uint32_t t, load;
+         int oslot;
+@@ -3560,12 +3588,18 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+                 return;
+             }
+             rb_log(d, "RB correction retried tick=%u slot=%d — the episode "
+-                      "that should have applied it did not commit\n",
+-                   (unsigned)t, oslot);
+-            if (rb_begin_episode(d, t, oslot, 1, 0u, 0u, 0u, 0u))
++                      "that should have applied it did not commit%s\n",
++                   (unsigned)t, oslot,
++                   urgent ? " (urgent: about to leave the peers' "
++                            "snapshot reach, through the cooldown)" : "");
++            d->owed_urgent = urgent;   /* rb_begin_episode's cooldown gate */
++            if (rb_begin_episode(d, t, oslot, 1, 0u, 0u, 0u, 0u)) {
++                d->owed_urgent = 0;
+                 return;
++            }
++            d->owed_urgent = 0;
+             /* Refused (and said why). Back off rather than retry every poll. */
+-            d->owed_retry_after = d->sim + RB_COOLDOWN_TICKS;
++            d->owed_retry_after = d->sim + (urgent ? 2u : RB_COOLDOWN_TICKS);
+             return;
+         }
+     }

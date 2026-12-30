@@ -1,0 +1,17 @@
+diff --git a/src/cli/main/link.c b/src/cli/main/link.c
+--- a/src/cli/main/link.c
++++ b/src/cli/main/link.c
+@@ -282,4 +282,13 @@ s32 Link_Recv(u32 data)
+                 sLinkWork.step = 0;
+                 gLinkEstablished = 1;
++#ifdef TARGET_PC
++                /* The connection-race fix, a port option: the
++                 * link established, the words queued before it are dropped (sTxCount = 0), as the
++                 * port's 24-byte patch of the disc's client at 0x02002504 does on the emulated GBA
++                 * (port/sdk/gba.cpp port_gba_race_fix). On when the image the game sent carries
++                 * that patch (on in play and in comparison mode; FFCC_GBA_RACE_FIX=0 off). */
++                if (gba_pc_race_fix())
++                    sTxCount = 0;
++#endif
+             } else {
+                 return 0;

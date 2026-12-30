@@ -1,0 +1,969 @@
+#include "ffcc/maphit.h"
+#include "ffcc/chunkfile.h"
+#include "ffcc/map.h"
+#include "ffcc/memory.h"
+#include "ffcc/system.h"
+
+#include <math.h>
+
+static int FindIntersection(const Vec&, const Vec&, const CMapCylinder&, float&);
+
+static const float kMapHitInitialTMin = 10.0f;
+static const float kMapHitEdgeBackoff = 0.5f;
+static const float kMapHitFaceBackoff = 0.30000001192092896f;
+static const float kMapHitUnitScale = 1.0f;
+static const float kMapHitZero = 0.0f;
+static const float kMapHitRadiusSlideScale = 1.0499999523162842f;
+static const float kMapHitSlideTLimit = -3.0f;
+static const double kMapHitEdgeMaxT = 1.0;
+static const float kMapHitEdgeMinT = -0.009999999776482582f;
+static const float kMapHitBoundsMinInit = 10000000000.0f;
+static const float kMapHitBoundsMaxInit = -10000000000.0f;
+static const float kMapHitVertexOffsetScale = 0.10000000149011612f;
+static const float kMapHitRadiusScale = 4.0f;
+static const double kMapHitRadiusBase = -1.0;
+static const char s_maphit_cpp[] = "maphit.cpp";
+static const char sOldMidFormat[] = {
+    (char)0x8C, (char)0xC3, (char)0x82, (char)0xA2, (char)0x20, (char)0x4D, (char)0x49, (char)0x44,
+    (char)0x20, (char)0x82, (char)0xCC, (char)0x8C, (char)0x60, (char)0x8E, (char)0xAE, (char)0x82,
+    (char)0xC5, (char)0x82, (char)0xB7, (char)0x81, (char)0x42, (char)0x0A, (char)0x00,
+};
+
+CMapCylinder g_hit_cyl;
+CMapCylinder g_hit_cyl_min;
+Vec g_hit_mvec;
+Vec g_hit_mvec_min;
+Vec g_hit_hpv;
+Vec g_hit_hpv_min;
+
+int g_hit_edge_idx_min;
+float g_hit_t;
+float g_hit_t_min;
+float g_hit_t_slide_min;
+unsigned char g_hit_f;
+CMapHitFace* g_hit_lpface;
+CMapHitFace* g_hit_lpface_min;
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapHit::DrawNormal()
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80024e64
+ * PAL Size: 268b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapHit::DrawWire()
+{
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+
+    CMapHitFace* face = m_faces;
+    int faceIndex = 0;
+    while (faceIndex < static_cast<int>(m_faceCount)) {
+        GXBegin(static_cast<GXPrimitive>(0xB0), GX_VTXFMT7, static_cast<u16>(4));
+
+        int i = 0;
+        while (i < static_cast<int>(face->m_vertexCount)) {
+            Vec* vertex = m_vertices + face->m_vertexIndices[i];
+            GXPosition3f32(vertex->x, vertex->y, vertex->z);
+            i++;
+        }
+
+        Vec* firstVertex = m_vertices + face->m_vertexIndices[0];
+        GXPosition3f32(firstVertex->x, firstVertex->y, firstVertex->z);
+        face++;
+        faceIndex++;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800273f4
+ * PAL Size: 1376b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapHit::Draw()
+{
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_NRM, GX_NRM_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_NRM, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+
+    int i;
+    CMapHitFace* face = m_faces;
+    for (int faceIndex = 0; faceIndex < m_faceCount; faceIndex++, face++) {
+        if ((face->m_drawFlags & 1) == 0) {
+            const CMapIdGrp* mapIdGrp = &g_MapMng.m_mapIdGrpArray[face->m_groupIndex];
+            GXColor colorABytes = *reinterpret_cast<const GXColor*>(&mapIdGrp->m_primaryColor);
+            GXColor colorBBytes = *reinterpret_cast<const GXColor*>(&mapIdGrp->m_secondaryColor);
+
+            GXBegin(GX_TRIANGLES, GX_VTXFMT7, 3);
+            i = 0;
+            while (i < static_cast<int>(face->m_vertexCount)) {
+                Vec* vertex = m_vertices + face->m_vertexIndices[i];
+                GXPosition3f32(vertex->x, vertex->y, vertex->z);
+                GXNormal3f32(face->m_normal.x, face->m_normal.y, face->m_normal.z);
+                GXColor4u8(colorABytes.r, colorABytes.g, colorABytes.b, colorABytes.a);
+                i++;
+            }
+
+            GXBegin(GX_TRIANGLES, GX_VTXFMT7, 3);
+            i = static_cast<int>(face->m_vertexCount) - 1;
+            while (i >= 0) {
+                Vec* vertex = m_vertices + face->m_vertexIndices[i];
+                GXPosition3f32(vertex->x, vertex->y, vertex->z);
+                GXNormal3f32(face->m_normal.x, face->m_normal.y, face->m_normal.z);
+                GXColor4u8(colorBBytes.r, colorBBytes.g, colorBBytes.b, colorBBytes.a);
+                i--;
+            }
+        }
+    }
+
+    GXClearVtxDesc();
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+    GXSetVtxAttrFmt(GX_VTXFMT7, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+
+    face = m_faces;
+    for (int faceIndex = 0; faceIndex < m_faceCount; faceIndex++, face++) {
+        if ((face->m_drawFlags & 1) != 0) {
+            face->m_drawFlags = 0;
+        } else {
+            face->m_drawFlags = 0;
+            continue;
+        }
+
+        face->m_drawFlags = 0;
+
+        GXBegin(GX_TRIANGLES, GX_VTXFMT7, 3);
+        i = 0;
+        while (i < static_cast<int>(face->m_vertexCount)) {
+            Vec* vertex = m_vertices + face->m_vertexIndices[i];
+            GXPosition3f32(vertex->x, vertex->y, vertex->z);
+            GXColor4u8(0x40, 0xFF, 0x40, 0xFF);
+            i++;
+        }
+
+        GXBegin(GX_TRIANGLES, GX_VTXFMT7, 3);
+        i = static_cast<int>(face->m_vertexCount) - 1;
+        while (i >= 0) {
+            Vec* vertex = m_vertices + face->m_vertexIndices[i];
+            GXPosition3f32(vertex->x, vertex->y, vertex->z);
+            GXColor4u8(0x40, 0xFF, 0x40, 0xFF);
+            i--;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800254d0
+ * PAL Size: 268b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapHit::CheckHitCylinderNear(CMapCylinder* mapCylinder, Vec* position, unsigned short startFace, unsigned short faceCount, unsigned long mask)
+{
+    g_hit_cyl = *mapCylinder;
+    g_hit_mvec = *position;
+
+    faceCount += startFace;
+    for (int faceIndex = startFace; faceIndex < faceCount; faceIndex++) {
+        g_hit_lpface = &m_faces[faceIndex];
+        CheckHitFaceCylinder(mask);
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapHit::CheckHitCylinderNear(CMapCylinder* mapCylinder, Vec* position, unsigned long mask)
+{
+    g_hit_cyl = *mapCylinder;
+    g_hit_mvec = *position;
+
+    for (int i = 0; i < m_faceCount; i++) {
+        g_hit_lpface = &m_faces[i];
+        CheckHitFaceCylinder(mask);
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+int CMapHit::CheckHitCylinder(CMapCylinder* mapCylinder, Vec* position, unsigned short startFace, unsigned short faceCount, unsigned long mask)
+{
+    g_hit_cyl = *mapCylinder;
+    g_hit_mvec = *position;
+
+    faceCount += startFace;
+    for (int faceIndex = startFace; faceIndex < faceCount; faceIndex++) {
+        g_hit_lpface = &m_faces[faceIndex];
+        g_hit_t_min = kMapHitInitialTMin;
+
+        if (CheckHitFaceCylinder(mask) != 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80025838
+ * PAL Size: 332b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapHit::CheckHitCylinder(CMapCylinder* mapCylinder, Vec* position, unsigned long mask)
+{
+    g_hit_cyl = *mapCylinder;
+    g_hit_mvec = *position;
+
+    int faceIndex;
+    faceIndex = 0;
+    while (faceIndex < static_cast<int>(m_faceCount)) {
+        g_hit_lpface = &m_faces[faceIndex];
+        g_hit_t_min = kMapHitInitialTMin;
+        if (CheckHitFaceCylinder(mask) != 0) {
+            return 1;
+        }
+        faceIndex++;
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80025984
+ * PAL Size: 200b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapHit::CalcHitPosition(Vec* position)
+{
+    if (g_hit_edge_idx_min != -1) {
+        float len = PSVECMag(&g_hit_cyl_min.m_axis);
+        PSVECScale(&g_hit_cyl_min.m_axis, position, g_hit_t_slide_min - (kMapHitEdgeBackoff / len));
+        PSVECAdd(&g_hit_cyl_min.m_bottom, position, position);
+    } else {
+        float len = PSVECMag(&g_hit_cyl_min.m_axis);
+        PSVECScale(&g_hit_cyl_min.m_axis, position, g_hit_t_slide_min - (kMapHitFaceBackoff / len));
+        PSVECAdd(&g_hit_cyl_min.m_bottom, position, position);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80025A4C
+ * PAL Size: 904b
+ * EN Address: 0x80025840
+ * EN Size: 904b
+ * JP Address: 0x80025378
+ * JP Size: 904b
+ */
+int CMapHit::CalcHitSlide(Vec* out, float y)
+{
+    if (g_hit_edge_idx_min != -1) {
+        CMapHitFace* face = gMapHitFace;
+        if (face->m_normal.y < y) {
+            Vec previous;
+            Vec current;
+            if (g_hit_edge_idx_min == 0) {
+                previous = m_vertices[face->m_vertexIndices[face->m_vertexCount - 1]];
+                current = m_vertices[face->m_vertexIndices[g_hit_edge_idx_min]];
+            } else {
+                previous = m_vertices[face->m_vertexIndices[g_hit_edge_idx_min - 1]];
+                current = m_vertices[face->m_vertexIndices[g_hit_edge_idx_min]];
+            }
+
+            Vec edge;
+            Vec nearestPoint;
+            Vec edgeToCenter;
+            Vec edgeProjection;
+            PSVECSubtract(&current, &previous, &edge);
+            PSVECSubtract(&current, &g_hit_cyl_min.m_top, &edgeToCenter);
+
+            float edgeDot = PSVECDotProduct(&edge, &edgeToCenter);
+            float edgeLenSq = PSVECDotProduct(&edge, &edge);
+
+            PSVECScale(&edge, &edgeProjection, edgeDot / edgeLenSq);
+            PSVECSubtract(&current, &edgeProjection, &nearestPoint);
+
+            Vec slideDir;
+            PSVECSubtract(&g_hit_cyl_min.m_top, &nearestPoint, &slideDir);
+
+            float side = PSVECDotProduct(&g_hit_cyl_min.m_axis, &slideDir);
+            float slideLen = PSVECMag(&slideDir);
+            if (slideLen >= kMapHitEdgeBackoff) {
+                PSVECScale(&slideDir, &slideDir, kMapHitUnitScale / slideLen);
+                if (side <= kMapHitZero) {
+                    PSVECScale(&slideDir, &slideDir, kMapHitRadiusSlideScale * g_hit_cyl_min.m_radius);
+                } else {
+                    PSVECScale(&slideDir, &slideDir, kMapHitRadiusSlideScale * -g_hit_cyl_min.m_radius);
+                }
+
+                PSVECAdd(&nearestPoint, &slideDir, &nearestPoint);
+                PSVECSubtract(&nearestPoint, &g_hit_cyl_min.m_bottom, out);
+            } else {
+                out->x = out->y = out->z = kMapHitZero;
+            }
+
+            return 1;
+        }
+
+        float len = PSVECMag(&g_hit_cyl_min.m_axis);
+        PSVECScale(&g_hit_cyl_min.m_axis, out, g_hit_t_slide_min - (kMapHitFaceBackoff / len));
+        return 0;
+    }
+
+    if (gMapHitFace->m_normal.y < y) {
+        if (g_hit_t_slide_min <= kMapHitSlideTLimit) {
+            out->x = out->y = out->z = kMapHitZero;
+            return 1;
+        } else {
+            Vec push;
+            float planeDot = PSVECDotProduct(&g_hit_cyl_min.m_top, &gMapHitFace->m_normal);
+            float planeError = -(planeDot - (gMapHitFace->m_planeD + g_hit_cyl_min.m_radius));
+            PSVECScale(&gMapHitFace->m_normal, &push, kMapHitFaceBackoff + planeError);
+            PSVECAdd(&g_hit_cyl_min.m_top, &push, &push);
+            PSVECSubtract(&push, &g_hit_cyl_min.m_bottom, out);
+            return 1;
+        }
+    }
+
+    float len = PSVECMag(&g_hit_cyl_min.m_axis);
+    PSVECScale(&g_hit_cyl_min.m_axis, out, g_hit_t_slide_min - (kMapHitFaceBackoff / len));
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80025dd4
+ * PAL Size: 32b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapHit::GetHitFaceNormal(Vec* out)
+{
+    *out = gMapHitFace->m_normal;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 180b
+ * EN Address: 0x8002FE30
+ * EN Size: 160b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int CheckLineCylinder(const Vec& lineStart, const Vec& lineDirection, const CMapCylinder& cyl, float& outT)
+{
+    Vec rayStart = cyl.m_bottom;
+    Vec rayDirection = cyl.m_axis;
+
+    CMapCylinder edgeCylinder;
+    edgeCylinder.m_bottom.x = lineStart.x;
+    edgeCylinder.m_bottom.y = lineStart.y;
+    edgeCylinder.m_bottom.z = lineStart.z;
+    edgeCylinder.m_axis.x = lineDirection.x;
+    edgeCylinder.m_axis.y = lineDirection.y;
+    edgeCylinder.m_axis.z = lineDirection.z;
+    edgeCylinder.m_radius = cyl.m_radius;
+
+    return FindIntersection(rayStart, rayDirection, edgeCylinder, outT);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80025df4
+ * PAL Size: 2300b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapHit::CheckHitFaceCylinder(unsigned long mask)
+{
+    unsigned long groupMask = g_MapMng.m_mapIdGrpArray[g_hit_lpface->m_groupIndex].m_mask;
+    if ((groupMask & mask) == 0) {
+        return 0;
+    }
+
+    if (g_hit_lpface->m_bound.CheckCross(g_hit_cyl.m_bound) == 0) {
+        return 0;
+    }
+
+    float dot = PSVECDotProduct(&g_hit_cyl.m_axis, &g_hit_lpface->m_normal);
+    if (dot >= kMapHitZero) {
+        return 0;
+    }
+
+    float hitDot = PSVECDotProduct(&g_hit_cyl.m_bottom, &g_hit_lpface->m_normal);
+    g_hit_t = -((hitDot - (g_hit_lpface->m_planeD + g_hit_cyl.m_radius)) / dot);
+    float hitT = g_hit_t;
+    int edgeIndex = -1;
+    int i;
+
+    if (hitT > kMapHitEdgeMaxT) {
+        return 0;
+    }
+
+    if (hitT < kMapHitEdgeMinT || !(hitT < g_hit_t_min)) {
+        goto edge_loop;
+    }
+
+    {
+        PSVECScale(&g_hit_cyl.m_axis, &g_hit_hpv, hitT);
+        PSVECAdd(&g_hit_cyl.m_bottom, &g_hit_hpv, &g_hit_hpv);
+
+        Vec pushedHit;
+        Vec scaledNormal;
+        Vec edgeStart;
+        Vec edgeEnd;
+        PSVECScale(&g_hit_lpface->m_normal, &scaledNormal, g_hit_cyl.m_radius);
+        PSVECSubtract(&g_hit_hpv, &scaledNormal, &pushedHit);
+
+        unsigned int sideMask = 3;
+        Vec previous = m_vertices[g_hit_lpface->m_vertexIndices[g_hit_lpface->m_vertexCount - 1]];
+        Vec edge;
+        Vec toPoint;
+        Vec cross;
+        Vec current;
+        switch (g_hit_lpface->m_projectionAxis) {
+        case 0:
+            pushedHit.x = pushedHit.y;
+            pushedHit.y = pushedHit.z;
+            pushedHit.z = kMapHitZero;
+
+            for (i = 0; i < static_cast<int>(g_hit_lpface->m_vertexCount); i++) {
+                current = m_vertices[g_hit_lpface->m_vertexIndices[i]];
+                edgeStart.x = previous.y + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeStart.y = previous.z + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeStart.z = kMapHitZero;
+                edgeEnd.x = current.y + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeEnd.y = current.z + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeEnd.z = kMapHitZero;
+
+                PSVECSubtract(&edgeEnd, &edgeStart, &edge);
+                PSVECSubtract(&pushedHit, &edgeEnd, &toPoint);
+                PSVECCrossProduct(&edge, &toPoint, &cross);
+                if (cross.z >= kMapHitZero) {
+                    sideMask &= 1;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                } else if (cross.z <= kMapHitZero) {
+                    sideMask &= 2;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                }
+
+                previous = current;
+            }
+            break;
+        case 1:
+            pushedHit.y = pushedHit.z;
+            pushedHit.z = kMapHitZero;
+
+            for (i = 0; i < static_cast<int>(g_hit_lpface->m_vertexCount); i++) {
+                current = m_vertices[g_hit_lpface->m_vertexIndices[i]];
+                edgeStart.x = previous.x + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeStart.y = previous.z + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeStart.z = kMapHitZero;
+                edgeEnd.x = current.x + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeEnd.y = current.z + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeEnd.z = kMapHitZero;
+
+                PSVECSubtract(&edgeEnd, &edgeStart, &edge);
+                PSVECSubtract(&pushedHit, &edgeEnd, &toPoint);
+                PSVECCrossProduct(&edge, &toPoint, &cross);
+                if (cross.z >= kMapHitZero) {
+                    sideMask &= 1;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                } else if (cross.z <= kMapHitZero) {
+                    sideMask &= 2;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                }
+
+                previous = current;
+            }
+            break;
+        case 2:
+            pushedHit.z = kMapHitZero;
+
+            for (i = 0; i < static_cast<int>(g_hit_lpface->m_vertexCount); i++) {
+                current = m_vertices[g_hit_lpface->m_vertexIndices[i]];
+                edgeStart.x = previous.x + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeStart.y = previous.y + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeStart.z = kMapHitZero;
+                edgeEnd.x = current.x + g_hit_lpface->m_vertexOffsets[i][0];
+                edgeEnd.y = current.y + g_hit_lpface->m_vertexOffsets[i][1];
+                edgeEnd.z = kMapHitZero;
+
+                PSVECSubtract(&edgeEnd, &edgeStart, &edge);
+                PSVECSubtract(&pushedHit, &edgeEnd, &toPoint);
+                PSVECCrossProduct(&edge, &toPoint, &cross);
+                if (cross.z >= kMapHitZero) {
+                    sideMask &= 1;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                } else if (cross.z <= kMapHitZero) {
+                    sideMask &= 2;
+                    if (sideMask == 0) {
+                        goto edge_loop;
+                    }
+                }
+
+                previous = current;
+            }
+            break;
+        }
+    }
+
+commit:
+    if (g_MapHitDrawMode != 0) {
+        g_hit_lpface->m_drawFlags = g_MapHitFaceFlag;
+    }
+    g_hit_t_slide_min = g_hit_t;
+    g_hit_t_min = g_hit_t;
+    g_hit_lpface_min = g_hit_lpface;
+    g_hit_cyl_min = g_hit_cyl;
+    g_hit_mvec_min = g_hit_mvec;
+    g_hit_hpv_min = g_hit_hpv;
+    g_hit_edge_idx_min = edgeIndex;
+    gMapHitFaceFlag = 1;
+    return 1;
+
+edge_loop:
+    if (g_MapHitDrawMode != 0) {
+        g_hit_lpface->m_drawFlags = g_MapHitFaceFlag;
+    }
+
+    if (g_hit_lpface->m_edgeFlags == 0) {
+        return 0;
+    }
+
+    {
+        Vec previous = m_vertices[g_hit_lpface->m_vertexIndices[g_hit_lpface->m_vertexCount - 1]];
+        for (int i = 0; i < static_cast<int>(g_hit_lpface->m_vertexCount); i++) {
+            Vec current;
+            Vec* vertex = &m_vertices[g_hit_lpface->m_vertexIndices[i]];
+            current.x = vertex->x;
+            current.y = vertex->y;
+            current.z = vertex->z;
+            if ((g_hit_lpface->m_edgeFlags & (1 << i)) != 0) {
+                Vec edge;
+                PSVECSubtract(&current, &previous, &edge);
+
+                float edgeT;
+                if (CheckLineCylinder(previous, edge, g_hit_cyl, edgeT) != 0 &&
+                    edgeT < g_hit_t_min) {
+                    g_hit_t = edgeT;
+                    edgeIndex = i;
+                    goto commit;
+                }
+            }
+            previous = current;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800266F0
+ * PAL Size: 1608b
+ * EN Address: 0x800264E4
+ * EN Size: 1608b
+ * JP Address: 0x80026024
+ * JP Size: 1572b
+ */
+int CMapHit::ReadOtmHit(CChunkFile& chunkFile)
+{
+    CChunkFile::CChunk chunk;
+
+    chunkFile.PushChunk();
+
+    while (chunkFile.GetNextChunk(chunk)) {
+        switch (chunk.m_id) {
+        case 'NAME': {
+            char* mapHitName = chunkFile.GetString();
+            g_MapMng.AttachMapHit(this, mapHitName);
+            break;
+        }
+        case 'HITV': {
+            m_vertexCount = static_cast<unsigned short>(chunk.m_arg0);
+            m_vertices =
+                new (g_MapMng.m_stage, const_cast<char*>(s_maphit_cpp), 0x143)
+                    Vec[m_vertexCount];
+
+            for (int i = 0; i < m_vertexCount; i++) {
+                m_vertices[i].x = chunkFile.GetF4();
+                m_vertices[i].y = chunkFile.GetF4();
+                m_vertices[i].z = chunkFile.GetF4();
+
+                Vec* v = &m_vertices[i];
+                m_bound.Add(v);
+            }
+
+            m_bound.m_min.x -= kMapHitUnitScale;
+            m_bound.m_min.y -= kMapHitUnitScale;
+            m_bound.m_min.z -= kMapHitUnitScale;
+            m_bound.m_max.x += kMapHitUnitScale;
+            m_bound.m_max.y += kMapHitUnitScale;
+            m_bound.m_max.z += kMapHitUnitScale;
+            break;
+        }
+        case 'HITF': {
+            m_faceCount = static_cast<unsigned short>(chunk.m_arg0);
+            m_faces =
+                new (g_MapMng.m_stage, const_cast<char*>(s_maphit_cpp), 0x159)
+                    CMapHitFace[m_faceCount];
+
+            const float offsetScale = kMapHitVertexOffsetScale;
+            const float radiusScale = kMapHitRadiusScale;
+            const float zero = kMapHitZero;
+            const double radiusBase = kMapHitRadiusBase;
+
+            for (int faceIdx = 0; faceIdx < m_faceCount; faceIdx++) {
+                chunkFile.Align(4);
+
+                CMapHitFace& face = m_faces[faceIdx];
+
+                face.m_normal.x = chunkFile.GetF4();
+                face.m_normal.y = chunkFile.GetF4();
+                face.m_normal.z = chunkFile.GetF4();
+                face.m_planeD = chunkFile.GetF4();
+
+                face.m_edgeFlags = chunkFile.Get1();
+                face.m_projectionAxis = chunkFile.Get1();
+                face.m_vertexCount = chunkFile.Get1();
+                face.m_groupIndex = chunkFile.Get1();
+                face.m_flags = 0;
+                face.m_drawFlags = 0;
+
+                for (int i = 0; i < face.m_vertexCount; i++) {
+                    face.m_vertexOffsets[i][0] = face.m_vertexOffsets[i][1] = zero;
+                }
+
+                if (chunk.m_version == 0) {
+                    if ((unsigned int)System.m_execParam >= 1) {
+                        System.Printf(const_cast<char*>(sOldMidFormat));
+                    }
+                    chunkFile.Align(4);
+                    for (int i = 0; i < face.m_vertexCount; i++) {
+                        (void)chunkFile.GetF4();
+                        (void)chunkFile.GetF4();
+                    }
+                    face.m_radiusScale = kMapHitZero;
+                } else if (chunk.m_version == 1) {
+                    if ((unsigned int)System.m_execParam >= 1) {
+                        System.Printf(const_cast<char*>(sOldMidFormat));
+                    }
+                    face.m_radiusScale = chunkFile.GetF4();
+                    chunkFile.Align(4);
+                } else {
+                    face.m_radiusScale = chunkFile.GetF4();
+                    chunkFile.Align(4);
+                    const float vertexOffsetScale = kMapHitVertexOffsetScale;
+                    for (int i = 0; i < face.m_vertexCount; i++) {
+                        face.m_vertexOffsets[i][0] = chunkFile.GetF4() * vertexOffsetScale;
+                        face.m_vertexOffsets[i][1] = chunkFile.GetF4() * vertexOffsetScale;
+                    }
+                }
+
+                for (int i = 0; i < face.m_vertexCount; i++) {
+                    face.m_vertexIndices[i] = chunkFile.Get2();
+
+                    Vec* v = &m_vertices[face.m_vertexIndices[i]];
+                    face.m_bound.Add(v);
+                }
+
+                face.m_radiusScale *= radiusScale;
+                face.m_bound.m_min.x -= (offsetScale + face.m_radiusScale);
+                face.m_bound.m_min.y -= (offsetScale + face.m_radiusScale);
+                face.m_bound.m_min.z -= (offsetScale + face.m_radiusScale);
+                face.m_bound.m_max.x += (offsetScale + face.m_radiusScale);
+                face.m_bound.m_max.y += (offsetScale + face.m_radiusScale);
+                face.m_bound.m_max.z += (offsetScale + face.m_radiusScale);
+                face.m_radiusScale = static_cast<float>(radiusBase - face.m_radiusScale);
+            }
+            break;
+        }
+        }
+    }
+
+    chunkFile.PopChunk();
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80026d5c
+ * PAL Size: 144b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMapHit::~CMapHit()
+{
+    if (m_vertices != 0) {
+        delete m_vertices;
+        m_vertices = 0;
+    }
+
+    if (m_faces != 0) {
+        delete[] m_faces;
+        m_faces = 0;
+    }
+
+    m_vertexCount = 0;
+    m_faceCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80026DEC
+ * PAL Size: 56b
+ * EN Address: 0x8002FF04
+ * EN Size: 84b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMapHit::CMapHit()
+{
+    m_vertexCount = 0;
+    m_faceCount = 0;
+    m_vertices = 0;
+    m_faces = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80026e24
+ * PAL Size: 2308b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static int FindIntersection(const Vec& start, const Vec& direction, const CMapCylinder& cyl, float& outT)
+{
+    Vec orthogonal;
+    Vec bitangent;
+    Vec axis = cyl.m_axis;
+    const f32 axisLen = PSVECMag(&axis);
+    f32 disc;
+    PSVECScale(&axis, &axis, kMapHitUnitScale / axisLen);
+
+    const f32 axisX = axis.x;
+    const double absAxisX = fabs(axisX);
+    if (absAxisX >= fabs(axis.y) && absAxisX >= fabs(axis.z)) {
+        orthogonal.x = -axis.y;
+        orthogonal.y = axisX;
+        orthogonal.z = kMapHitZero;
+    } else {
+        orthogonal.x = kMapHitZero;
+        orthogonal.y = axis.z;
+        orthogonal.z = -axis.y;
+    }
+    PSVECNormalize(&orthogonal, &orthogonal);
+
+    PSVECCrossProduct(&axis, &orthogonal, &bitangent);
+
+    Vec localDirection;
+    localDirection.x = PSVECDotProduct(&orthogonal, &direction);
+    localDirection.y = PSVECDotProduct(&bitangent, &direction);
+    localDirection.z = PSVECDotProduct(&axis, &direction);
+
+    const f32 directionLen = PSVECMag(&localDirection);
+    const f32 tScale = kMapHitUnitScale / directionLen;
+    PSVECScale(&localDirection, &localDirection, tScale);
+
+    Vec relStart;
+    PSVECSubtract(&start, &cyl.m_bottom, &relStart);
+
+    const f32 px = PSVECDotProduct(&orthogonal, &relStart);
+    const f32 py = PSVECDotProduct(&bitangent, &relStart);
+    const f32 pz = PSVECDotProduct(&axis, &relStart);
+
+    const f32 radius = cyl.m_radius;
+    const f32 radiusSq = radius * radius;
+
+    if (fabs(localDirection.z) >= 0.999999999999) {
+        disc = radiusSq - px * px - py * py;
+        if (disc >= 0.0) {
+            disc = sqrtf(disc);
+            outT = (-(pz + disc)) * tScale;
+            return 1;
+        }
+        return 0;
+    }
+
+cylinder_body:
+    {
+#if TARGET_PC
+        // MWCC does not fuse this sum (retail 0x80026EF8: fmuls, fmuls, fadds), though it fuses
+        // radialB, radialC and disc below; -ffp-contract=on would make it one fma (
+        // shop_smith row 2,189, party 0's ground snap through an edge hit, y 4 ulps off)
+        const f32 radialAx = localDirection.x * localDirection.x;
+        const f32 radialAy = localDirection.y * localDirection.y;
+        const f32 radialA = radialAx + radialAy;
+#else
+        const f32 radialA = localDirection.x * localDirection.x + localDirection.y * localDirection.y;
+#endif /* TARGET_PC */
+        f32 radialB = px * localDirection.x + py * localDirection.y;
+        f32 radialC = (px * px + py * py) - radiusSq;
+        disc = radialB * radialB - radialA * radialC;
+        if (disc < 0.0) {
+            return 0;
+        }
+
+        if (disc > 0.0) {
+            disc = sqrtf(disc);
+            const f32 invA = 1.0 / radialA;
+            const f32 t = (-radialB - disc) * invA;
+            const f32 z = (t * localDirection.z) + pz;
+            if (0.0 <= z && z <= axisLen) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        } else {
+            const f32 t = -radialB / radialA;
+            const f32 z = (t * localDirection.z) + pz;
+            if (0.0 <= z && z <= axisLen) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+
+        if (g_hit_lpface->m_projectionAxis != 1) {
+            return 0;
+        }
+
+        radialC += pz * pz;
+        radialB += pz * localDirection.z;
+        disc = radialB * radialB - radialC;
+        if (disc > 0.0) {
+            disc = sqrtf(disc);
+            f32 t;
+            f32 z;
+            t = -radialB - disc;
+            z = (t * localDirection.z) + pz;
+            if (z <= 0.0) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+
+            t = -radialB + disc;
+            z = (t * localDirection.z) + pz;
+            if (z <= 0.0) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        } else if (disc == 0.0) {
+            const f32 t = -radialB;
+            if ((t * localDirection.z) + pz <= 0.0) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+
+        radialB -= localDirection.z * axisLen;
+        disc = radialB * radialB - (f32)(axisLen * -((2.0 * pz) - axisLen) + radialC);
+        if (disc > 0.0) {
+            disc = sqrtf(disc);
+            f32 t;
+            f32 z;
+            t = -radialB - disc;
+            z = (t * localDirection.z) + pz;
+            if (z >= axisLen) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+
+            t = -radialB + disc;
+            z = (t * localDirection.z) + pz;
+            if (z >= axisLen) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        } else if (disc == 0.0) {
+            const f32 t = -radialB;
+            if ((t * localDirection.z) + pz >= axisLen) {
+                outT = t * tScale;
+                if (outT >= kMapHitZero && outT <= kMapHitUnitScale) {
+                    return 1;
+                }
+                return 0;
+            }
+        }
+
+    }
+
+    return 0;
+}

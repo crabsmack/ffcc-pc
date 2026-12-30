@@ -1,0 +1,33 @@
+ffcc-pc patch 0023: colour captures delivered with MSAA on
+
+Why: scores the port's pictures with MSAA 4x against MSAA
+off (tools/port/picture_tests.py). With msaa 4 Aurora turns its asynchronous GPU readback off
+(lib/gfx/readback/gpu.cpp initialize: "unavailable with MSAA": the EFB peek gather and the
+copy-pack shaders read a single-sampled EFB), and AuroraReadbackGet then refused every packet, so
+a colour capture (AuroraReadbackCaptureColor) was taken, copied and published but never handed
+back: measured, the title's capture at row 440 "readback never completed" with --option msaa=4x.
+
+What: AuroraReadbackGet (gx::readback::get) no longer refuses when readback is unsupported. Peeks
+and copies are still refused at capture (validate_capture), so with MSAA the only packets a stream
+can hold are colour captures, whose job copies the pass's copy source (with MSAA the resolved
+colour, lib/gfx/recording.cpp) and needs none of the disabled resources. Without MSAA nothing
+changes (supported() is true there).
+
+
+
+diff --git a/lib/gx/readback.cpp b/lib/gx/readback.cpp
+--- a/lib/gx/readback.cpp
++++ b/lib/gx/readback.cpp
+@@ -135,9 +135,9 @@
+ }
+ 
+ GXBool get(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count) {
+-  if (!supported()) {
+-    return undelivered(dests, count);
+-  }
++  // ffcc-pc patch 0023: no blanket refusal when the GPU readback resources are off (MSAA): peeks
++  // and copies are refused at capture then (validate_capture), so the only packets a stream can
++  // hold are colour captures, which copy the resolved EFB and never needed those resources
+   if (!valid_stream(stream) || dests == nullptr || count == 0 ||
+       std::any_of(dests, dests + count, [](const auto& d) { return d.dest == nullptr; })) {
+     Log.warn("invalid read arguments");

@@ -1,0 +1,103 @@
+ffcc-pc patch 0027: stable DVD handles as tokens (process-independent game memory), with 0022
+
+Why: P6 netplay. With patch 0022 a disc file's handle is stable
+within a process, but DVDFileInfo.auroraHandle (in the game's MEM1) still held its host pointer, so
+two peers' MEM1 differed in that one 8-byte word (GC 0x801c2108) and their digests never
+matched. With stable handles on, the field now holds a token (0x5354 << 48 | FST entry + 1) that
+every use maps back to the per-entry object; overlay files and the default path are upstream's.
+
+
+
+diff --git a/lib/dolphin/dvd/dvd.cpp b/lib/dolphin/dvd/dvd.cpp
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -98,6 +98,33 @@
+ bool s_stableHandles = false;
+ std::unordered_map<s32, CommandDataNod*> s_stableByEntry;
+ std::unordered_set<const void*> s_stableSet;
++
++// ffcc-pc patch 0027: a stable handle as a token in the game's DVDFileInfo.auroraHandle, not a host
++// pointer, so game memory is the same in every process (P6 netplay: peers' digests of MEM1 compare)
++// (0x5354: a disc file's, 0x5355: an overlay file's, opened once and kept like the disc's)
++constexpr uint64_t kStableTag = 0x5354ull << 48;
++constexpr uint64_t kOverlayTag = 0x5355ull << 48;
++std::unordered_map<s32, CommandDataOverlay*> s_stableOverlay; // guarded by s_fstLock
++void* stable_token(s32 entry) { return reinterpret_cast<void*>(kStableTag | uint64_t(uint32_t(entry) + 1)); }
++void* overlay_token(s32 entry) { return reinterpret_cast<void*>(kOverlayTag | uint64_t(uint32_t(entry) + 1)); }
++bool is_stable_token(const void* h) {
++  const uint64_t tag = reinterpret_cast<uint64_t>(h) >> 48;
++  return tag == 0x5354 || tag == 0x5355;
++}
++CommandDataBase* handle_of(void* h) {
++  if (!is_stable_token(h)) {
++    return static_cast<CommandDataBase*>(h);
++  }
++  const uint64_t v = reinterpret_cast<uint64_t>(h);
++  const auto entry = static_cast<s32>(static_cast<uint32_t>(v) - 1);
++  std::lock_guard lock(s_fstLock);
++  if ((v >> 48) == 0x5355) {
++    const auto it = s_stableOverlay.find(entry);
++    return it == s_stableOverlay.end() ? nullptr : it->second;
++  }
++  const auto it = s_stableByEntry.find(entry);
++  return it == s_stableByEntry.end() ? nullptr : it->second;
++}
+ 
+ void clearState() {
+   if (s_partition != nullptr) {
+@@ -1243,6 +1270,19 @@
+   fileInfo->auroraHandle = nullptr;
+   setCommandResult(&fileInfo->cb, DVD_STATE_END, 0);
+ 
++  if (entry.isOverlay && s_stableHandles) {
++    CommandDataOverlay*& stable = s_stableOverlay[entry.origEntryNum];
++    if (stable == nullptr) {
++      const auto handle = s_overlayCallbacks.open(entry.overlayData);
++      if (!handle) {
++        s_stableOverlay.erase(entry.origEntryNum);
++        return FALSE;
++      }
++      stable = new CommandDataOverlay(handle);
++    }
++    fileInfo->auroraHandle = overlay_token(entry.origEntryNum);
++    return TRUE;
++  }
+   if (entry.isOverlay) {
+     const auto handle = s_overlayCallbacks.open(entry.overlayData);
+     if (!handle) {
+@@ -1263,7 +1303,7 @@
+         stable = new CommandDataNod(handle);
+         s_stableSet.insert(stable);
+       }
+-      fileInfo->auroraHandle = stable;
++      fileInfo->auroraHandle = stable_token(entry.origEntryNum);
+       return TRUE;
+     }
+     NodHandle* handle = nullptr;
+@@ -1295,7 +1335,7 @@
+   bool stable;
+   {
+     std::lock_guard lock(s_fstLock);
+-    stable = s_stableSet.count(fileInfo->auroraHandle) != 0;
++    stable = is_stable_token(fileInfo->auroraHandle) || s_stableSet.count(fileInfo->auroraHandle) != 0;
+   }
+   if (!stable) {
+     delete static_cast<CommandDataBase*>(fileInfo->auroraHandle);
+@@ -1346,7 +1386,7 @@
+ 
+   fileInfo->callback = callback;
+   return DVDReadAbsAsyncPrioInternal(&fileInfo->cb, DVD_COMMAND_READ, addr, length, offset, cbForReadAsync, prio,
+-                                   static_cast<CommandDataBase*>(fileInfo->auroraHandle));
++                                   handle_of(fileInfo->auroraHandle));
+ }
+ 
+ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 prio) {
+@@ -1374,7 +1414,7 @@
+ 
+   fileInfo->callback = callback;
+   return DVDSeekAbsAsyncPrioInternal(&fileInfo->cb, offset, cbForSeekAsync, prio,
+-                                   static_cast<CommandDataBase*>(fileInfo->auroraHandle));
++                                   handle_of(fileInfo->auroraHandle));
+ }
+ 
+ s32 DVDSeekPrio(DVDFileInfo* fileInfo, s32 offset, s32 prio) {

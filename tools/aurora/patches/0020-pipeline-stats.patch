@@ -1,0 +1,167 @@
+ffcc-pc patch 0020: pipeline cache counters, and the cache's last writes kept at exit
+
+Why: play showed shader pop-in (models missing or miscoloured while pipelines
+compile: Aurora skips a GX draw whose pipeline is not compiled yet, lib/gx/pipeline.cpp render).
+Nothing counted it, so whether a start was warm could only be guessed from frame
+times. And the port ends with std::_Exit (no shutdown_pipeline_cache):
+configs still queued for the cache writer thread at that moment never reached pipeline_cache.db.
+
+What: aurora_get_pipeline_stats (new header include/aurora/pipeline_stats.h): skipped draws (a
+relaxed atomic bumped where render() finds no pipeline), the configs the start-up warm-up loaded
+from pipeline_cache.db, the rows merged from the bundled seed initial_pipeline_cache.db, and the
+configs written since start. aurora_pipeline_cache_flush: stop_pipeline_cache_writer (its thread
+drains the queue before it stops) and close the database (the last connection's close
+checkpoints the WAL); afterwards the cache is closed and later configs are not written, so it is
+for an exit path. Nothing changes unless an app calls them.
+
+
+
+diff --git a/include/aurora/pipeline_stats.h b/include/aurora/pipeline_stats.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/pipeline_stats.h
+@@ -0,0 +1,39 @@
++#ifndef AURORA_PIPELINE_STATS_H
++#define AURORA_PIPELINE_STATS_H
++
++/*
++ * ffcc-pc patch 0020: what the pipeline cache did, and its last writes kept at exit.
++ *
++ * Aurora skips a GX draw whose pipeline is still compiling (unless draws block): the pop-in.
++ * aurora_get_pipeline_stats counts those skipped draws (gx::render with no compiled pipeline),
++ * the configs the persistent cache gave the start-up warm-up (pipeline_cache.db after the bundled
++ * seed's merge) and the seed rows merged (initial_pipeline_cache.db under resourcesPath).
++ * aurora_pipeline_cache_flush writes the configs still queued for pipeline_cache.db and stops the
++ * cache's writer thread: for an app that ends with _Exit (no shutdown), so the last area's
++ * pipelines are remembered for the next start. Later configs are no longer written. Returns false
++ * when the cache is not open.
++ */
++
++#ifdef __cplusplus
++#include <cstdint>
++extern "C" {
++#else
++#include <stdbool.h>
++#include <stdint.h>
++#endif
++
++typedef struct AuroraPipelineStats {
++  uint64_t skippedDraws;   /* GX draws skipped: their pipeline was not compiled yet */
++  uint32_t loadedConfigs;  /* configs loaded from pipeline_cache.db at start (queued for warm-up) */
++  uint32_t seedRows;       /* rows merged from initial_pipeline_cache.db at start */
++  uint32_t writtenConfigs; /* configs written to pipeline_cache.db since start */
++} AuroraPipelineStats;
++
++void aurora_get_pipeline_stats(AuroraPipelineStats* out);
++bool aurora_pipeline_cache_flush(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/pipeline_cache.hpp b/lib/gfx/pipeline_cache.hpp
+--- a/lib/gfx/pipeline_cache.hpp
++++ b/lib/gfx/pipeline_cache.hpp
+@@ -43,4 +43,7 @@
+ 
+ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
+ 
++// ffcc-pc patch 0020 (include/aurora/pipeline_stats.h): a GX draw skipped for a missing pipeline
++void note_skipped_draw() noexcept;
++
+ } // namespace aurora::gfx
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -25,6 +25,7 @@
+ #include <variant>
+ #include <thread>
+ 
++#include <aurora/pipeline_stats.h>
+ #include <SDL3/SDL_iostream.h>
+ #include <absl/container/flat_hash_map.h>
+ #include <absl/container/flat_hash_set.h>
+@@ -102,6 +103,11 @@
+ static std::deque<PipelineCacheWrite> g_pipelineCacheWriteQueue;
+ static bool g_pipelineCacheWriterStop = false;
+ static int g_sdlVfsRegisterResult = SQLITE_ERROR;
++// ffcc-pc patch 0020: include/aurora/pipeline_stats.h
++static std::atomic<uint64_t> g_skippedDraws{0};
++static std::atomic<uint32_t> g_loadedConfigs{0};
++static std::atomic<uint32_t> g_seedRows{0};
++static std::atomic<uint32_t> g_writtenConfigs{0};
+ 
+ static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) { return reinterpret_cast<SdlVfsSqliteFile*>(file); }
+ 
+@@ -708,6 +714,7 @@
+ 
+   if (!readFailed) {
+     Log.info("Seeded pipeline cache from '{}' ({} rows merged, {} rows skipped)", seedPath, mergedRows, skippedRows);
++    g_seedRows = mergedRows;   // ffcc-pc patch 0020
+   }
+ }
+ 
+@@ -944,6 +951,7 @@
+ 
+         if (!writeFailed) {
+           tx.commit();
++          g_writtenConfigs += static_cast<uint32_t>(batch.size());   // ffcc-pc patch 0020
+         }
+       }
+     }
+@@ -1150,6 +1158,7 @@
+   }
+ 
+   const size_t loadedCount = load_pipeline_cache();
++  g_loadedConfigs = static_cast<uint32_t>(loadedCount);   // ffcc-pc patch 0020
+   rebuild_pipeline_cache();
+   if (!g_pipelineCacheBroken && loadedCount > 0) {
+     g_gpuCachePrunePending = true;
+@@ -1210,4 +1219,35 @@
+   return true;
+ }
+ 
++// ffcc-pc patch 0020 (include/aurora/pipeline_stats.h)
++void note_skipped_draw() noexcept { g_skippedDraws.fetch_add(1, std::memory_order_relaxed); }
++
+ } // namespace aurora::gfx
++
++extern "C" void aurora_get_pipeline_stats(AuroraPipelineStats* out) {
++  using namespace aurora::gfx;
++  if (out == nullptr) {
++    return;
++  }
++  out->skippedDraws = g_skippedDraws.load(std::memory_order_relaxed);
++  out->loadedConfigs = g_loadedConfigs.load(std::memory_order_relaxed);
++  out->seedRows = g_seedRows.load(std::memory_order_relaxed);
++  out->writtenConfigs = g_writtenConfigs.load(std::memory_order_relaxed);
++}
++
++// The writer drains its queue before it stops (pipeline_cache_writer), so every config remembered
++// before this call is in pipeline_cache.db; closing the last connection checkpoints the WAL.
++// Afterwards the cache is closed (g_pipelineCacheBroken): later configs are not written.
++extern "C" bool aurora_pipeline_cache_flush(void) {
++  using namespace aurora::gfx;
++  if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr) {
++    return false;
++  }
++  stop_pipeline_cache_writer();
++  pipeline_cache_abort();
++  return true;
++}
++
++namespace aurora::gfx {
++
++} // namespace aurora::gfx
+diff --git a/lib/gx/pipeline.cpp b/lib/gx/pipeline.cpp
+--- a/lib/gx/pipeline.cpp
++++ b/lib/gx/pipeline.cpp
+@@ -60,6 +60,7 @@
+ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
+   gfx::CompiledPipeline pipeline;
+   if (!gfx::get_pipeline(data.pipeline, pipeline)) {
++    gfx::note_skipped_draw();   // ffcc-pc patch 0020
+     return;
+   }
+   const auto& resources = gfx::detail::resources();

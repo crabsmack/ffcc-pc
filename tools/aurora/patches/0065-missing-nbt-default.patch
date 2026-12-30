@@ -1,0 +1,45 @@
+ffcc-pc patch 0065: a texgen from a normal, binormal or tangent the vertex lacks reads (0, 0, 1), as on Dolphin
+
+Why: tas_y5_meteo (the long tier, the TAS to the end screen) aborts at row 41,983, in last_4's boss fight: Aurora's
+attr_load_nbt_slice() FATALs "GX_TG_BINRM/TANGENT requires GX_NRM_NBT or GX_NRM_NBT3" when a texture coordinate
+generator's source is the binormal (or tangent) and the vertex descriptor's normal is GX_NRM_XYZ. The GameCube draws
+it, and Dolphin, the project's oracle, starts every texgen's input at vec4(0.0, 0.0, 1.0, 1.0) and replaces its xyz
+with the vertex's normal, tangent or binormal only when the vertex has that row (VideoCommon/VertexShaderGen.cpp at
+the oracle pin 2609b, SourceRow::Normal / BinormalT / BinormalB). The class is patch 0006's (a texgen source the
+vertex lacks): 0006 covered the texcoords; this covers the other rows.
+
+What: attr_load_nbt_slice() returns "vec3f(0.0, 0.0, 1.0)" when the vertex has no NBT normal (the binormal/tangent
+texgens and the emboss offset then read it); a GX_TG_NRM texgen with no normal in the vertex reads (0, 0, 1) (the
+lighting's default normal, vtx_attr()'s (1, 0, 0), is unchanged). The emboss offset with no binormal/tangent:
+Dolphin reads its cached XF registers there (inferred: not measured; dot products with (0, 0, 1)).
+
+
+
+diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
+--- a/lib/gx/shader.cpp
++++ b/lib/gx/shader.cpp
+@@ -761,7 +761,10 @@ enum class NbtSlice : u8 {
+ auto attr_load_nbt_slice(const ShaderConfig& config, NbtSlice slice, std::string_view vidx) -> std::string {
+   const auto& mapping = config.attrs[GX_VA_NRM];
+   if (mapping.attrType == GX_NONE || mapping.cnt != 9) {
+-    Log.fatal("attr_load_nbt_slice: GX_TG_BINRM/TANGENT requires GX_NRM_NBT or GX_NRM_NBT3");
++    // ffcc-pc patch 0065: a binormal/tangent the vertex lacks reads (0, 0, 1), as on Dolphin (its texgen
++    // input stays vec4(0.0, 0.0, 1.0, 1.0) unless the vertex has that row): the last boss's effects
++    // (tas_y5_meteo row 41,983) draw a GX_TG_BINRM texgen over GX_NRM_XYZ vertices
++    return "vec3f(0.0, 0.0, 1.0)"s;
+   }
+   const auto sliceIdx = static_cast<u32>(slice);
+   const auto compsize = comp_type_size(GX_VA_NRM, static_cast<GXCompType>(mapping.compType));
+@@ -1282,7 +1285,11 @@ std::string build_shader_source(const ShaderConfig& config, DstAlphaMode dstAlph
+     } else if (tcg.src == GX_TG_POS) {
+       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}, 1.0);", i, vtx_attr(config, GX_VA_POS));
+     } else if (tcg.src == GX_TG_NRM) {
+-      vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}, 1.0);", i, vtx_attr(config, GX_VA_NRM));
++      // ffcc-pc patch 0065: with no normal in the vertex the texgen input is (0, 0, 1, 1), Dolphin's (the
++      // lighting default (1, 0, 0) stays vtx_attr's)
++      vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}, 1.0);", i,
++                                 config.attrs[GX_VA_NRM].attrType == GX_NONE ? "vec3f(0.0, 0.0, 1.0)"s
++                                                                             : vtx_attr(config, GX_VA_NRM));
+     } else if (tcg.src == GX_TG_COLOR0) {
+       vtxXfrAttrs += fmt::format("\n    var tc{} = out.cc0;", i);
+     } else if (tcg.src == GX_TG_COLOR1) {

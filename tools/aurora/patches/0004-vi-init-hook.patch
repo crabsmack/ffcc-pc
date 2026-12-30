@@ -1,0 +1,72 @@
+ffcc-pc patch 0004: a host hook for VIInit (aurora/vi.h aurora_set_vi_init_callback)
+
+Why: the port implements the VI retrace itself (port/sdk/vi.cpp: the retrace count, the retrace
+queue, VIWaitForRetrace on virtual time; Q14.9), and the SDK's VIInit zeroes the retrace count
+(FFCC-Decomp src/vi/vi.c). Aurora defines VIInit as an empty function, and the port cannot define
+its own VIInit next to it: the link takes no /FORCE and duplicate definitions fail it.
+
+What: an extension point. New public C header include/aurora/vi.h declaring
+aurora_set_vi_init_callback(callback, userData); while a callback is set, VIInit calls it. With
+none (the default) VIInit stays empty, as upstream.
+
+
+
+diff --git a/include/aurora/vi.h b/include/aurora/vi.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/vi.h
+@@ -0,0 +1,21 @@
++#ifndef AURORA_VI_H
++#define AURORA_VI_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * Host hook for VIInit (ffcc-pc patch 0004). Aurora's VIInit has nothing of its own to do; a host
++ * that implements the VI retrace itself (its retrace counter, the retrace queue) needs to run the
++ * SDK's VIInit work there, e.g. zeroing the retrace count. While a callback is set, VIInit calls
++ * it; with none (the default) VIInit stays empty, as upstream.
++ */
++typedef void (*AuroraVIInitCallback)(void* userData);
++void aurora_set_vi_init_callback(AuroraVIInitCallback callback, void* userData);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/dolphin/vi/vi.cpp b/lib/dolphin/vi/vi.cpp
+--- a/lib/dolphin/vi/vi.cpp
++++ b/lib/dolphin/vi/vi.cpp
+@@ -1,4 +1,5 @@
+ #include <dolphin/vi.h>
++#include <aurora/vi.h>
+ 
+ #include "../../window.hpp"
+ #include "aurora/math.hpp"
+@@ -31,8 +32,22 @@
+ Vec2<uint32_t> configured_fb_size() noexcept { return render_mode_size(); }
+ } // namespace aurora::vi
+ 
++namespace {
++AuroraVIInitCallback s_viInitCallback = nullptr;
++void* s_viInitUser = nullptr;
++} // namespace
++
+ extern "C" {
+-void VIInit() {}
++void aurora_set_vi_init_callback(AuroraVIInitCallback callback, void* userData) {
++  s_viInitCallback = callback;
++  s_viInitUser = userData;
++}
++
++void VIInit() {
++  if (s_viInitCallback != nullptr) {
++    s_viInitCallback(s_viInitUser);
++  }
++}
+ void VIConfigure(const GXRenderModeObj* rm) { aurora::vi::configure(rm); }
+ void VIConfigurePan(u16 xOrg, u16 yOrg, u16 width, u16 height) {
+   (void)xOrg;

@@ -1,0 +1,1267 @@
+#include "ffcc/p_tina.h"
+#include "ffcc/joybusconst.h"
+#include "ffcc/cardconst.h"
+#include "ffcc/graphic.h"
+#include "ffcc/partMng.h"
+#include "ffcc/game.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/p_menu.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppDrawMng.h"
+#include "ffcc/p_usb.h"
+#include "ffcc/stopwatch.h"
+#include "ffcc/linkage.h"
+#include "ffcc/USBStreamData.h"
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+
+static unsigned char pppAmemDeletePmng(unsigned long);
+static unsigned char pppAmemRefCntError(unsigned long);
+static unsigned int pppFreeMngStPrioForData();
+static unsigned char pppNotAllocAmemCacheRmem(unsigned long);
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: UNUSED
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void MTXConcatVec(Mtx src, Vec* trans, Mtx dst)
+{
+    static Mtx m = {
+        {1.0f, 0.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f, 0.0f},
+    };
+
+    m[0][3] = trans->x;
+    m[1][3] = trans->y;
+    m[2][3] = trans->z;
+    MTXConcat(src, m, dst);
+}
+
+extern "C" unsigned char g_IsDrawHeapSize = 1;
+
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: 0x80061fe0
+ * EN Size: 72b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CPartPcs::CPartPcs()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053CA0
+ * PAL Size: 100b
+ * EN Address: 0x80061f7c
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CPartPcs::~CPartPcs()
+{
+}
+
+CPartPcs PartPcs;
+CProcessCallbackTable CPartPcs::m_table[2] = {
+    {
+        "CPartPcs(GAME)",
+        static_cast<CProcessCallback>(&CPartPcs::create),
+        static_cast<CProcessCallback>(&CPartPcs::destroy),
+        {
+            {static_cast<CProcessCallback>(&CPartPcs::calcInit), 0x15, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::calc), 0x1D, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::calcDead), 0x28, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::ClearOt), 0x2C, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawShadow), 0x31, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawCharaBefore), 0x38, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::draw), 0x3E, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawAfter), 0x40, 1},
+        },
+    },
+    {
+        "CPartPcs(PART_VIEWER)",
+        static_cast<CProcessCallback>(&CPartPcs::createViewer),
+        static_cast<CProcessCallback>(&CPartPcs::destroy),
+        {
+            {static_cast<CProcessCallback>(&CPartPcs::calcInit), 0x15, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::calcViewer), 0x1D, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::calcDead), 0x28, 0},
+            {static_cast<CProcessCallback>(&CPartPcs::ClearOt), 0x2C, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawShadowViewer), 0x31, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawViewer), 0x3E, 1},
+            {static_cast<CProcessCallback>(&CPartPcs::drawAfterViewer), 0x40, 1},
+        },
+    },
+};
+char g_MsgFlashy[0x36] =
+    "\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99"
+    "\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99"
+    "\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99\x81\x9A\x81\x99"
+    "\x81\x9A\x81\x99\x0A";
+int g_MaxDataSize;
+int g_MaxHeapSize;
+
+static const int kPppFieldParticleNoAutoCreate = -0x1000;
+
+struct _pppFieldPdtData
+{
+    _pppDataHead m_head;
+    _pppFieldParticleData m_particles[1];
+};
+
+CProfile g_par_calc_prof("no name");
+CProfile g_par_draw_prof("no name");
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053950
+ * PAL Size: 16b
+ * EN Address: 0x8005fa90
+ * EN Size: 20b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::Init()
+{
+	m_usbStreamState.m_fieldLoadReq = 0;
+	m_usbStreamState.m_printFreeOnNext = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005394C
+ * PAL Size: 4b
+ * EN Address: 0x8005faa4
+ * EN Size: 4b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::Quit()
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053940
+ * PAL Size: 12b
+ * EN Address: 0x8005faa8
+ * EN Size: 12b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::onScriptChanging(char*)
+{
+	m_usbStreamState.m_fieldLoadReq = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005392C
+ * PAL Size: 20b
+ * EN Address: 0x8005fab4
+ * EN Size: 20b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CPartPcs::GetTable(unsigned long index)
+{
+	return reinterpret_cast<int>(&CPartPcs::m_table[index]);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053900
+ * PAL Size: 44b
+ * EN Address: 0x8005fac8
+ * EN Size: 44b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static unsigned char pppNotAllocAmemCacheRmem(unsigned long)
+{
+	PartMng.pppDumpMngSt();
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800536F0
+ * PAL Size: 528b
+ * EN Address: 0x8005faf4
+ * EN Size: 472b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static unsigned int pppFreeMngStPrioForData()
+{
+	int i;
+	_pppMngSt* selectedMngSt = 0;
+	int prio = 1;
+	int prioTime;
+
+	for (i = 0; i < 0x180; i++) {
+		_pppMngSt* pppMngSt = &PartMng.m_pppMng[i];
+		if (pppMngSt != ppvMng && pppMngSt->m_baseTime != -0x1000 && pppMngSt->m_kind != 0 && pppMngSt->m_prio > 1) {
+			if (prio < pppMngSt->m_prio) {
+				prioTime = pppMngSt->m_prioTime;
+				prio = pppMngSt->m_prio;
+				selectedMngSt = pppMngSt;
+			} else if (prio == pppMngSt->m_prio && prioTime < pppMngSt->m_prioTime) {
+				prioTime = pppMngSt->m_prioTime;
+				selectedMngSt = pppMngSt;
+			}
+		}
+	}
+
+	if (selectedMngSt == 0) {
+		return 0;
+	}
+
+	if ((unsigned int)System.m_execParam >= 3) {
+		System.Printf(g_MsgFlashy);
+	}
+	if ((unsigned int)System.m_execParam >= 3) {
+		char* pdtName = PartMng.m_pdtSlots[selectedMngSt->m_kind].m_name;
+		System.Printf(
+			"  prioTime=%d  prio=%d  pdtID=%2d  fpno=%3d   %s\n",
+			selectedMngSt->m_prioTime,
+			selectedMngSt->m_prio,
+			selectedMngSt->m_kind,
+			selectedMngSt->m_nodeIndex,
+			pdtName);
+	}
+	if ((unsigned int)System.m_execParam >= 3) {
+		System.Printf("                \x82\xF0\x8D\xED\x8F\x9C\x82\xB5\x82\xDC\x82\xB7\x81" "B\n");
+	}
+	if ((unsigned int)System.m_execParam >= 3) {
+		System.Printf(g_MsgFlashy);
+	}
+
+	Graphic._WaitDrawDone("p_tina.cpp", 0xfc);
+	_pppAllFreePObject(selectedMngSt);
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800536CC
+ * PAL Size: 36b
+ * EN Address: 0x8005fccc
+ * EN Size: 36b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static unsigned char pppAmemDeletePmng(unsigned long)
+{
+	return pppFreeMngStPrioForData();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800536C4
+ * PAL Size: 8b
+ * EN Address: 0x8005fcf0
+ * EN Size: 68b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static unsigned char pppAmemRefCntError(unsigned long)
+{
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 328b
+ * EN Address: 0x8005FD34
+ * EN Size: 352b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartPcs::create0()
+{
+    m_usbStreamState.m_freePtr = 0;
+    m_usbStreamState.m_stageExtra = 0;
+    m_usbStreamState.m_blockOnFrame = 0;
+    m_usbStreamState.m_miruraEventActive = 0;
+    m_usbStreamState.m_disableShokiDraw = 0;
+
+    if ((int)Game.m_currentSceneId == 7) {
+        m_usbStreamState.m_stageDefault = m_usbStreamState.m_stageLoad = Memory.CreateStage(0x180000, "CPartPcs.dat", 0);
+        m_usbStreamState.m_stageAmem = 0;
+    } else {
+        m_usbStreamState.m_stageDefault = m_usbStreamState.m_stageLoad = Memory.CreateStage(0x180000, "CPartPcs.dat", 0);
+        m_usbStreamState.m_stageAmem = Memory.CreateStage(0x400000, "CPartPcs.amem", 2);
+    }
+
+    ppvAmemCacheSet.Init(
+        "CPartPcs",
+        PartPcs.m_usbStreamState.m_stageLoad,
+        PartPcs.m_usbStreamState.m_stageAmem,
+        0x400,
+        pppNotAllocAmemCacheRmem,
+        0,
+        pppAmemDeletePmng,
+        0,
+        pppAmemRefCntError,
+        0);
+
+#if TARGET_PC
+    ::memset(&PartMng, 0, sizeof(PartMng));
+#else
+    ::memset(&PartMng, 0, 0x23FD8);
+#endif /* TARGET_PC */
+    PartMng.Create();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005357C
+ * PAL Size: 328b
+ * EN Address: 0x8005fe94
+ * EN Size: 40b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::create()
+{
+    create0();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053444
+ * PAL Size: 312b
+ * EN Address: 0x8005febc
+ * EN Size: 392b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::createLoad()
+{
+    CPartMng* state = &PartMng;
+    state->m_partAMemBase = 0;
+    state->m_partAMemCursor = 0;
+    state->m_partLoadCacheParam = 0;
+    state->m_partChunkIndex = 0;
+    state->m_asyncHandleCount = 0;
+    state->m_partLoadMode = 0;
+
+    PartMng.pppLoadPtx("dvd/tina/chobit", 1, 1, 0, 0);
+    PartMng.pppLoadPmd("dvd/tina/chobit");
+    PartMng.pppLoadPan("dvd/tina/chobit");
+    PartMng.pppLoadPdt("dvd/tina/chobit_0", 1, 1, 0, 0);
+    PartMng.pppLoadPdt("dvd/tina/chobit_1", 2, 1, 0, 0);
+    PartMng.pppLoadPdt("dvd/tina/chobit_2", 3, 1, 0, 0);
+    PartMng.pppLoadPdt("dvd/tina/chobit_3", 4, 1, 0, 0);
+    PartMng.pppLoadPdt("dvd/tina/chobit_4", 5, 1, 0, 0);
+    ppvAmemCacheSet.AmemSetLock();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800532E0
+ * PAL Size: 356b
+ * EN Address: 0x80060044
+ * EN Size: 72b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::createViewer()
+{
+    USBPcs.IsBigAlloc(1);
+    create0();
+    m_usbStreamData.CreateBuffer();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005322C
+ * PAL Size: 180b
+ * EN Address: 0x8006008c
+ * EN Size: 192b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::destroy()
+{
+    USBPcs.IsBigAlloc(0);
+    PartMng.Destroy();
+
+    if (m_usbStreamState.m_stageAmem != 0) {
+        Memory.DestroyStage(m_usbStreamState.m_stageAmem);
+    }
+
+    ppvAmemCacheSet.AssertCache();
+    ppvAmemCacheSet.Destroy();
+
+    Memory.DestroyStage(m_usbStreamState.m_stageDefault);
+
+    if (m_usbStreamState.m_freePtr != 0) {
+        Memory.Free(m_usbStreamState.m_freePtr);
+    }
+
+    if (m_usbStreamState.m_stageExtra != 0) {
+        Memory.DestroyStage(m_usbStreamState.m_stageExtra);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800531C8
+ * PAL Size: 100b
+ * EN Address: 0x800601d4
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::calcInit()
+{
+	PartMng.pppRefCnt0Up();
+	if ((int)Game.m_currentSceneId == 7) {
+		g_par_calc_prof.ProfStart();
+		g_par_draw_prof.ProfStart();
+	}
+	PartMng.pppPartInit();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053138
+ * PAL Size: 144b
+ * EN Address: 0x80060238
+ * EN Size: 152b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::calc()
+{
+	PartMng.LoadPartNoSyncCalc();
+	if (m_usbStreamState.m_printFreeOnNext != 0) {
+		int freeSize;
+
+		m_usbStreamState.m_printFreeOnNext = 0;
+		freeSize = ppvAmemCacheSet.AmemGetFreeSize();
+		System.Printf("\n===========================================================\n      \x83p\x81[\x83" "e\x83" "B\x83N\x83\x8B A-MEM \x83t\x83\x8A\x81[=%d Kbyte\n===========================================================\n\n", freeSize / 1024);
+	}
+	ppvAmemCacheSet.CalcPrio();
+	PartMng.pppPartCalc();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 64b
+ * EN Address: 0x800619D8
+ * EN Size: 132b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartPcs::SetUSBData()
+{
+    int packetCode;
+
+    if (m_usbStreamData.IsUSBStreamDataDone()) {
+        packetCode = m_usbStreamData.m_packetCode;
+        if (packetCode != 0) {
+            PartMng.pppDataRcv(packetCode, reinterpret_cast<char*>(m_usbStreamData.m_data), m_usbStreamData.m_sizeBytes);
+        }
+        m_usbStreamData.SetUSBStreamDataDone();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005309C
+ * PAL Size: 156b
+ * EN Address: 0x800602d0
+ * EN Size: 140b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::calcViewer()
+{
+    g_par_calc_prof.Start();
+    PartMng.pppEditBeforeCalc();
+    PartMng.pppEditPartCalc();
+    g_par_calc_prof.Stop();
+
+    USBPcs.mccReadData();
+    SetUSBData();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80053074
+ * PAL Size: 40b
+ * EN Address: 0x8006035c
+ * EN Size: 40b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::calcDead()
+{
+    PartMng.pppPartDead();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005304C
+ * PAL Size: 40b
+ * EN Address: 0x80060384
+ * EN Size: 40b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::ClearOt()
+{
+    ppvDrawMng.ClearOt();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052FB4
+ * PAL Size: 152b
+ * EN Address: 0x80052CBC
+ * EN Size: 120b
+ * JP Address: 0x80052728
+ * JP Size: 120b
+ */
+void CPartPcs::drawShadow()
+{
+    CUSBStreamDataState* usb = &m_usbStreamState;
+    CGame* game = &Game;
+
+    if (game->m_gameWork.m_gamePaused == 0 && usb->m_disableShokiDraw == 0 &&
+        static_cast<int>(CameraPcs.m_fullScreenShadowEnabled) != 0) {
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+        pppInitDrawEnv(1);
+        PartMng.pppSetRendMatrix();
+        PartMng.pppDrawPrio(3);
+        pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052F1C
+ * PAL Size: 152b
+ * EN Address: 0x80052C44
+ * EN Size: 120b
+ * JP Address: 0x800526B0
+ * JP Size: 120b
+ */
+void CPartPcs::drawCharaBefore()
+{
+    CUSBStreamDataState* usb = &m_usbStreamState;
+    CGame* game = &Game;
+
+    if (game->m_gameWork.m_gamePaused == 0 && usb->m_disableShokiDraw == 0) {
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+        Graphic.SetFog(1, 0);
+        pppInitDrawEnv(0);
+        PartMng.pppSetRendMatrix();
+        PartMng.pppDrawPrio(4);
+        pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052E3C
+ * PAL Size: 224b
+ * EN Address: 0x80052BB0
+ * EN Size: 148b
+ * JP Address: 0x8005261C
+ * JP Size: 148b
+ */
+void CPartPcs::draw()
+{
+    CUSBStreamDataState* usb = &m_usbStreamState;
+    CGame* game = &Game;
+
+#ifdef VERSION_GCCP01
+    Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+    if (game->m_gameWork.m_gamePaused != 0) {
+        ppvDrawMng.DrawOt();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+        return;
+    }
+
+    if (usb->m_disableShokiDraw != 0) {
+        ppvDrawMng.DrawOt();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+        return;
+    }
+
+    Graphic.SetFog(1, 0);
+    pppInitDrawEnv(0);
+    PartMng.pppSetRendMatrix();
+    PartMng.pppDraw();
+    pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+    Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052DA4
+ * PAL Size: 152b
+ * EN Address: 0x800606b8
+ * EN Size: 152b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::drawShadowViewer()
+{
+    Graphic._WaitDrawDone("p_tina.cpp", 0x308);
+    g_par_draw_prof.Start();
+    g_par_calc_prof.Start();
+    pppSetProjection();
+    pppInitDrawEnv(0);
+    PartMng.pppEditDrawShadow();
+    g_par_calc_prof.Stop();
+    Graphic._WaitDrawDone("p_tina.cpp", 0x30f);
+    g_par_draw_prof.Stop();
+    pppClearDrawEnv();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052D0C
+ * PAL Size: 152b
+ * EN Address: 0x80060750
+ * EN Size: 152b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::drawViewer()
+{
+    Graphic._WaitDrawDone("p_tina.cpp", 0x31a);
+    g_par_draw_prof.Start();
+    g_par_calc_prof.Start();
+    pppSetProjection();
+    pppInitDrawEnv(0);
+    PartMng.pppEditDraw();
+    g_par_calc_prof.Stop();
+    Graphic._WaitDrawDone("p_tina.cpp", 0x322);
+    g_par_draw_prof.Stop();
+    pppClearDrawEnv();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052C78
+ * PAL Size: 148b
+ * EN Address: 0x80052A0C
+ * EN Size: 116b
+ * JP Address: 0x80052478
+ * JP Size: 116b
+ */
+void CPartPcs::drawAfter()
+{
+    CGame* game = &Game;
+
+    if (game->m_gameWork.m_gamePaused == 0 && m_usbStreamState.m_disableShokiDraw == 0) {
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+        Graphic.SetFog(1, 0);
+        pppInitDrawEnv(0);
+        PartMng.pppSetRendMatrix();
+        PartMng.pppPartDrawAfter();
+        pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052BD4
+ * PAL Size: 164b
+ * EN Address: 0x80052988
+ * EN Size: 132b
+ * JP Address: 0x800523F4
+ * JP Size: 132b
+ */
+void CPartPcs::DrawMenu(int fpNo)
+{
+    if (m_usbStreamState.m_disableShokiDraw == 0) {
+        Graphic.SetFog(1, 0);
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+        pppInitDrawEnv(0);
+        PartMng.pppSetRendMatrix();
+        PartMng.pppDrawPrioPdtFpno(6, 0, static_cast<short>(fpNo));
+        PartMng.drawEnd();
+        pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052B10
+ * PAL Size: 196b
+ * EN Address: 0x800528E4
+ * EN Size: 164b
+ * JP Address: 0x80052350
+ * JP Size: 164b
+ */
+void CPartPcs::DrawShoki()
+{
+    CUSBStreamDataState* usb = &m_usbStreamState;
+
+    if (usb->m_disableShokiDraw == 0 && (int)Game.m_currentSceneId == 4) {
+        Graphic.SetFog(1, 0);
+        if (Game.m_gameWork.m_gamePaused == 0 &&
+            static_cast<int>(CameraPcs.m_fullScreenShadowEnabled) != 0) {
+#ifdef VERSION_GCCP01
+            Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+            pppInitDrawEnv(1);
+            PartMng.pppSetRendMatrix();
+            PartMng.pppDrawPrio(8);
+            pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+            Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052A74
+ * PAL Size: 156b
+ * EN Address: 0x80052868
+ * EN Size: 124b
+ * JP Address: 0x800522D4
+ * JP Size: 124b
+ */
+void CPartPcs::DrawMenuIdx(int index)
+{
+    if (m_usbStreamState.m_disableShokiDraw == 0) {
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugDataPartControl(0x7fff);
+#endif
+        Graphic.SetFog(1, 0);
+        pppInitDrawEnv(0);
+        PartMng.pppSetRendMatrix();
+        PartMng.pppDrawIdx(index);
+        PartMng.drawEnd();
+        pppClearDrawEnv();
+#ifdef VERSION_GCCP01
+        Graphic.SetDrawDoneDebugData(0x7f);
+#endif
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052A48
+ * PAL Size: 44b
+ * EN Address: 0x80060af4
+ * EN Size: 144b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::SetParLocIdx(int index, Vec& location)
+{
+    PartMng.m_pppMng[index].m_position.x = location.x;
+    PartMng.m_pppMng[index].m_position.y = location.y;
+    PartMng.m_pppMng[index].m_position.z = location.z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052A1C
+ * PAL Size: 44b
+ * EN Address: 0x80060b84
+ * EN Size: 144b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::GetParLocIdx(int index, Vec& location)
+{
+    location.x = PartMng.m_pppMng[index].m_position.x;
+    location.y = PartMng.m_pppMng[index].m_position.y;
+    location.z = PartMng.m_pppMng[index].m_position.z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052990
+ * PAL Size: 140b
+ * EN Address: 0x80060c30
+ * EN Size: 292b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::SetParColIdx(int index, pppFVECTOR4& color)
+{
+	_pppMngSt& pppMngSt = PartMng.m_pppMng[index];
+	float one = 1.0f;
+
+	pppMngSt.m_userFloat0 = color.x;
+	pppMngSt.m_userFloat1 = color.y;
+	pppMngSt.m_scaleFactor = color.z;
+	pppMngSt.m_ownerScale = color.w;
+
+	if (one == color.x && one == color.y && one == color.z && one == color.w) {
+		PartMng.m_pppMng[index].m_useOwnerScaleSign = 0;
+		return;
+	}
+
+	PartMng.m_pppMng[index].m_useOwnerScaleSign = 1;
+	PartMng.m_pppMng[index].m_nodeScaleInitialized = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005295C
+ * PAL Size: 52b
+ * EN Address: 0x80060d78
+ * EN Size: 144b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::GetParColIdx(int index, pppFVECTOR4& color)
+{
+	color.x = PartMng.m_pppMng[index].m_userFloat0;
+	color.y = PartMng.m_pppMng[index].m_userFloat1;
+	color.z = PartMng.m_pppMng[index].m_scaleFactor;
+	color.w = PartMng.m_pppMng[index].m_ownerScale;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052764
+ * PAL Size: 504b
+ * EN Address: 0x80052558
+ * EN Size: 504b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::drawAfterViewer()
+{
+	Graphic._WaitDrawDone("p_tina.cpp", 0x3f1);
+	g_par_draw_prof.Start();
+	g_par_calc_prof.Start();
+	Graphic.SetFog(1, 0);
+	pppInitDrawEnv(0);
+	PartMng.pppEditPartDrawAfter();
+	g_par_calc_prof.Stop();
+	Graphic._WaitDrawDone("p_tina.cpp", 0x3fb);
+	g_par_draw_prof.Stop();
+	PartMng.pppGet2Dpos();
+	pppClearDrawEnv();
+
+	static char* pFan = "|/-\\";
+	static int alive = 0;
+
+	alive++;
+	Graphic.Printf("Tina [%c]", pFan[(alive >> 4) % 4]);
+
+	g_par_calc_prof.ProfEnd();
+	g_par_draw_prof.ProfEnd();
+	Graphic.Printf(
+		"clc=%.3f%%  max=%.3f%%",
+		(double)g_par_calc_prof.GetTime(),
+		(double)g_par_calc_prof.GetMax());
+	Graphic.Printf(
+		"drw=%.3f%%  max=%.3f%%",
+		(double)g_par_draw_prof.GetTime(),
+		(double)g_par_draw_prof.GetMax());
+	Graphic.Printf(
+		"hpm=%.3f%%  max=%.3f%%",
+		(double)((float)g_hpMem.m_current / 100.0f),
+		(double)((float)g_hpMem.m_max / 100.0f));
+}
+
+unsigned char g_IsCheckDrawDone;
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: 0x80061A5C
+ * EN Size: 200b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartMng::InitAmem(void* amemBase, unsigned long loadCacheParam, unsigned char mode)
+{
+    m_partAMemBase = reinterpret_cast<unsigned int>(amemBase);
+    m_partAMemCursor = reinterpret_cast<unsigned int>(amemBase);
+    m_partLoadCacheParam = loadCacheParam;
+    m_partChunkIndex = 0;
+    m_asyncHandleCount = 0;
+
+    if (loadCacheParam != 0) {
+        if (mode == 1) {
+            m_partLoadMode = 2;
+        } else if (mode == 2) {
+            m_partLoadMode = 3;
+            for (int i = 0; i < 0x10; i++) {
+                m_partAsyncBusy[i] = 0;
+            }
+        } else {
+            m_partLoadMode = 1;
+        }
+    } else {
+        m_partLoadMode = 0;
+    }
+}
+
+inline unsigned int CPartMng::IsLoadPart()
+{
+    for (int i = 0; i < 16; i++) {
+        if (m_partAsyncBusy[i] != 0) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052660
+ * PAL Size: 260b
+ * EN Address: 0x80061058
+ * EN Size: 40b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+unsigned int CPartPcs::IsLoadPartCompleted()
+{
+    return PartMng.IsLoadPart();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800524D0
+ * PAL Size: 400b
+ * EN Address: 0x80061080
+ * EN Size: 596b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void LoadFieldPdt0(int mapId, int floorId)
+{
+    int pdtSlot;
+    char path[1024];
+
+    g_MaxHeapSize = 0;
+    g_MaxDataSize = 0;
+
+    if (PartMng.m_partLoadMode != 3) {
+        PartMng.pppReleasePdt(0);
+        PartMng.pppReleasePdt(6);
+        PartMng.pppReleasePdt(7);
+        ppvAmemCacheSet.AmemGetLock();
+        ppvAmemCacheSet.RefCnt0Compare();
+    }
+
+    PartPcs.m_usbStreamState.m_fieldLoadReq = 1;
+
+    sprintf(path, "dvd/tina/stage%03d/fp%03d", mapId, floorId);
+    pdtSlot = PartMng.pppLoadPtx(path, 0, 1, 0, 0);
+    if (pdtSlot != 0) {
+        pdtSlot = PartMng.pppLoadPdt(path, 0, 1, 0, 0);
+        if ((pdtSlot != 0) && (PartMng.m_partLoadMode != 2) && (PartMng.m_partLoadMode != 3)) {
+            _pppDataHead* pppDataHead;
+            PPPCREATEPARAM* createParam;
+            int i;
+
+            pppDataHead = PartMng.m_pdtSlots[0].m_pppDataHead;
+            createParam = PartMng.pppGetDefaultCreateParam();
+            i = 0;
+            for (; i < static_cast<int>((unsigned int)pppDataHead->m_partCount); i++) {
+                _pppFieldPdtData* fieldPdt = reinterpret_cast<_pppFieldPdtData*>(PartMng.m_pdtSlots[0].m_pppDataHead);
+                if (fieldPdt->m_particles[i].m_autoCreateMarker != kPppFieldParticleNoAutoCreate) {
+                    PartMng.pppCreate(0, i, createParam, 0);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800523F8
+ * PAL Size: 216b
+ * EN Address: 0x800612d4
+ * EN Size: 224b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::LoadFieldPdt(int mapId, int floorId, void* amemBase, unsigned long loadCacheParam, unsigned char mode)
+{
+    PartMng.InitAmem(amemBase, loadCacheParam, mode);
+    LoadFieldPdt0(mapId, floorId);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 276b
+ * EN Address: 0x800613B4
+ * EN Size: 280b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int loadPdtPtx(char* path, void* pdtData, int pdtCount, void* ptxData, int ptxCount, int useData)
+{
+    int pdtSlotIndex = PartMng.pppGetFreeDataMng();
+    if (pdtSlotIndex == -1) {
+        pdtSlotIndex = -1;
+    } else {
+        if (PartMng.pppLoadPtx(path, pdtSlotIndex, useData, ptxData, ptxCount) == 0) {
+            PartMng.pppReleasePdt(pdtSlotIndex);
+            pdtSlotIndex = -1;
+        } else {
+            if (PartMng.pppLoadPdt(path, pdtSlotIndex, useData, pdtData, pdtCount) == 0) {
+                PartMng.pppReleasePdt(pdtSlotIndex);
+                pdtSlotIndex = -1;
+            } else {
+                PartPcs.m_usbStreamState.m_printFreeOnNext = 1;
+            }
+        }
+    }
+
+    return pdtSlotIndex;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800522B0
+ * PAL Size: 328b
+ * EN Address: 0x800614cc
+ * EN Size: 224b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CPartPcs::LoadMonsterPdt(int monsterId, int variant, void* pdtData, int pdtCount, void* ptxData, int ptxCount)
+{
+    char path[256];
+
+    if (variant == 0) {
+        sprintf(path, "dvd/tina/mon/m%03d", monsterId);
+    } else {
+        sprintf(path, "dvd/tina/mon/m%03d_%c", monsterId, variant + 0x61);
+    }
+
+    PartMng.InitAmem(0, 0, 0);
+
+    return loadPdtPtx(path, pdtData, pdtCount, ptxData, ptxCount, 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 44b
+ * EN Address: 0x8006014C
+ * EN Size: 72b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartPcs::ChangeDataStage(CMemory::CStage* stage)
+{
+    m_usbStreamState.m_stageLoad = stage;
+    ppvAmemCacheSet.SetRStage(stage);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 56b
+ * EN Address: 0x80060194
+ * EN Size: 64b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CPartPcs::ResetDataStage()
+{
+    m_usbStreamState.m_stageLoad = m_usbStreamState.m_stageDefault;
+    ppvAmemCacheSet.SetRStage(m_usbStreamState.m_stageDefault);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052128
+ * PAL Size: 392b
+ * EN Address: 0x80051F1C
+ * EN Size: 392b
+ * JP Address: 0x80051998
+ * JP Size: 372b
+ */
+int CPartPcs::LoadMenuPdt(char* fileName)
+{
+    int pdtSlotIndex;
+    int loaded;
+    CMemory::CStage* stage;
+    char path[0x100];
+
+#ifdef VERSION_GCCJGC
+    sprintf(path, "dvd/menu/%s", fileName);
+#else
+    sprintf(path, "dvd/%smenu/%s", Game.GetLangString(), fileName);
+#endif
+
+    if (Game.m_gameWork.m_menuStageMode != 0) {
+        stage = MenuPcs.m_stageF4;
+    } else {
+        stage = MenuPcs.m_menuStage;
+    }
+
+    ChangeDataStage(stage);
+
+    PartMng.InitAmem(0, 0, 0);
+
+    pdtSlotIndex = PartMng.pppGetFreeDataMng();
+    if (pdtSlotIndex == -1) {
+        pdtSlotIndex = -1;
+    } else {
+        loaded = PartMng.pppLoadPtx(path, pdtSlotIndex, 0, 0, 0);
+        if (loaded == 0) {
+            PartMng.pppReleasePdt(pdtSlotIndex);
+            pdtSlotIndex = -1;
+        } else {
+            loaded = PartMng.pppLoadPdt(path, pdtSlotIndex, 0, 0, 0);
+            if (loaded == 0) {
+                PartMng.pppReleasePdt(pdtSlotIndex);
+                pdtSlotIndex = -1;
+            } else {
+                PartPcs.m_usbStreamState.m_printFreeOnNext = 1;
+            }
+        }
+    }
+
+    ResetDataStage();
+
+    return pdtSlotIndex;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80052100
+ * PAL Size: 40b
+ * EN Address: 0x800616e0
+ * EN Size: 48b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::ReleasePdt(int pdtSlot)
+{
+    PartMng.pppReleasePdt(pdtSlot);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005205C
+ * PAL Size: 164b
+ * EN Address: 0x80061710
+ * EN Size: 292b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::StartLocationTitle()
+{
+    int loaded;
+    char path[1024];
+    CGame* game = &Game;
+
+    sprintf(path, "dvd/tina/stage%03d/title", game->m_currentMapId);
+    loaded = PartMng.pppLoadPtx(path, 6, 0, 0, 0);
+    if ((loaded != 0) && ((loaded = PartMng.pppLoadPdt(path, 6, 0, 0, 0), loaded != 0))) {
+        m_usbStreamState.m_blockOnFrame = 1;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8005201C
+ * PAL Size: 64b
+ * EN Address: 0x80061834
+ * EN Size: 64b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::EndLocationTitle()
+{
+    PartMng.pppReleasePdt(6);
+    m_usbStreamState.m_blockOnFrame = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80051F78
+ * PAL Size: 164b
+ * EN Address: 0x80061874
+ * EN Size: 292b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::StartMiruraEvent()
+{
+    int loaded;
+    char path[1024];
+    CGame* game = &Game;
+
+    sprintf(path, "dvd/tina/stage%03d/mirura", game->m_currentMapId);
+    loaded = PartMng.pppLoadPtx(path, 7, 0, 0, 0);
+    if ((loaded != 0) && ((loaded = PartMng.pppLoadPdt(path, 7, 0, 0, 0), loaded != 0))) {
+        m_usbStreamState.m_miruraEventActive = 1;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80051F38
+ * PAL Size: 64b
+ * EN Address: 0x80061998
+ * EN Size: 64b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CPartPcs::EndMiruraEvent()
+{
+    PartMng.pppReleasePdt(7);
+    m_usbStreamState.m_miruraEventActive = 0;
+}

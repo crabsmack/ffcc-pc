@@ -1,0 +1,45 @@
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -311,6 +311,8 @@
+ 
+ void rnet_rb_driver_request_quiesce(RNetRbDriver *d);
+ RNetRbQuiesce rnet_rb_driver_quiesce_state(const RNetRbDriver *d);
++/* ffcc-pc patch 0012: hold (1) or release (0) the validation injector (FORCE_MISPREDICT). */
++void rnet_rb_driver_set_inject_hold(RNetRbDriver *d, int hold);
+ 
+ /* Diagnostics. */
+ uint32_t rnet_rb_driver_sim_tick(const RNetRbDriver *d);
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -252,6 +252,7 @@
+     int      force_fork_every;
+     unsigned long force_fork_n;
+     int      force_mispredict_every;
++    int      inject_hold;      /* ffcc-pc patch 0012: the host holds the validation injector */
+     unsigned long force_mispredict_n;
+     int      force_boot_fork;
+     int      force_mod_mismatch;
+@@ -4011,6 +4012,14 @@
+            rb_stage_name(d->stage));
+ }
+ 
++/* ffcc-pc patch 0012: while held, the validation injector (FORCE_MISPREDICT) withholds no row: the host
++ * admits those ticks in lockstep (a window no snapshot can be rolled back across, e.g. a GBA client's
++ * start), and a forced misprediction there would make the episode the host just avoided. */
++void rnet_rb_driver_set_inject_hold(RNetRbDriver *d, int hold)
++{
++    if (d) d->inject_hold = hold ? 1 : 0;
++}
++
+ RNetRbQuiesce rnet_rb_driver_quiesce_state(const RNetRbDriver *d)
+ {
+     return d ? d->quiesce : RNET_RB_QUIESCE_NONE;
+@@ -4256,7 +4265,7 @@
+             d->force_invent_slot = -1;
+             d->force_mispredict_defer[slot] = 1;
+         }
+-        if (d->force_mispredict_every > 0 && slot != local && d->boot_dig_settled &&
++        if (d->force_mispredict_every > 0 && slot != local && d->boot_dig_settled && !d->inject_hold &&
+             d->quiesce == RNET_RB_QUIESCE_NONE && inject_ok &&
+             d->force_mispredict_row[slot] != d->sim + 1u) {
+             /* Once per row: a stalled poll retries the same tick. */

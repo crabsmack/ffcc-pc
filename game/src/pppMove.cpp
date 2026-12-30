@@ -1,0 +1,59 @@
+#include "global.h"
+#include "ffcc/pppMove.h"
+#include "ffcc/partMng.h"
+
+struct PppMoveObj {
+    f32 x;           // 0x0
+    f32 y;           // 0x4
+    f32 z;           // 0x8
+};
+
+/*
+ * --INFO--
+ * PAL Address: 0x80065b18
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO  
+ * JP Size: TODO
+ */
+void pppMoveCon(_pppPObject* basePtr, _pppCtrlTable* ctrlTable)
+{
+    int* offsets = ctrlTable->m_serializedDataOffsets;
+    PppMoveObj* moveObj = (PppMoveObj*)(basePtr->m_workArea + offsets[1]);
+
+    moveObj->x = moveObj->y = moveObj->z = 0.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80065b3c
+ * PAL Size: 156b
+ * EN Address: TODO
+ * EN Size: TODO  
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppMove(_pppPObject* basePtr, PppMoveInput* input, _pppCtrlTable* ctrlTable)
+{
+    int* offsets = ctrlTable->m_serializedDataOffsets;
+    PppMoveObj* a = (PppMoveObj*)(basePtr->m_workArea + offsets[0]);
+    PppMoveObj* b = (PppMoveObj*)(basePtr->m_workArea + offsets[1]);
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    s32 inputId = input->m_graphId;
+    s32 baseId = basePtr->m_graphId;
+
+    if (inputId == baseId) {
+        b->x += input->x;
+        b->y += input->y;
+        b->z += input->z;
+    }
+
+    a->x += b->x;
+    a->y += b->y;
+    a->z += b->z;
+}

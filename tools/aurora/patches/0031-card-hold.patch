@@ -1,0 +1,155 @@
+ffcc-pc patch 0031: card hold mode (a netplay session's host-authoritative card), off by default
+
+Why: in a session the host's card image is every peer's, a guest
+never writes its card, and the host writes once per save the game makes. Patch 0009's worker writes
+an image after every CARD op (2-3 images per save in save_write, by timing), on every peer.
+
+What: aurora_card_set_hold(bool), aurora_card_commit(), aurora_card_hold_stats() (include/aurora/card.h).
+On: a finished op's ranges stay with the async worker (the in-memory image, every read and every
+CARD result as before) and no image is written; aurora_card_commit() turns the ops held since the
+last commit into one image write. A guest holds and never commits. Off: patch 0009 as before.
+
+
+
+diff --git a/include/aurora/card.h b/include/aurora/card.h
+--- a/include/aurora/card.h
++++ b/include/aurora/card.h
+@@ -75,6 +75,19 @@
+ /** Tests only (ffcc-pc patch 0009): each worker sleeps ms before writing an image (0: off). */
+ void aurora_card_set_async_test_delay(u32 ms);
+ 
++/**
++ * ffcc-pc patch 0031 (a netplay session's host-authoritative card). With the async mode on,
++ * hold mode keeps each finished CARD op's bytes in the image (reads and every CARD result are
++ * unchanged) but writes no image until aurora_card_commit(), which turns every op held since the
++ * last commit into one image write. A guest holds and never commits: its card file is never
++ * written. Off by default.
++ */
++void aurora_card_set_hold(bool on);
++/** The channels whose held ops were committed (0: nothing held). */
++u32 aurora_card_commit(void);
++/** Cumulative: ops held, commits made. Either pointer may be null. */
++void aurora_card_hold_stats(u32* held_ops, u32* commits);
++
+ /** Calls visit for each filename matching game and maker. Returns false if the image cannot be read. */
+ bool aurora_card_raw_list(const char* imagePath, const char* game, const char* maker,
+                           void (*visit)(const char* fileName, void* userData), void* userData);
+diff --git a/lib/card/CardRawFile.hpp b/lib/card/CardRawFile.hpp
+--- a/lib/card/CardRawFile.hpp
++++ b/lib/card/CardRawFile.hpp
+@@ -30,6 +30,11 @@
+ };
+ CardAsyncTotals card_async_totals();
+ void card_set_async_test_delay(uint32_t ms);
++// ffcc-pc patch 0031: hold mode. While on, a finished op's ranges are kept by the worker but no
++// image is written until commitHeldWrites(); the counts are cumulative.
++void card_set_hold(bool on);
++uint32_t card_held_ops();
++uint32_t card_commits();
+ 
+ class CardRawFile : public ICard {
+ #pragma pack(push, 4)
+@@ -115,6 +120,8 @@
+   bool flushWrites();
+   /** For a crash handler: waits at most timeoutMs, takes no lock; true when the ops so far are on disk. */
+   bool flushWritesFor(uint32_t timeoutMs) const;
++  /** ffcc-pc patch 0031: the ops held since the last commit are written as one image; false if none. */
++  bool commitHeldWrites();
+ 
+   /**
+    * @brief openFile
+diff --git a/lib/card/CardRawFile.cpp b/lib/card/CardRawFile.cpp
+--- a/lib/card/CardRawFile.cpp
++++ b/lib/card/CardRawFile.cpp
+@@ -39,9 +39,14 @@
+ std::mutex s_totalsMutex;
+ CardAsyncTotals s_totals;
+ std::atomic<uint32_t> s_testDelayMs{0};
++std::atomic<bool> s_hold{false};           // ffcc-pc patch 0031
++std::atomic<uint32_t> s_heldOps{0}, s_commits{0};
+ } // namespace
+ 
+ void card_set_async_test_delay(const uint32_t ms) { s_testDelayMs.store(ms); }
++void card_set_hold(const bool on) { s_hold.store(on); }
++uint32_t card_held_ops() { return s_heldOps.load(); }
++uint32_t card_commits() { return s_commits.load(); }
+ 
+ std::mutex& card_fs_mutex() {
+   static std::mutex m;
+@@ -102,9 +107,31 @@
+         m_staged.push_back(std::move(r));
+       }
+       m_op.clear();
++      // ffcc-pc patch 0031: held (a netplay session's card: the host writes once per save the game
++      // makes, at its commit; a guest never writes): the ranges wait for commit()
++      if (s_hold.load()) {
++        ++m_held;
++        s_heldOps.fetch_add(1);
++        return;
++      }
+       m_requested.fetch_add(1);
+     }
+     m_cv.notify_all();
++  }
++
++  // ffcc-pc patch 0031: every op held since the last commit becomes one requested image.
++  bool commit() {
++    {
++      std::lock_guard lock(m_mutex);
++      if (m_held == 0) {
++        return false;
++      }
++      m_held = 0;
++      m_requested.fetch_add(1);
++      s_commits.fetch_add(1);
++    }
++    m_cv.notify_all();
++    return true;
+   }
+ 
+   bool drain() {
+@@ -204,11 +231,13 @@
+   std::vector<Range> m_staged;   // published ops, oldest first (under m_mutex)
+   std::atomic<uint64_t> m_requested{0}, m_completed{0};   // written under m_mutex, read lock-free by drainFor
+   std::atomic<bool> m_lastOk{true};
++  uint32_t m_held = 0;           // ops held since the last commit (patch 0031; under m_mutex)
+   bool m_stop = false;
+   std::thread m_thread;
+ };
+ 
+ bool CardRawFile::flushWritesFor(uint32_t timeoutMs) const { return m_writer ? m_writer->drainFor(timeoutMs) : true; }
++bool CardRawFile::commitHeldWrites() { return m_writer ? m_writer->commit() : false; }
+ 
+ bool CardRawFile::_imageWrite(uint64_t offset, const void* src, size_t size) {
+   if (!m_writer || offset > m_image.size() || size > m_image.size() - offset) {
+diff --git a/lib/dolphin/card.cpp b/lib/dolphin/card.cpp
+--- a/lib/dolphin/card.cpp
++++ b/lib/dolphin/card.cpp
+@@ -171,6 +171,27 @@
+ }
+ 
+ void aurora_card_set_async_test_delay(const u32 ms) { aurora::card::card_set_async_test_delay(ms); }
++
++void aurora_card_set_hold(const bool on) { aurora::card::card_set_hold(on); }   // ffcc-pc patch 0031
++
++u32 aurora_card_commit(void) {
++  u32 n = 0;
++  for (aurora::card::CardRawFile* raw : RawChannels) {
++    if (raw != nullptr && raw->commitHeldWrites()) {
++      ++n;
++    }
++  }
++  return n;
++}
++
++void aurora_card_hold_stats(u32* held_ops, u32* commits) {
++  if (held_ops != nullptr) {
++    *held_ops = aurora::card::card_held_ops();
++  }
++  if (commits != nullptr) {
++    *commits = aurora::card::card_commits();
++  }
++}
+ 
+ bool aurora_card_raw_list(const char* imagePath, const char* game, const char* maker,
+                           void (*visit)(const char* fileName, void* userData), void* userData) {

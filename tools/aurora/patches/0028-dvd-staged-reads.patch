@@ -1,0 +1,108 @@
+ffcc-pc patch 0028: staged DVD reads (game memory changes only at delivery), off by default
+
+Why: P6 netplay. With the completion hooks (patch 0003) a hooked
+read's completion is delivered at a VI field boundary, but the DVD worker wrote the data into the
+destination (the game's MEM1) on host time, so two lockstep peers' MEM1 differed at a boundary where
+the read was still owed (mp2_linkup tick 6, 12,136 bytes at GC 0x800c2080). The game never
+read it early, but a digest or a snapshot there saw host timing.
+
+What: aurora_dvd_set_staged_reads(bool). On: a hooked read (not a seek, not a synchronous call)
+reads into the Pending record's buffer; deliverPending copies it to the destination before the
+state change and the callback; claimPending (DVDClose/DVDCancel of a finished, undelivered read)
+copies it inside the call, as upstream's data would already be there. Off: upstream.
+
+
+
+diff --git a/include/aurora/dvd.h b/include/aurora/dvd.h
+--- a/include/aurora/dvd.h
++++ b/include/aurora/dvd.h
+@@ -163,6 +163,13 @@
+  */
+ void aurora_dvd_set_stable_handles(bool on);
+ 
++/**
++ * \brief ffcc-pc patch 0028: staged reads (off by default). On: a hooked asynchronous read goes to a
++ * host buffer and is copied into the destination when the completion is delivered, so the game's
++ * memory never changes on the worker's (host) time.
++ */
++void aurora_dvd_set_staged_reads(bool on);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/dvd/dvd.cpp b/lib/dolphin/dvd/dvd.cpp
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -1,3 +1,4 @@
++#include <tuple>
+ #include <unordered_set>
+ #include <aurora/dvd.h>
+ #include <dolphin/dvd.h>
+@@ -384,12 +385,15 @@
+   u32 transferred = 0;
+   bool completed = false;
+   bool voided = false;
++  std::vector<u8> stage;    // ffcc-pc patch 0028: a staged read's data, copied to stageDst at delivery
++  void* stageDst = nullptr;
+ };
+ 
+ std::mutex s_hookMutex;
+ AuroraDvdHooks s_hooks{};
+ bool s_hooked = false;
+ std::unordered_map<DVDCommandBlock*, Pending*> s_pendingByBlock; // guarded by s_hookMutex
++bool s_stagedReads = false; // ffcc-pc patch 0028 (aurora_dvd_set_staged_reads)
+ 
+ // Set while a synchronous call (DVDReadPrio, DVDSeekPrio) issues its command: it waits for the
+ // worker itself, so the command takes the upstream path.
+@@ -438,6 +442,9 @@
+     }
+   }
+   if (live) {
++    if (p->stageDst != nullptr && p->transferred != 0) { // patch 0028: the data lands now
++      std::memcpy(p->stageDst, p->stage.data(), p->transferred);
++    }
+     if (p->block != nullptr) {
+       finishCommand(p->block, p->result, p->transferred);
+     }
+@@ -477,7 +484,12 @@
+       return;
+     }
+     it->second->voided = true;
+-    copy = *it->second;
++    Pending* q = it->second; // fields only: a staged read's buffer may still be the worker's
++    copy.block = q->block, copy.cbBlock = q->cbBlock, copy.callback = q->callback, copy.ticket = q->ticket;
++    copy.result = q->result, copy.transferred = q->transferred, copy.completed = q->completed;
++    if (q->completed && q->stageDst != nullptr && q->transferred != 0) { // patch 0028
++      std::memcpy(q->stageDst, q->stage.data(), q->transferred);
++    }
+     s_pendingByBlock.erase(it);
+   }
+   const s32 result = copy.completed ? copy.result : DVD_RESULT_CANCELED;
+@@ -725,7 +737,17 @@
+   }
+ 
+   void process_command(DVDCommandBlock* block, CommandDataBase* handle, Pending* pending) {
+-    auto [result, transferred] = perform_command(block, handle);
++    s32 result;
++    u32 transferred = 0;
++    if (pending != nullptr && s_stagedReads && block->command != DVD_COMMAND_SEEK) {
++      // patch 0028: the read goes to a host buffer; the game's memory changes at delivery only
++      pending->stage.resize(block->length);
++      result = readFromHandle(handle, pending->stage.data(), static_cast<s32>(block->length),
++                              static_cast<s32>(block->offset), &transferred);
++      pending->stageDst = block->addr;
++    } else {
++      std::tie(result, transferred) = perform_command(block, handle);
++    }
+     if (consume_active_cancel(block)) {
+       result = DVD_RESULT_CANCELED;
+       transferred = 0;
+@@ -1705,3 +1727,8 @@
+   std::lock_guard lock(s_fstLock);
+   s_stableHandles = on;
+ }
++
++void aurora_dvd_set_staged_reads(bool on) {
++  std::lock_guard lk{s_hookMutex};
++  s_stagedReads = on;
++}

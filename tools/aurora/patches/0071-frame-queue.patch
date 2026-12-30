@@ -1,0 +1,447 @@
+ffcc-pc patch 0071: a frame queued ahead keeps its present on time (the spacing): a third frame slot, the present
+pass prepared early, no ProcessEvents near the present, and where each frame's time went
+
+Why: patch 0069 queues each of frame_rate's slots one ahead: the render worker submits the frame's GPU work, holds the
+frame until its present time (one slot period after the slot's own) and presents it. Measured on the dungeon's free
+play at 3840x2160 (the FR log's columns from this patch):
+- Upstream has two frame slots. With one frame held and another queued (the live frame that ends silent at the game's
+  VI wait, or the empty one at its second), the game thread's next aurora_begin_frame waited in acquire_frame_slot until
+  the held frame presented: the span's first and third in-betweens began 3-4 ms late at the median (p99 5.4-7.0 ms).
+- With that gone the present itself went late in the dungeon's heaviest stretch (rows 4,600-4,700) at 144 Hz: neither
+  GetCurrentTexture (0.01 ms) nor Present (0.13 ms) waited; the present pass's encode and Queue.Submit took 2-2.7 ms at
+  the due time, and one ProcessEvents in the due wait took 5-7.8 ms. Dawn locks its device in every call (patch 0008),
+  and at the due time the game thread is recording the next logic frame.
+
+What (include/aurora/frame_queue.h; nothing changes unless the app calls aurora_set_frame_queue or
+aurora_set_present_early):
+- FrameSlotCount 3; begin_frame takes at most aurora_set_frame_queue's count (2 by default: upstream's), the rest stay
+  free. The staging buffers stay upstream's five (measured: no staging wait with 3).
+- present_target.cpp's submit is split in two, prepare (the readback, the backbuffer acquired, the present pass encoded
+  and submitted) and finish (Present); submit is both at once. With aurora_set_present_early(1) a frame with a present
+  time and one present prepares it right after its GPU work is submitted and only finishes it at its time, and the due
+  wait calls no ProcessEvents within 10 ms of the present (the job's end processes them, as before).
+- measurements: aurora_last_begin_waits (the last begin_frame's waits for a frame slot and a staging buffer);
+  aurora_frame_times (a tagged frame's end job start, GPU submit and presents' return on the render worker) and
+  aurora_frame_present_parts (its due wait's end, the wait's longest ProcessEvents, its GetCurrentTexture and Present),
+  rings of 1024 tags as patch 0069's present times.
+
+
+
+diff --git a/include/aurora/frame_queue.h b/include/aurora/frame_queue.h
+new file mode 100644
+index 0000000..4494d79
+--- /dev/null
++++ b/include/aurora/frame_queue.h
+@@ -0,0 +1,43 @@
++#ifndef AURORA_FRAME_QUEUE_H
++#define AURORA_FRAME_QUEUE_H
++
++/*
++ * ffcc-pc patch 0071: how many frames the game thread may hold in flight, and where a frame's time went (the port's
++ * high frame rate).
++ *
++ * - aurora_set_frame_queue(frames): begin_frame waits while this many frames are recorded or queued for the render
++ *   worker (2 to 3; upstream's 2 by default). A frame queued with a present time (patch 0069) holds its slot until
++ *   then, so an app that queues one ahead and records another frame meanwhile needs 3.
++ * - aurora_set_present_early(on): a frame with a present time (patch 0069) and one present prepares it as soon as its
++ *   GPU work is submitted (its backbuffer acquired, the present pass encoded and submitted) and only calls Present at
++ *   its time; off (upstream's order, the default): the whole present at its time. Dawn locks its device in every call
++ *   (patch 0008), so the present pass's calls at the due time waited behind the game thread's.
++ * - aurora_last_begin_waits(slot_ns, staging_ns): the last aurora_begin_frame's wait for a frame slot and for a mapped
++ *   staging buffer (ns; game thread).
++ * - aurora_frame_times(tag, job_ns, submitted_ns, presented_ns): for a frame ended with a tag (patch 0069's), when the
++ *   render worker started its end job, when the frame's GPU work was submitted and when its presents returned
++ *   (aurora_steady_ns's clock); 0 while not yet done (a ring of the last 1024 tags), 1 when known.
++ * - aurora_frame_present_parts(tag, waited_ns, max_events_ns, acquire_ns, present_ns): when that frame's wait for its
++ *   present time ended (aurora_steady_ns), the longest process_events call in the wait, and its presents' time in
++ *   GetCurrentTexture (a backbuffer free to draw into) and in Present (ns); 0 while not yet done, 1 when known.
++ */
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void aurora_set_frame_queue(uint32_t frames);
++uint32_t aurora_frame_queue(void);
++void aurora_set_present_early(int on);
++void aurora_last_begin_waits(int64_t* slot_ns, int64_t* staging_ns);
++int aurora_frame_times(uint64_t tag, int64_t* job_ns, int64_t* submitted_ns, int64_t* presented_ns);
++int aurora_frame_present_parts(uint64_t tag, int64_t* waited_ns, int64_t* max_events_ns, int64_t* acquire_ns,
++                               int64_t* present_ns);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/frame.cpp b/lib/gfx/frame.cpp
+index 0d05ca0..8c5a490 100644
+--- a/lib/gfx/frame.cpp
++++ b/lib/gfx/frame.cpp
+@@ -16,6 +16,7 @@
+ #include "../webgpu/gpu.hpp"
+ #include "../webgpu/gpu_prof.hpp"
+ 
++#include <algorithm>   // ffcc-pc patch 0071: std::max
+ #include <array>
+ #include <atomic>
+ #include <chrono>
+@@ -248,6 +249,18 @@ uint64_t g_nextPresentTag = 0;
+ constexpr size_t PresentDoneRing = 1024;
+ std::array<std::atomic_uint64_t, PresentDoneRing> g_presentDoneTag{};
+ std::array<std::atomic_int64_t, PresentDoneRing> g_presentDoneNs{};
++// ffcc-pc patch 0071 (include/aurora/frame_queue.h): the frames begin_frame may hold (game thread sets, reads); the
++// last begin's waits (game thread); each tag's end job start and GPU submit time (render worker writes before the tag)
++std::atomic_uint32_t g_frameQueue{2};
++std::atomic_bool g_presentEarly{false};
++int64_t g_lastBeginSlotNs = 0;
++int64_t g_lastBeginStagingNs = 0;
++std::array<std::atomic_int64_t, PresentDoneRing> g_frameJobNs{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_frameSubmittedNs{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_frameAcquireNs{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_framePresentCallNs{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_frameWaitedNs{};
++std::array<std::atomic_int64_t, PresentDoneRing> g_frameMaxEventsNs{};
+ 
+ int64_t steady_ns() {
+   return static_cast<int64_t>(
+@@ -612,6 +625,12 @@ size_t acquire_frame_slot() {
+   ZoneScopedN("Acquire frame slot");
+   const auto waitStart = PresentClock::now();
+   while (true) {
++    // ffcc-pc patch 0071: at most g_frameQueue slots held (the rest stay free: upstream's two by default)
++    const auto held = FrameSlotCount - g_frameSlots.free_count();
++    if (held >= g_frameQueue.load(std::memory_order_relaxed)) {
++      wait_for_gpu_progress(std::chrono::microseconds{100});
++      continue;
++    }
+     if (const auto slot = g_frameSlots.try_acquire()) {
+       const auto waitDuration = PresentClock::now() - waitStart;
+       const double waitMs = std::chrono::duration<double, std::milli>{waitDuration}.count();
+@@ -639,8 +658,12 @@ std::optional<size_t> acquire_mapped_staging_buffer() {
+ bool begin_frame() {
+   ZoneScoped;
+   // pace_frame_start();
++  const int64_t beginNs = steady_ns();   // ffcc-pc patch 0071: the two waits, for aurora_last_begin_waits
+   const size_t frameSlot = acquire_frame_slot();
++  const int64_t slotNs = steady_ns();
+   const auto stagingSlot = acquire_mapped_staging_buffer();
++  g_lastBeginSlotNs = slotNs - beginNs;
++  g_lastBeginStagingNs = steady_ns() - slotNs;
+   if (!stagingSlot) {
+     g_frameSlots.release(frameSlot);
+     return false;
+@@ -700,6 +723,7 @@ void end_frame(EndFrameCallback callback) {
+   frame.presentDueNs = std::exchange(g_nextPresentDueNs, 0);   // ffcc-pc patch 0069
+   frame.presentTag = std::exchange(g_nextPresentTag, 0);
+   render_worker::enqueue_end_frame(frameId, [frameSlot, stagingSlot, callback = std::move(callback)]() mutable {
++    const int64_t jobNs = steady_ns();   // ffcc-pc patch 0071: the end job's start (aurora_frame_times)
+     auto& packet = g_framePackets[frameSlot];
+     g_stagingBuffers[stagingSlot].Unmap();
+     g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
+@@ -716,27 +740,61 @@ void end_frame(EndFrameCallback callback) {
+     if (callback) {
+       callback(encoder, std::move(afterSubmitCallbacks));
+     }
++    const int64_t submittedNs = steady_ns();   // ffcc-pc patch 0071
++    int64_t acquireNs = 0, presentCallNs = 0;   // ffcc-pc patch 0071: this frame's share (others' reset first)
++    present::take_present_parts(nullptr, nullptr);
++    // ffcc-pc patch 0071 (aurora_set_present_early): a frame with a present time prepares its one present now (the
++    // backbuffer, the present pass encoded and submitted) and only calls Present at its time
++    const bool early = packet.presentDueNs > 0 && packet.presents.size() == 1 &&
++                       g_presentEarly.load(std::memory_order_relaxed);
++    present::Prepared prepared;
++    if (early) {
++      prepared = present::prepare(packet.presents.front());
++    }
+     // ffcc-pc patch 0069: the frame's GPU work is submitted; its presents wait for their time
+     // While it waits the GPU's callbacks still run every ~2 ms (staging buffers mapped: the game thread's next
+     // begin_frame waits for one), the last stretch spun
++    int64_t maxEventsNs = 0;   // ffcc-pc patch 0071: the longest process_events call in the wait
+     if (packet.presentDueNs > 0 && !packet.presents.empty()) {
+       ZoneScopedN("Wait for present time");
+       constexpr int64_t EventsEveryNs = 2'000'000;
++      // ffcc-pc patch 0071 (aurora_set_present_early): none closer than EventsGuardNs to the present: one
++      // ProcessEvents (Dawn's tick, under its device lock) took 5-7.8 ms in the dungeon's heavy stretch and the
++      // present went that late; the job's end processes them as before
++      constexpr int64_t EventsGuardNs = 10'000'000;
++      const int64_t stopNs = g_presentEarly.load(std::memory_order_relaxed) ? EventsGuardNs : 2 * EventsEveryNs;
+       for (;;) {
++        if (stopNs > 2 * EventsEveryNs && packet.presentDueNs - steady_ns() <= stopNs) {
++          break;
++        }
++        const int64_t e0 = steady_ns();
+         process_events();
++        maxEventsNs = std::max(maxEventsNs, steady_ns() - e0);
+         const int64_t left = packet.presentDueNs - steady_ns();
+-        if (left <= 2 * EventsEveryNs) {
++        if (left <= stopNs) {
+           break;
+         }
+         thread::sleep_until_ns(steady_ns() + EventsEveryNs, 0);
+       }
+       thread::sleep_until_ns(packet.presentDueNs);
+     }
+-    for (const auto& request : packet.presents) {
+-      present::submit(request);
++    const int64_t waitedNs = steady_ns();   // ffcc-pc patch 0071: the presents begin
++    if (early) {
++      present::finish(prepared);
++    } else {
++      for (const auto& request : packet.presents) {
++        present::submit(request);
++      }
+     }
++    present::take_present_parts(&acquireNs, &presentCallNs);
+     if (packet.presentTag != 0) {
+       const size_t i = packet.presentTag % PresentDoneRing;
++      g_frameJobNs[i].store(jobNs, std::memory_order_relaxed);   // ffcc-pc patch 0071
++      g_frameSubmittedNs[i].store(submittedNs, std::memory_order_relaxed);
++      g_frameAcquireNs[i].store(acquireNs, std::memory_order_relaxed);
++      g_framePresentCallNs[i].store(presentCallNs, std::memory_order_relaxed);
++      g_frameWaitedNs[i].store(waitedNs, std::memory_order_relaxed);
++      g_frameMaxEventsNs[i].store(maxEventsNs, std::memory_order_relaxed);
+       g_presentDoneNs[i].store(steady_ns(), std::memory_order_relaxed);
+       g_presentDoneTag[i].store(packet.presentTag, std::memory_order_release);
+     }
+@@ -803,3 +861,40 @@ int64_t aurora_present_done_ns(uint64_t tag) {
+   return aurora::gfx::g_presentDoneNs[i].load(std::memory_order_relaxed);
+ }
+ int64_t aurora_steady_ns(void) { return aurora::gfx::steady_ns(); }
++
++// ffcc-pc patch 0071 (include/aurora/frame_queue.h)
++#include <aurora/frame_queue.h>
++void aurora_set_frame_queue(uint32_t frames) {
++  const uint32_t n = frames < 2 ? 2 : frames > aurora::gfx::detail::FrameSlotCount
++                                          ? static_cast<uint32_t>(aurora::gfx::detail::FrameSlotCount)
++                                          : frames;
++  aurora::gfx::g_frameQueue.store(n, std::memory_order_relaxed);
++}
++uint32_t aurora_frame_queue(void) { return aurora::gfx::g_frameQueue.load(std::memory_order_relaxed); }
++void aurora_set_present_early(int on) { aurora::gfx::g_presentEarly.store(on != 0, std::memory_order_relaxed); }
++void aurora_last_begin_waits(int64_t* slot_ns, int64_t* staging_ns) {
++  if (slot_ns) *slot_ns = aurora::gfx::g_lastBeginSlotNs;
++  if (staging_ns) *staging_ns = aurora::gfx::g_lastBeginStagingNs;
++}
++int aurora_frame_times(uint64_t tag, int64_t* job_ns, int64_t* submitted_ns, int64_t* presented_ns) {
++  const size_t i = tag % aurora::gfx::PresentDoneRing;
++  if (tag == 0 || aurora::gfx::g_presentDoneTag[i].load(std::memory_order_acquire) != tag) {
++    return 0;
++  }
++  if (job_ns) *job_ns = aurora::gfx::g_frameJobNs[i].load(std::memory_order_relaxed);
++  if (submitted_ns) *submitted_ns = aurora::gfx::g_frameSubmittedNs[i].load(std::memory_order_relaxed);
++  if (presented_ns) *presented_ns = aurora::gfx::g_presentDoneNs[i].load(std::memory_order_relaxed);
++  return 1;
++}
++int aurora_frame_present_parts(uint64_t tag, int64_t* waited_ns, int64_t* max_events_ns, int64_t* acquire_ns,
++                               int64_t* present_ns) {
++  const size_t i = tag % aurora::gfx::PresentDoneRing;
++  if (tag == 0 || aurora::gfx::g_presentDoneTag[i].load(std::memory_order_acquire) != tag) {
++    return 0;
++  }
++  if (waited_ns) *waited_ns = aurora::gfx::g_frameWaitedNs[i].load(std::memory_order_relaxed);
++  if (max_events_ns) *max_events_ns = aurora::gfx::g_frameMaxEventsNs[i].load(std::memory_order_relaxed);
++  if (acquire_ns) *acquire_ns = aurora::gfx::g_frameAcquireNs[i].load(std::memory_order_relaxed);
++  if (present_ns) *present_ns = aurora::gfx::g_framePresentCallNs[i].load(std::memory_order_relaxed);
++  return 1;
++}
+diff --git a/lib/gfx/frame.hpp b/lib/gfx/frame.hpp
+index 9e1152c..9a9a87f 100644
+--- a/lib/gfx/frame.hpp
++++ b/lib/gfx/frame.hpp
+@@ -7,8 +7,10 @@
+ 
+ namespace aurora::gfx::detail {
+ 
+-inline constexpr size_t FrameSlotCount = 2;
+-inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
++// ffcc-pc patch 0071: three frame slots, of which begin_frame takes at most aurora_set_frame_queue's count (2 unless
++// the app asks: upstream's two); the staging buffers stay upstream's five (frames the GPU still reads included)
++inline constexpr size_t FrameSlotCount = 3;
++inline constexpr size_t StagingBufferCount = 2 + 3;
+ inline constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize +
+                                               StorageBufferSize + (UseTextureBuffer ? TextureUploadSize : 0);
+ 
+diff --git a/lib/gfx/present_target.cpp b/lib/gfx/present_target.cpp
+index aa8da3d..102d17e 100644
+--- a/lib/gfx/present_target.cpp
++++ b/lib/gfx/present_target.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <array>
+ #include <atomic>
++#include <chrono>   // ffcc-pc patch 0071
+ #include <cstring>
+ #include <cmath>
+ #include <deque>
+@@ -288,6 +289,21 @@ PresentTargetId xfb_target() noexcept { return g_xfbTarget.load(std::memory_orde
+ 
+ namespace present {
+ 
++// ffcc-pc patch 0071 (take_present_parts): the render worker's acquire and Present time since the last read
++int64_t g_acquireNs = 0;
++int64_t g_presentCallNs = 0;
++int64_t parts_now_ns() noexcept {
++  return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                                  std::chrono::steady_clock::now().time_since_epoch())
++                                  .count());
++}
++void take_present_parts(int64_t* acquire_ns, int64_t* present_ns) noexcept {
++  if (acquire_ns) *acquire_ns = g_acquireNs;
++  if (present_ns) *present_ns = g_presentCallNs;
++  g_acquireNs = 0;
++  g_presentCallNs = 0;
++}
++
+ bool is_sdl_xfb() noexcept {
+   const auto target = find_target(xfb_target());
+   return target && !target->retired.load(std::memory_order_acquire) &&
+@@ -516,13 +532,18 @@ bool take_stream_request() noexcept {
+   return true;
+ }
+ 
+-void submit(const Request& request) {
++// ffcc-pc patch 0071: a present in two halves. prepare: the readback, the backbuffer, the present pass encoded
++// and submitted; finish: Present. submit is both at once (upstream's order); a frame queued for a present
++// time (patch 0069) prepares as soon as its GPU work is submitted and finishes at its time, so the present
++// pass's device calls never wait at the due time behind the game thread's (Dawn's device lock)
++Prepared prepare(const Request& request) {
++  Prepared p;
+   const auto& snapshot = request.target;
+   if (request.readback) {
+     render_readback(request);
+   }
+   if (!snapshot.state || !request.source.view) {
+-    return;
++    return p;
+   }
+ 
+   window::SurfaceLock activityLock{snapshot.sdlManaged};
+@@ -530,14 +551,14 @@ void submit(const Request& request) {
+   std::lock_guard lock{target.mutex};
+   if (target.retired.load(std::memory_order_acquire) ||
+       snapshot.generation != target.generation.load(std::memory_order_acquire) || !target.surface) {
+-    return;
++    return p;
+   }
+ 
+   const auto width = snapshot.size.native_fb_width;
+   const auto height = snapshot.size.native_fb_height;
+   if (!width || !height || (snapshot.sdlManaged && !window::is_presentable())) {
+     target.status = PresentTargetStatus::TransientUnavailable;
+-    return;
++    return p;
+   }
+ 
+   AURORA_ASSERT(render_worker::is_worker_thread(), "Surface configuration must run on the render worker");
+@@ -560,7 +581,9 @@ void submit(const Request& request) {
+   wgpu::SurfaceTexture surfaceTexture;
+   {
+     ZoneScopedN("Acquire texture");
++    const int64_t t0 = parts_now_ns();   // ffcc-pc patch 0071
+     target.surface.GetCurrentTexture(&surfaceTexture);
++    g_acquireNs += parts_now_ns() - t0;
+   }
+ 
+   switch (surfaceTexture.status) {
+@@ -573,18 +596,18 @@ void submit(const Request& request) {
+   case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
+     target.status = PresentTargetStatus::TransientUnavailable;
+     target.dirty = true;
+-    return;
++    return p;
+   case wgpu::SurfaceGetCurrentTextureStatus::Lost:
+     target.status = PresentTargetStatus::Lost;
+     target.dirty = true;
+-    return;
++    return p;
+   default:
+     target.status = PresentTargetStatus::Error;
+-    return;
++    return p;
+   }
+   if (!surfaceTexture.texture) {
+     target.status = PresentTargetStatus::TransientUnavailable;
+-    return;
++    return p;
+   }
+ 
+   auto view = surfaceTexture.texture.CreateView();
+@@ -604,14 +627,36 @@ void submit(const Request& request) {
+     ZoneScopedN("Queue Submit");
+     webgpu::g_queue.Submit(1, &buffer);
+   }
++  p.state = snapshot.state;
++  p.generation = snapshot.generation;
++  p.primary = request.primary;
++  p.sdlManaged = snapshot.sdlManaged;
++  p.ready = true;
++  return p;
++}
++
++void finish(Prepared& p) {
++  if (!p.ready || !p.state) {
++    return;
++  }
++  p.ready = false;
++  window::SurfaceLock activityLock{p.sdlManaged};
++  auto& target = *p.state;
++  std::lock_guard lock{target.mutex};
++  if (target.retired.load(std::memory_order_acquire) ||
++      p.generation != target.generation.load(std::memory_order_acquire) || !target.surface) {
++    return;
++  }
+   wgpu::ConvertibleStatus status = wgpu::Status::Error;
+   {
+     ZoneScopedN("Present");
++    const int64_t t0 = parts_now_ns();   // ffcc-pc patch 0071
+     status = target.surface.Present();
++    g_presentCallNs += parts_now_ns() - t0;
+   }
+   if (status) {
+     target.status = PresentTargetStatus::Ready;
+-    if (request.primary) {
++    if (p.primary) {
+       after_present();
+     }
+   } else {
+@@ -623,6 +668,11 @@ void submit(const Request& request) {
+                                                               [](wgpu::QueueWorkDoneStatus, wgpu::StringView) {});
+ }
+ 
++void submit(const Request& request) {
++  Prepared p = prepare(request);
++  finish(p);
++}
++
+ void shutdown() {
+   while (true) {
+     PresentTargetId id;
+diff --git a/lib/gfx/present_target.hpp b/lib/gfx/present_target.hpp
+index 199aeca..5093dc2 100644
+--- a/lib/gfx/present_target.hpp
++++ b/lib/gfx/present_target.hpp
+@@ -43,6 +43,21 @@ struct Request {
+ 
+ TargetSnapshot snapshot(PresentTargetId id, bool primary = false);
+ void submit(const Request& request);
++// ffcc-pc patch 0071: submit in two halves (render worker only): prepare = the readback, the backbuffer acquired and
++// the present pass encoded and submitted; finish = Present (nothing when prepare didn't get that far, or the target
++// changed meanwhile). submit(r) is finish(prepare(r)).
++struct Prepared {
++  std::shared_ptr<TargetState> state;
++  uint64_t generation = 0;
++  bool primary = false;
++  bool sdlManaged = false;
++  bool ready = false;
++};
++Prepared prepare(const Request& request);
++void finish(Prepared& prepared);
++// ffcc-pc patch 0071: the render worker's time in the presents since the last call: in GetCurrentTexture (a backbuffer
++// to draw into) and in Present (ns); reset by the read (render worker only)
++void take_present_parts(int64_t* acquire_ns, int64_t* present_ns) noexcept;
+ // ffcc-pc patch 0011: true once per aurora_present_readback_request (the game thread's next primary
+ // present takes it)
+ bool take_readback_request() noexcept;

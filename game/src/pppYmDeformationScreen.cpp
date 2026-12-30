@@ -1,0 +1,358 @@
+#include "ffcc/pppYmDeformationScreen.h"
+#include "global.h"
+#include "ffcc/graphic.h"
+#include "ffcc/mapmesh.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/game.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppVec.h"
+#include "ffcc/pppYmEnv.h"
+#include "ffcc/textureman.h"
+#include "ffcc/util.h"
+#include "ffcc/math.h"
+
+#include <dolphin/gx.h>
+#include <dolphin/mtx.h>
+#include "ffcc/ppp_linkage.h"
+#if TARGET_PC
+#include "../../port/dm/gc_ptr.h"  // gc_color32: a colour word as the console loads it (FIX2)
+#endif /* TARGET_PC */
+
+static inline void SetUpIndWarp(VYmDeformationScreen* work)
+{
+	float indMtx[2][3];
+	Mtx rot;
+
+	GXSetNumIndStages(1);
+	GXSetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD0, GX_TEXMAP1);
+	GXSetTevIndWarp(GX_TEVSTAGE0, GX_INDTEXSTAGE0, GX_TRUE, GX_FALSE, GX_ITM_0);
+	GXSetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+
+	if ((work->m_angle == 0) || (work->m_angle == 0x168)) {
+		work->m_angle = 1;
+	}
+
+	PSMTXRotRad(rot, 'z', 0.017453292f * (float)work->m_angle);
+	indMtx[0][0] = rot[0][0] * work->m_scale;
+	indMtx[0][1] = rot[0][1] * work->m_scale;
+	indMtx[0][2] = 0.0f;
+	indMtx[1][0] = rot[1][0] * work->m_scale;
+	indMtx[1][1] = rot[1][1] * work->m_scale;
+	indMtx[1][2] = 0.0f;
+	GXSetIndTexMtx(GX_ITM_0, indMtx, 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8009159C
+ * PAL Size: 1604b
+ * EN Address: 0x80090F38
+ * EN Size: 1604b
+ * JP Address: 0x80090994
+ * JP Size: 1728b
+ */
+void pppRenderYmDeformationScreen(pppYmDeformationScreen* param1, YmDeformationScreenStep* step, _pppCtrlTable* param3)
+{
+	VYmDeformationScreen* work = reinterpret_cast<VYmDeformationScreen*>(param1->m_workArea + param3->m_serializedDataOffsets[2]);
+	int textureIndex = 0;
+	GXTexObj backTexObj;
+	Mtx identity;
+	float indMtx[2][3];
+	Mtx44 screenMtx;
+	float depth;
+	float texU;
+	float texV;
+	float quadMiddleY;
+	float one;
+	float quadRight;
+	float zero;
+	pppCVECTOR color;
+	CTexture* texture;
+
+	if (step->m_dataValIndex == 0xFFFF) {
+		return;
+	}
+
+	texture = ((CMapMesh**)ppvEnv->m_mapMeshPtr)[step->m_dataValIndex]->GetTexture(
+		ppvEnv->m_materialSetPtr, textureIndex);
+
+	_GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_AND);
+	GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+	GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY);
+	color.rgba[0] = 0x40;
+	color.rgba[1] = 0x40;
+	color.rgba[2] = 0x40;
+	color.rgba[3] = 0x40;
+	pppSetBlendMode(0);
+	pppSetDrawEnv(&color, (pppFMATRIX*)0, 0.0f, (u8)0, (u8)0, (u8)0, (u8)0, (u8)1, (u8)1, (u8)0);
+	_GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	GXSetNumTexGens(2);
+	GXSetNumChans(1);
+	_GXSetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_RED);
+	_GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP1);
+	_GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_TEXA, GX_CC_ZERO);
+	_GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+	_GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP1, GX_COLOR_NULL);
+	_GXSetTevOp(GX_TEVSTAGE1, GX_MODULATE);
+
+	Util.BeginQuadEnv();
+	Util.SetVtxFmt_POS_CLR_TEX0_TEX1();
+	GXSetNumTevStages(1);
+	GXSetNumTexGens(2);
+	GXSetNumChans(1);
+	{
+		Mtx44 orthoMtx;
+		Mtx rot;
+
+		PSMTXIdentity(identity);
+		GXLoadPosMtxImm(identity, 0);
+		GXSetCurrentMtx(0);
+
+		PSMTX44Identity(orthoMtx);
+		orthoMtx[0][0] = 0.003125f;
+		orthoMtx[1][1] = -0.004464f;
+		orthoMtx[2][2] = 1.0f;
+		orthoMtx[0][3] = -1.0f;
+		orthoMtx[1][3] = orthoMtx[2][2];
+		orthoMtx[2][3] = 0.0f;
+		GXSetProjection(orthoMtx, GX_ORTHOGRAPHIC);
+
+		GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+		_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+		_GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+		GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+
+		depth = work->m_depth;
+		SetUpIndWarp(work);
+	}
+
+	texU = (float)(0x280 / texture->m_width);
+	texV = (float)(0x1C0 / texture->m_height);
+
+	Graphic.GetBackBufferRect2(Graphic.m_scratchTextureBuffer, &backTexObj, 0, 0, 640, 224, 0, GX_LINEAR, GX_TF_RGBA8, 0);
+	GXLoadTexObj(&backTexObj, GX_TEXMAP0);
+	GXLoadTexObj(&texture->m_texObj, GX_TEXMAP1);
+	GXBegin(GX_QUADS, GX_VTXFMT7, 4);
+	zero = 0.0f;
+	quadRight = 640.0f;
+	one = 1.0f;
+	quadMiddleY = 224.0f;
+	GXPosition3f32(zero, zero, depth);
+#if TARGET_PC
+	GXColor1u32(gc_color32(color.rgba));
+#else
+	GXColor1u32(*(u32*)color.rgba);
+#endif
+	GXTexCoord2f32(zero, zero);
+	GXTexCoord2f32(zero, zero);
+	GXPosition3f32(quadRight, zero, depth);
+#if TARGET_PC
+	GXColor1u32(gc_color32(color.rgba));
+#else
+	GXColor1u32(*(u32*)color.rgba);
+#endif
+	GXTexCoord2f32(one, zero);
+	GXTexCoord2f32(texU, zero);
+	GXPosition3f32(quadRight, quadMiddleY, depth);
+#if TARGET_PC
+	GXColor1u32(gc_color32(color.rgba));
+#else
+	GXColor1u32(*(u32*)color.rgba);
+#endif
+	GXTexCoord2f32(one, one);
+	GXTexCoord2f32(texU, texV);
+	GXPosition3f32(zero, quadMiddleY, depth);
+#if TARGET_PC
+	GXColor1u32(gc_color32(color.rgba));
+#else
+	GXColor1u32(*(u32*)color.rgba);
+#endif
+	GXTexCoord2f32(zero, one);
+	GXTexCoord2f32(zero, texV);
+	GXEnd();
+
+	Graphic.GetBackBufferRect2(Graphic.m_scratchTextureBuffer, &backTexObj, 0, 224, 640, 224, 0, GX_LINEAR, GX_TF_RGBA8, 0);
+	GXLoadTexObj(&backTexObj, GX_TEXMAP0);
+	float depth2 = work->m_depth;
+	GXBegin(GX_QUADS, GX_VTXFMT7, 4);
+	{
+		float bottomQuadBottom = 448.0f;
+		float bottomOne = 1.0f;
+		float bottomRight = 640.0f;
+		float bottomMiddleY = 224.0f;
+		float bottomZero = 0.0f;
+
+		GXPosition3f32(bottomZero, bottomMiddleY, depth2);
+#if TARGET_PC
+		GXColor1u32(gc_color32(color.rgba));
+#else
+		GXColor1u32(*(u32*)color.rgba);
+#endif
+		GXTexCoord2f32(bottomZero, bottomZero);
+		GXTexCoord2f32(bottomZero, bottomZero);
+		GXPosition3f32(bottomRight, bottomMiddleY, depth2);
+#if TARGET_PC
+		GXColor1u32(gc_color32(color.rgba));
+#else
+		GXColor1u32(*(u32*)color.rgba);
+#endif
+		GXTexCoord2f32(bottomOne, bottomZero);
+		GXTexCoord2f32(texU, bottomZero);
+		GXPosition3f32(bottomRight, bottomQuadBottom, depth2);
+#if TARGET_PC
+		GXColor1u32(gc_color32(color.rgba));
+#else
+		GXColor1u32(*(u32*)color.rgba);
+#endif
+		GXTexCoord2f32(bottomOne, bottomOne);
+		GXTexCoord2f32(texU, texV);
+		GXPosition3f32(bottomZero, bottomQuadBottom, depth2);
+#if TARGET_PC
+		GXColor1u32(gc_color32(color.rgba));
+#else
+		GXColor1u32(*(u32*)color.rgba);
+#endif
+		GXTexCoord2f32(bottomZero, bottomOne);
+		GXTexCoord2f32(bottomZero, texV);
+	}
+	GXEnd();
+
+	Util.EndQuadEnv();
+	DisableIndWarp(GX_TEVSTAGE1, GX_INDTEXSTAGE0);
+	GXSetProjection(screenMtx, GX_PERSPECTIVE);
+	pppInitBlendMode();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80091BE0
+ * PAL Size: 516b
+ * EN Address: 0x8009157C
+ * EN Size: 516b
+ * JP Address: 0x80091054
+ * JP Size: 516b
+ */
+void pppFrameYmDeformationScreen(pppYmDeformationScreen* param1, YmDeformationScreenStep* step, _pppCtrlTable* param3)
+{
+	Vec4d outVec;
+	Vec4d inVec;
+	Mtx44 screenMtx;
+	VYmDeformationScreen* work;
+	int* serializedDataOffsets;
+	float cameraX;
+	float cameraY;
+	float cameraZ;
+
+	if (ppvUserStopPartF == 0) {
+		serializedDataOffsets = param3->m_serializedDataOffsets;
+		work = reinterpret_cast<VYmDeformationScreen*>(param1->m_workArea + serializedDataOffsets[2]);
+
+		CalcGraphValue(
+			param1, step->m_graphId, work->m_scale, work->m_values[0],
+			work->m_values[1], step->m_initWOrk, step->m_stepValue, step->m_arg3);
+		CalcGraphValue(
+			param1, step->m_graphId, work->m_values[2], work->m_values[3], work->m_values[4],
+			step->m_payload0, step->m_payload1, step->m_payload2);
+
+		if (ppvIsLoopCalc == 0) {
+			if (work->m_direction != 0) {
+				work->m_angle += (int)work->m_values[2];
+				if (work->m_angle > step->m_payload3) {
+					work->m_direction = 0;
+				}
+			} else {
+				work->m_angle -= (int)work->m_values[2];
+				if (work->m_angle < -step->m_payload3) {
+					work->m_direction = 1;
+				}
+			}
+
+			if (param1->m_graphId == 0) {
+				PSMTX44Copy(CameraPcs.m_screenMatrix, screenMtx);
+				inVec.x = 0.0f;
+				inVec.y = 0.0f;
+				inVec.z = -*(float*)&step->m_payloadBytes[2];
+				inVec.w = 1.0f;
+				Math.MTX44MultVec4(screenMtx, &inVec, &outVec);
+				{
+					float zero = 0.0f;
+					float outW = outVec.w;
+					if (outW != zero) {
+						outVec.z /= outW;
+					}
+				}
+				work->m_depth = outVec.z;
+			}
+
+			if ((s32)Game.m_currentSceneId == 7) {
+				cameraX = ppvCameraMatrix[0][3];
+				cameraY = ppvCameraMatrix[1][3];
+				cameraZ = ppvCameraMatrix[2][3];
+			} else {
+				Vec refPos;
+				CameraPcs.GetRefPosition(&refPos);
+				cameraX = refPos.x;
+				cameraY = refPos.y;
+				cameraZ = refPos.z;
+			}
+			ppvMng->m_matrix.value[0][3] = cameraX;
+			ppvMng->m_matrix.value[1][3] = cameraY;
+			ppvMng->m_matrix.value[2][3] = cameraZ;
+			pppSetFpMatrix(ppvMng);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80091DE4
+ * PAL Size: 4b
+ * EN Address: 0x80091780
+ * EN Size: 4b
+ * JP Address: 0x80091258
+ * JP Size: 4b
+ */
+void pppDestructYmDeformationScreen(pppYmDeformationScreen*, _pppCtrlTable*)
+{
+	return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80091DE8
+ * PAL Size: 48b
+ * EN Address: 0x80091784
+ * EN Size: 48b
+ * JP Address: 0x8009125C
+ * JP Size: 52b
+ */
+void pppConstruct2YmDeformationScreen(pppYmDeformationScreen* obj, _pppCtrlTable* param2)
+{
+	VYmDeformationScreen* work = reinterpret_cast<VYmDeformationScreen*>(obj->m_workArea + param2->m_serializedDataOffsets[2]);
+
+	work->m_scale = work->m_values[0] = work->m_values[1] = 0.0f;
+	work->m_values[2] = work->m_values[3] = work->m_values[4] = 0.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80091E18
+ * PAL Size: 64b
+ * EN Address: 0x800917B4
+ * EN Size: 64b
+ * JP Address: 0x80091290
+ * JP Size: 68b
+ */
+void pppConstructYmDeformationScreen(pppYmDeformationScreen* obj, _pppCtrlTable* param2)
+{
+	VYmDeformationScreen* work = reinterpret_cast<VYmDeformationScreen*>(obj->m_workArea + param2->m_serializedDataOffsets[2]);
+
+	work->m_angle = 0;
+	work->m_direction = 1;
+	work->m_scale = work->m_values[0] = work->m_values[1] = 0.0f;
+	work->m_values[2] = work->m_values[3] = work->m_values[4] = 0.0f;
+}

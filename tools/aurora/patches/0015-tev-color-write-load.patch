@@ -1,0 +1,81 @@
+ffcc-pc patch 0015: a TEV register first written by a colour op keeps its alpha (loaded from GXSetTevColor)
+
+Why: the characters' and objects' ground shadows were missing on almost every gameplay row (R1,
+fault SHADOW of FIX2's picture check). The game's full-screen shadow (CMaterialMan::
+addtev_full_shadow) sets TEVREG0 to (0, 0, 0, strength) with GXSetTevColor, writes the light-space
+depth ramp into REG0's colour in one stage and selects REG0's alpha (GX_CC_A0) where the shadow
+map's depth is nearer in the next. Upstream's shader info loads a register from the uniform only
+when it is read before any write, or first written by an alpha op; a register first written by a
+colour op was a zero-initialized shader variable, so its alpha read 0 and every shadow had
+strength 0. Measured: the shadow map itself (the GX_TF_Z8 copy of drawShadowEnd, read back) holds
+the characters' depths (80-100, 175-190 against the clear 255), and the material path runs
+(addtev_full_shadow 283,188 times to row 4,840 of the dungeon), yet nothing was shaded.
+
+What: build_shader_info also loads a register whose first write is a colour op, as the hardware
+starts every pixel with the registers' GXSetTevColor values (Dolphin's pixel shaders initialise
+c0-c2 and prev from its constants the same way). Costs one uniform vec4 for such a register.
+aurora_set_tev_color_write_noload(bool) (new header include/aurora/tev_reg_load.h; off by default)
+brings back upstream's rule: the planted control of the port's picture check (FFCC_PLANT=tev_noload).
+Shaders are generated from their configs at run time, so the rule applies to every shader built
+after the call (the port sets it before aurora_initialize).
+
+
+
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -8,6 +8,12 @@
+ #include <tracy/Tracy.hpp>
+ 
+ namespace aurora::gx {
++// ffcc-pc patch 0015: the planted control (include/aurora/tev_reg_load.h); off = the hardware's rule
++static std::atomic_bool g_tevColorWriteNoLoad{false};
++extern "C" void aurora_set_tev_color_write_noload(bool on) {
++  g_tevColorWriteNoLoad.store(on, std::memory_order_relaxed);
++}
++
+ namespace {
+ constexpr Module Log{"aurora::gx"};
+ 
+@@ -261,6 +267,14 @@
+     color_arg_reg_info(stage.colorPass.b, stage, info);
+     color_arg_reg_info(stage.colorPass.c, stage, info);
+     color_arg_reg_info(stage.colorPass.d, stage, info);
++    // ffcc-pc patch 0015: a stage's colour op writes only the register's RGB; its alpha keeps the
++    // value GXSetTevColor gave it (the hardware's registers start each pixel with those values), so
++    // a register first written by a colour op is loaded from the uniform too, as the alpha op's
++    // case below does. Without it a later A0/A1/A2 (or APREV) read the shader's zero-initialized
++    // variable. The plant (aurora_set_tev_color_write_noload) restores upstream's rule.
++    if (!info.writesTevReg.test(stage.colorOp.outReg) && !g_tevColorWriteNoLoad.load(std::memory_order_relaxed)) {
++      info.loadsTevReg.set(stage.colorOp.outReg);
++    }
+     info.writesTevReg.set(stage.colorOp.outReg);
+ 
+     // Alpha pass
+diff --git a/include/aurora/tev_reg_load.h b/include/aurora/tev_reg_load.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/tev_reg_load.h
+@@ -0,0 +1,22 @@
++#ifndef AURORA_TEV_REG_LOAD_H
++#define AURORA_TEV_REG_LOAD_H
++
++// ffcc-pc patch 0015: a TEV register first written by a stage's colour op is loaded from its
++// GXSetTevColor value, so its alpha keeps that value (as on the hardware).
++// aurora_set_tev_color_write_noload(true) brings back upstream's rule (not loaded: the alpha reads 0):
++// the planted control of tools/port/picture_tests.py. Off by default. Shaders already built keep the
++// rule they were built with: set it before the first frame.
++
++#ifdef __cplusplus
++extern "C" {
++#else
++#include <stdbool.h>
++#endif
++
++void aurora_set_tev_color_write_noload(bool on);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

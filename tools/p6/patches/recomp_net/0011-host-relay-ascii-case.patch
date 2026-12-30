@@ -1,0 +1,14 @@
+--- a/src/nat/rnet_host_relay.c
++++ b/src/nat/rnet_host_relay.c
+@@ -50,7 +50,10 @@
+ {
+     size_t i;
+     for (i = 0; i < n; ++i) {
+-        const int ca = tolower((unsigned char)a[i]), cb = tolower((unsigned char)b[i]);
++        /* ffcc-pc patch 0011: ASCII case folding, not the C runtime's tolower (a game that links its own
++         * C library defines tolower too: the runtime's import member then duplicates it) */
++        const int ra = (unsigned char)a[i], rb = (unsigned char)b[i];
++        const int ca = (ra >= 'A' && ra <= 'Z') ? ra + 32 : ra, cb = (rb >= 'A' && rb <= 'Z') ? rb + 32 : rb;
+         if (ca != cb) return 0;
+         if (!ca) return 1;
+     }

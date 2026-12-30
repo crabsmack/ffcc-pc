@@ -1,0 +1,106 @@
+diff --git a/src/RedSound/RedExecute.cpp b/src/RedSound/RedExecute.cpp
+--- a/src/RedSound/RedExecute.cpp
++++ b/src/RedSound/RedExecute.cpp
+@@ -556,5 +556,9 @@ void* ReverbAreaAlloc(unsigned long size)
+     RedReverbSizeAddRequested((u32)size);
+     RedReverbSizeAddAligned(((u32)size + REDSOUND_REVERB_ALLOC_ALIGN_MASK) & ~REDSOUND_REVERB_ALLOC_ALIGN_MASK);
++#if TARGET_PC
++    return (void*)gc_zext(RedNew(RedReverbAllocSize(size)));
++#else
+     return (void*)RedNew(RedReverbAllocSize(size));
++#endif /* TARGET_PC */
+ }
+ 
+@@ -584,7 +588,15 @@ void ReverbAreaFree(void* area)
+ void InitReverb()
+ {
++#if TARGET_PC
++    RedReverbDataSetBegin((RedReverbDATA*)gc_zext(RedNew(REDSOUND_REVERB_DATA_ALLOC_SIZE)));
++#else
+     RedReverbDataSetBegin((RedReverbDATA*)RedNew(REDSOUND_REVERB_DATA_ALLOC_SIZE));
++#endif /* TARGET_PC */
+     memset(RedReverbDataGetBegin(), 0, REDSOUND_REVERB_DATA_BUFFER_SIZE);
++#if TARGET_PC
++    RedReverbSizeSet((RedReverbSize*)gc_zext(RedNew(REDSOUND_REVERB_SIZE_ALLOC_SIZE)));
++#else
+     RedReverbSizeSet((RedReverbSize*)RedNew(REDSOUND_REVERB_SIZE_ALLOC_SIZE));
++#endif /* TARGET_PC */
+ }
+ 
+@@ -768,5 +780,9 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     switch (kind) {
+     case REDSOUND_REVERB_KIND_STD: {
++#if TARGET_PC
++        RedReverbSetContext(reverb, (void*)gc_zext(RedNew(REDSOUND_AXFX_REVERB_STD_ALLOC_SIZE)));
++#else
+         RedReverbSetContext(reverb, (void*)RedNew(REDSOUND_AXFX_REVERB_STD_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         RedReverbSetCallback(reverb, RedReverbCallbackAddress(AXFXReverbStdCallback));
+         reverbContext = RedReverbGetContext(reverb);
+@@ -781,5 +797,9 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     }
+     case REDSOUND_REVERB_KIND_HI: {
++#if TARGET_PC
++        RedReverbSetContext(reverb, (void*)gc_zext(RedNew(REDSOUND_AXFX_REVERB_HI_ALLOC_SIZE)));
++#else
+         RedReverbSetContext(reverb, (void*)RedNew(REDSOUND_AXFX_REVERB_HI_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         RedReverbSetCallback(reverb, RedReverbCallbackAddress(AXFXReverbHiCallback));
+         reverbContext = RedReverbGetContext(reverb);
+@@ -795,5 +815,9 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     }
+     case REDSOUND_REVERB_KIND_DELAY: {
++#if TARGET_PC
++        RedReverbSetContext(reverb, (void*)gc_zext(RedNew(REDSOUND_AXFX_DELAY_ALLOC_SIZE)));
++#else
+         RedReverbSetContext(reverb, (void*)RedNew(REDSOUND_AXFX_DELAY_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         RedReverbSetCallback(reverb, RedReverbCallbackAddress(AXFXDelayCallback));
+         reverbContext = RedReverbGetContext(reverb);
+@@ -814,5 +838,9 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     }
+     case REDSOUND_REVERB_KIND_CHORUS: {
++#if TARGET_PC
++        RedReverbSetContext(reverb, (void*)gc_zext(RedNew(REDSOUND_AXFX_CHORUS_ALLOC_SIZE)));
++#else
+         RedReverbSetContext(reverb, (void*)RedNew(REDSOUND_AXFX_CHORUS_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         RedReverbSetCallback(reverb, RedReverbCallbackAddress(AXFXChorusCallback));
+         reverbContext = RedReverbGetContext(reverb);
+@@ -824,5 +852,9 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     }
+     case REDSOUND_REVERB_KIND_HI_DPL2: {
++#if TARGET_PC
++        RedReverbSetContext(reverb, (void*)gc_zext(RedNew(REDSOUND_AXFX_REVERB_HI_DPL2_ALLOC_SIZE)));
++#else
+         RedReverbSetContext(reverb, (void*)RedNew(REDSOUND_AXFX_REVERB_HI_DPL2_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         RedReverbSetCallback(reverb, RedReverbCallbackAddress(AXFXReverbHiCallbackDpl2));
+         reverbContext = RedReverbGetContext(reverb);
+@@ -840,8 +872,16 @@ RedReverbSize* SetReverb(int bank, int kind, int* reverbParams)
+     if (effectInitResult == REDSOUND_REVERB_INIT_SUCCESS) {
+         if (bank == REDSOUND_REVERB_AUX_A) {
++#if TARGET_PC
++            AXRegisterAuxACallback((void (*)(void*, void*))gc_zext(RedReverbGetCallback(reverb)), RedReverbGetContext(reverb));
++#else
+             AXRegisterAuxACallback((void (*)(void*, void*))RedReverbGetCallback(reverb), RedReverbGetContext(reverb));
++#endif /* TARGET_PC */
+         }
+         else {
++#if TARGET_PC
++            AXRegisterAuxBCallback((void (*)(void*, void*))gc_zext(RedReverbGetCallback(reverb)), RedReverbGetContext(reverb));
++#else
+             AXRegisterAuxBCallback((void (*)(void*, void*))RedReverbGetCallback(reverb), RedReverbGetContext(reverb));
++#endif /* TARGET_PC */
+         }
+     }
+@@ -2775,5 +2815,9 @@ void MusicSkipFunction()
+ 
+     do {
++#if TARGET_PC
++        RedSkipKeyOnDataSet((RedKeyOnDATA*)gc_zext(RedNew(REDSOUND_SKIP_KEY_ON_ALLOC_SIZE)));
++#else
+         RedSkipKeyOnDataSet((RedKeyOnDATA*)RedNew(REDSOUND_SKIP_KEY_ON_ALLOC_SIZE));
++#endif /* TARGET_PC */
+         if (RedSkipKeyOnDataGet() == 0) {
+             RedSleep(REDSOUND_MUSIC_SKIP_RETRY_SLEEP_US);

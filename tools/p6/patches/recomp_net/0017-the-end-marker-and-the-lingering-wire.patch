@@ -1,0 +1,329 @@
+ffcc-pc patch 0017: the match's end: an END marker, and the wire a lingering host still reads
+
+Why: a host leaving a match at a planned common end (every seat stops at the same tick) decided "the
+others are there too" from their input tips (ffcc-pc's net.cpp, peers_at_end). A tip is what a seat
+has sampled, not what it has run: a seat seals its rows a delay ahead and can stall before running
+its last ticks. The host then sent BYE, and the stalled seat, waking with the BYE in its queue, found
+its session stopped (poll_admit admits nothing once a peer has left) while it still had ticks to run:
+"a peer left". And while a host lingers it runs no tick, so it calls
+poll_admit no more: the FRAME_COMMITs and commit requests that arrive meanwhile wait unread, so a
+watermark short of the end stays there, and with two seats a lost commit near the end is never
+repaired (two seats get past a lost commit only when the ring ages it out, which needs ticks).
+
+What: RNET_RB_SYNC_OP_END ("I ran my last tick and run no more", re-sent every 50 ms while the sender
+lingers; additive like QUIESCE). rnet_rb_driver_end() once the host has run its last tick, then
+rnet_rb_driver_end_pump() at every pump while it lingers: the marker sent, the peers' commits read into
+the chains, their commit requests answered (the same tick at most every 100 ms: a peer that slept reads its
+whole backlog at once), a lost commit of theirs asked for (two seats too; at most every 250 ms), any other
+episode wire dropped unread and counted. rnet_rb_driver_peer_ended() (a seat's marker is in),
+rnet_rb_driver_peer_committed() (the highest tick a seat sent a commit for), rnet_rb_driver_end_stats().
+The drain's commit-request answer is the same function as before (rb_answer_commit_request). A host that
+never calls end() behaves as before; the host's linger rule is ffcc-pc's (FFCC_NET_LINGER_RULE=tip there
+restores the input-tip rule, the control).
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -321,6 +321,25 @@
+ RNetRbQuiesce rnet_rb_driver_quiesce_state(const RNetRbDriver *d);
+ /* ffcc-pc patch 0012: hold (1) or release (0) the validation injector (FORCE_MISPREDICT). */
+ void rnet_rb_driver_set_inject_hold(RNetRbDriver *d, int hold);
++
++/*
++ * ffcc-pc patch 0017: the match's end. A host that has run its last tick (it
++ * will call poll_admit no more) calls end() once, then end_pump() every time it
++ * pumps the session while it lingers: our END marker goes to every peer (re-sent
++ * every 50 ms), the peers' FRAME_COMMITs are read into the chains (the
++ * watermark can still reach the end), their commit requests are answered and a
++ * lost commit of theirs asked for; any other episode wire is dropped unread
++ * (counted). peer_ended: 1 and the seat's last tick once its END marker is in
++ * (it runs no more ticks: leaving cannot cut its match short). peer_committed:
++ * 1 and the highest tick seat `slot` has sent a FRAME_COMMIT for (what it has
++ * run), 0 before its first. end_stats: commit requests answered and sent, and
++ * episode messages dropped, since end().
++ */
++void rnet_rb_driver_end(RNetRbDriver *d);
++void rnet_rb_driver_end_pump(RNetRbDriver *d);
++int rnet_rb_driver_peer_ended(const RNetRbDriver *d, int slot, uint32_t *last);
++int rnet_rb_driver_peer_committed(const RNetRbDriver *d, int slot, uint32_t *tick);
++void rnet_rb_driver_end_stats(const RNetRbDriver *d, uint32_t *answered, uint32_t *asked, uint32_t *ignored);
+ 
+ /* Diagnostics. */
+ uint32_t rnet_rb_driver_sim_tick(const RNetRbDriver *d);
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -468,6 +468,12 @@
+  * Needed when one UDP commit is lost and the hash-chain frontier has only
+  * its local half. No episode or input row is changed by this request. */
+ #define RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST 6u
++/* ffcc-pc patch 0017: the match's end (rb_driver.h, rnet_rb_driver_end): "I ran
++ * my last tick and will run no more". mismatch_tick carries the sender's last
++ * tick (the one it left in), load_tick its sim; epoch_id is 0. Re-sent while
++ * the sender lingers. Additive like QUIESCE: a peer that predates it ignores an
++ * unknown op. */
++#define RNET_RB_SYNC_OP_END 7u
+ 
+ /* RB_SYNC flags (BEGIN): initiator-authoritative episode attributes the
+  * follower must adopt verbatim so both peers run the same episode shape. */
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -424,6 +424,22 @@
+     uint32_t peer_quiesce_ack_mask; /* ...and said they hold ours */
+     uint32_t drain_unopened;        /* mispredicts found while draining, not opened */
+ 
++    /* ffcc-pc patch 0017: the match's end (rnet_rb_driver_end). Each peer's
++     * END marker ("I ran my last tick and run no more") and the highest tick
++     * each peer has sent a FRAME_COMMIT for. */
++    int      ending;                /* rnet_rb_driver_end was called */
++    uint32_t end_last;              /* our last tick (the one we left in) */
++    uint32_t end_sent_ms;           /* last END marker sent; 0 = never */
++    uint32_t end_request_ms;        /* last commit request sent at the end */
++    uint32_t end_peer_mask;         /* peers whose END marker is held */
++    uint32_t end_peer_last[RB_MAX_SLOTS];
++    uint32_t end_ignored;           /* other episode wire read at the end, dropped */
++    uint32_t end_answered;          /* commit requests answered at the end */
++    uint32_t end_asked;             /* commit requests we sent at the end */
++    uint32_t end_answer_tick, end_answer_ms;   /* the last request answered at the end */
++    uint32_t peer_commit_seen;      /* bit i = a commit of seat i is in */
++    uint32_t peer_commit_max[RB_MAX_SLOTS];
++
+     int      rollback_flag;      /* the scheduler bridge's live "rollback" */
+ };
+ 
+@@ -3407,6 +3423,95 @@
+     d->answered_mask |= bit;
+ }
+ 
++/* ── the match's end (ffcc-pc patch 0017) ────────────────────────────── */
++
++/*
++ * A host that leaves a match at a planned common end (every seat stops at the
++ * same tick) used to decide "the others are there too" from what it could see
++ * of them: their input tips. A tip is what a seat has SAMPLED, not what it has
++ * run: a seat can seal its last rows and then stall before running its last
++ * ticks, and a host that leaves then (its BYE) stops that seat's session while
++ * it still plays. Two things say more:
++ *   - the END marker (RNET_RB_SYNC_OP_END): "I ran my last tick and will run no
++ *     more", re-sent every RB_END_RESEND_MS while the sender lingers; a host
++ *     that holds every peer's marker knows nobody still plays;
++ *   - each peer's highest FRAME_COMMIT (what it has RUN), for the host's log.
++ * While it lingers a host runs no tick, so poll_admit is not called and the
++ * wire it drains (commits, commit requests) would wait unread: end_pump reads
++ * the commits into the chains (the watermark can still reach the end) and
++ * answers the peers' commit requests, asks for a commit of theirs that was lost
++ * (two seats too: at the end no later tick ages the gap out of the ring, which
++ * is how two seats otherwise get past a lost commit), and drops any other
++ * episode wire unread (counted: a host that runs no more ticks cannot follow an
++ * episode). Additive like QUIESCE: a peer that predates the marker ignores it.
++ */
++#define RB_END_RESEND_MS 50u
++/* a lost commit asked for again at most this often (a peer asleep reads every request at once on waking, and
++ * answers each: measured, 402 requests over a 25 s stall at 50 ms), and the same tick answered at most this often */
++#define RB_END_REQUEST_MS 250u
++#define RB_END_ANSWER_MS 100u
++
++static void rb_note_peer_commit(RNetRbDriver *d, int slot, uint32_t tick)
++{
++    if (slot < 0 || slot >= RB_MAX_SLOTS)
++        return;
++    if (!(d->peer_commit_seen & (1u << slot)) || tick > d->peer_commit_max[slot])
++        d->peer_commit_max[slot] = tick;
++    d->peer_commit_seen |= 1u << slot;
++}
++
++static void rb_note_peer_end(RNetRbDriver *d, int from, uint32_t last, uint32_t sim)
++{
++    uint32_t bit = rb_from_bit(d, from);
++    int slot;
++    if (!bit)
++        return;
++    slot = rb_bit_slot(bit);
++    if (!(d->end_peer_mask & bit))
++        rb_log(d, "RB end: seat %d ran its last tick (%u; its sim=%u, ours=%u)%s\n", slot,
++               (unsigned)last, (unsigned)sim, (unsigned)d->sim, d->ending ? "" : " -- we still play");
++    d->end_peer_mask |= bit;
++    d->end_peer_last[slot] = last;
++}
++
++static void rb_end_send(RNetRbDriver *d)
++{
++    RNetSession *s = rb_session(d);
++    uint32_t now = rb_now(d);
++    if (!s || rb_is_observer(d))
++        return;
++    if (d->end_sent_ms && (uint32_t)(now - d->end_sent_ms) < RB_END_RESEND_MS)
++        return;
++    rnet_session_send_rb_sync(s, 0u, d->end_last, d->sim, 0u, (rnet_u8)rb_local_slot(d),
++                              RNET_RB_SYNC_OP_END, 0u);
++    d->end_sent_ms = now ? now : 1u;
++}
++
++static void rb_answer_commit_request(RNetRbDriver *d, int from, rnet_u8 slot, uint32_t tick)
++{
++    RNetSession *s = rb_session(d);
++    if (s && (int)slot == rb_local_slot(d) && rb_from_bit(d, from)) {
++        uint32_t mask = rb_expect_mask(d);
++        uint32_t digest;
++        if (mask && tick < d->sim) {
++            int first = rb_bit_slot(mask & (~mask + 1u));
++            if (d->ending) {   /* at the end: the same tick once per RB_END_ANSWER_MS (a woken peer's backlog) */
++                uint32_t now = rb_now(d);
++                if (d->end_answer_ms && d->end_answer_tick == tick &&
++                    (uint32_t)(now - d->end_answer_ms) < RB_END_ANSWER_MS)
++                    return;
++                d->end_answer_tick = tick;
++                d->end_answer_ms = now ? now : 1u;
++            }
++            if (rnet_hc_local_digest(&d->hc[first], tick, &digest)) {
++                rnet_session_send_rb_frame_commit(s, tick, digest);
++                if (d->ending)
++                    d->end_answered++;
++            }
++        }
++    }
++}
++
+ static void rb_drain_wire(RNetRbDriver *d)
+ {
+     RNetSession *s = rb_session(d);
+@@ -3420,15 +3525,7 @@
+         int from = rnet_session_rb_last_take_from(s);
+         switch (op) {
+         case RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST:
+-            if ((int)slot == rb_local_slot(d) && rb_from_bit(d, from)) {
+-                uint32_t mask = rb_expect_mask(d);
+-                uint32_t digest;
+-                if (mask && a < d->sim) {
+-                    int first = rb_bit_slot(mask & (~mask + 1u));
+-                    if (rnet_hc_local_digest(&d->hc[first], a, &digest))
+-                        rnet_session_send_rb_frame_commit(s, a, digest);
+-                }
+-            }
++            rb_answer_commit_request(d, from, slot, a);
+             break;
+         case RNET_RB_SYNC_OP_BEGIN:
+             if (rb_is_observer(d)) {
+@@ -3742,6 +3839,9 @@
+             }
+             break;
+         }
++        case RNET_RB_SYNC_OP_END:   /* ffcc-pc patch 0017 */
++            rb_note_peer_end(d, from, a, b);
++            break;
+         default:
+             break;
+         }
+@@ -3790,8 +3890,10 @@
+      * that peer whatever the header says, exactly as before. */
+     while (rnet_session_take_rb_frame_commit(s, &a, &b)) {
+         uint32_t bit = rb_from_bit(d, rnet_session_rb_last_take_from(s));
+-        if (bit)
++        if (bit) {
+             rnet_hc_note_peer(&d->hc[rb_bit_slot(bit)], a, b);
++            rb_note_peer_commit(d, rb_bit_slot(bit), a);   /* ffcc-pc patch 0017 */
++        }
+     }
+ }
+ 
+@@ -4905,6 +5007,103 @@
+ uint32_t rnet_rb_driver_desync_count(const RNetRbDriver *d) { return d ? d->desync_count : 0u; }
+ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d) { return d ? d->rtt_ema_ms : 0u; }
+ 
++/* ffcc-pc patch 0017: the match's end (see rb_note_peer_end above). */
++void rnet_rb_driver_end(RNetRbDriver *d)
++{
++    if (!d || !d->started || d->ending)
++        return;
++    d->ending = 1;
++    d->end_last = d->sim;
++    rb_log(d, "RB end: our last tick %u -- telling every peer, answering their commit requests "
++              "(ffcc-pc patch 0017)\n", (unsigned)d->end_last);
++    rb_end_send(d);
++}
++
++void rnet_rb_driver_end_pump(RNetRbDriver *d)
++{
++    RNetSession *s;
++    rnet_u32 epoch, a, b, c;
++    rnet_u8 slot, op, flags;
++    uint32_t mask, now;
++    int i, sent = 0;
++    if (!d || !d->started || !d->ending)
++        return;
++    s = rb_session(d);
++    if (!s)
++        return;
++    while (rnet_session_take_rb_sync(s, &epoch, &a, &b, &c, &slot, &op, &flags)) {
++        int from = rnet_session_rb_last_take_from(s);
++        if (op == RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST)
++            rb_answer_commit_request(d, from, slot, a);
++        else if (op == RNET_RB_SYNC_OP_END)
++            rb_note_peer_end(d, from, a, b);
++        else
++            d->end_ignored++;
++    }
++    while (rnet_session_take_rb_frame_commit(s, &a, &b)) {
++        uint32_t bit = rb_from_bit(d, rnet_session_rb_last_take_from(s));
++        if (bit) {
++            rnet_hc_note_peer(&d->hc[rb_bit_slot(bit)], a, b);
++            rb_note_peer_commit(d, rb_bit_slot(bit), a);
++        }
++    }
++    if (d->rb)
++        rnet_rb_set_peer_convergence(d->rb, rb_hc_resolved(d));
++    /* A commit of a peer's that was lost: ask for it, once the peer is past
++     * that tick (two seats too: at the end no later tick ages the gap out). */
++    now = rb_now(d);
++    mask = rb_expect_mask(d);
++    if (!rb_is_observer(d) && (uint32_t)(now - d->end_request_ms) >= RB_END_REQUEST_MS) {
++        for (i = 0; i < RB_MAX_SLOTS; ++i) {
++            uint32_t next;
++            if (!(mask & (1u << i)))
++                continue;
++            next = d->hc[i].resolved_valid ? d->hc[i].resolved_through + 1u : 0u;
++            if (next >= d->sim || !rnet_hc_local_digest(&d->hc[i], next, NULL) ||
++                rnet_hc_peer_digest(&d->hc[i], next, NULL))
++                continue;
++            if (!(d->end_peer_mask & (1u << i)) &&
++                !((d->peer_commit_seen & (1u << i)) && d->peer_commit_max[i] > next))
++                continue;   /* the peer has not run that tick yet: nothing is lost */
++            rnet_session_send_rb_sync(s, 0u, next, 0u, 0u, (rnet_u8)i,
++                                      RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST, 0u);
++            d->end_asked++;
++            sent = 1;
++        }
++        if (sent)
++            d->end_request_ms = now ? now : 1u;
++    }
++    rb_end_send(d);
++}
++
++int rnet_rb_driver_peer_ended(const RNetRbDriver *d, int slot, uint32_t *last)
++{
++    if (!d || slot < 0 || slot >= RB_MAX_SLOTS || !(d->end_peer_mask & (1u << slot)))
++        return 0;
++    if (last)
++        *last = d->end_peer_last[slot];
++    return 1;
++}
++
++int rnet_rb_driver_peer_committed(const RNetRbDriver *d, int slot, uint32_t *tick)
++{
++    if (!d || slot < 0 || slot >= RB_MAX_SLOTS || !(d->peer_commit_seen & (1u << slot)))
++        return 0;
++    if (tick)
++        *tick = d->peer_commit_max[slot];
++    return 1;
++}
++
++void rnet_rb_driver_end_stats(const RNetRbDriver *d, uint32_t *answered, uint32_t *asked, uint32_t *ignored)
++{
++    if (answered)
++        *answered = d ? d->end_answered : 0u;
++    if (asked)
++        *asked = d ? d->end_asked : 0u;
++    if (ignored)
++        *ignored = d ? d->end_ignored : 0u;
++}
++
+ uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d)
+ {
+     uint32_t through, t;

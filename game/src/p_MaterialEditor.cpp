@@ -1,0 +1,574 @@
+#include "ffcc/math.h"
+#include "ffcc/p_MaterialEditor.h"
+#include "ffcc/p_usb.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/zlist.h"
+#include <Dolphin/mtx.h>
+#include <Dolphin/gx.h>
+#include <dolphin/os/OSCache.h>
+#include <string.h>
+
+CMaterialEditorPcs MaterialEditorPcs;
+
+CProcessCallbackTable CMaterialEditorPcs::m_table = {
+    "CMaterialEditorPcs(VIEWER)",
+    static_cast<CProcessCallback>(&CMaterialEditorPcs::createViewer),
+    static_cast<CProcessCallback>(&CMaterialEditorPcs::destroyViewer),
+    {
+        {static_cast<CProcessCallback>(&CMaterialEditorPcs::calcViewer), 0x20, 0},
+        {static_cast<CProcessCallback>(&CMaterialEditorPcs::drawViewer), 0x41, 1},
+    },
+};
+
+/*
+ * --INFO--
+ * PAL Address: 0x8004c3c4
+ * PAL Size: 452b
+ * EN Address: 0x8004C1B8
+ * EN Size: 452b
+ * JP Address: 0x8004BBF8
+ * JP Size: 488b
+ */
+void CMaterialEditorPcs::Init()
+{
+    m_viewerLightColors[0].r = 0x7f;
+    m_viewerLightColors[0].g = 0x7f;
+    m_viewerLightColors[0].b = 0x7f;
+    m_viewerLightColors[0].a = 0xff;
+
+    int i;
+    for (i = 0; i < 3; i++) {
+        u8 shade = (i == 0) ? 0x3f : 0;
+
+        m_viewerLightColors[i + 1].r = shade;
+        m_viewerLightColors[i + 1].g = shade;
+        m_viewerLightColors[i + 1].b = shade;
+        m_viewerLightColors[i + 1].a = 0xff;
+
+        m_viewerLightDirs[i].x = 0.0f;
+        m_viewerLightDirs[i].y = 0.0f;
+        m_viewerLightDirs[i].z = -1.0f;
+    }
+
+    m_viewerSrtPosition.x = m_viewerSrtPosition.y = m_viewerSrtPosition.z = 0.0f;
+    m_viewerSrtRotation.x = m_viewerSrtRotation.y = m_viewerSrtRotation.z = 0.0f;
+    m_viewerSrtScale.x = m_viewerSrtScale.y = m_viewerSrtScale.z = 1.0f;
+    m_rsdItem = 0;
+
+    for (i = 0; i < 0x10; i++) {
+        m_textureData[i] = 0;
+        m_tlutData[i] = 0;
+        m_texObj[i] = 0;
+        m_tlutObj0[i] = 0;
+        m_tlutObj1[i] = 0;
+        m_textureHeader[i] = 0;
+    }
+
+    m_loadedTextureCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8004c314
+ * PAL Size: 176b
+ * EN Address: 0x8004C108
+ * EN Size: 176b
+ * JP Address: 0x8004BB48
+ * JP Size: 176b
+ */
+void CMaterialEditorPcs::Quit()
+{
+    ClearTextureData();
+    if (m_rsdItem != 0) {
+        MemFree(m_rsdItem);
+    }
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004C300
+ * PAL Size: 20b
+ * EN Address: 0x8004C0F4
+ * EN Size: 20b
+ * JP Address: 0x8004BB34
+ * JP Size: 20b
+ */
+int CMaterialEditorPcs::GetTable(unsigned long index)
+{
+    return reinterpret_cast<int>(&CMaterialEditorPcs::m_table + index);
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004c234
+ * PAL Size: 204b
+ * EN Address: 0x8004C028
+ * EN Size: 204b
+ * JP Address: 0x8004BA68
+ * JP Size: 204b
+ */
+void CMaterialEditorPcs::createViewer()
+{
+    CMemory::CStage* stage = Memory.CreateStage(0x200000, "CMaterialEditorPcs", 0);
+    GXColor clear;
+
+    m_stage = stage;
+    USBPcs.IsBigAlloc(1);
+
+    clear.r = 0x40;
+    clear.g = 0x40;
+    clear.b = 0x40;
+    clear.a = 0xff;
+    GXSetCopyClear(clear, 0xffffff);
+
+    m_usbEnabled = 1;
+    m_displayTextureEnabled = 0;
+    memset(&m_usbTransform, 0, sizeof(m_usbTransform));
+
+    m_usbTransform.m_modelMatrix[0][0] = m_usbTransform.m_modelMatrix[1][1] =
+        m_usbTransform.m_modelMatrix[2][2] = m_usbTransform.m_modelMatrix[3][3] = 1.0f;
+
+    PSMTXIdentity(m_unkMatrix.value);
+    m_usbStream.CreateBuffer();
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004c138
+ * PAL Size: 252b
+ * EN Address: 0x8004BF2C
+ * EN Size: 252b
+ * JP Address: 0x8004B96C
+ * JP Size: 252b
+ */
+void CMaterialEditorPcs::destroyViewer()
+{
+    GXColor clear;
+
+    USBPcs.IsBigAlloc(0);
+
+    clear.r = 0;
+    clear.g = 0;
+    clear.b = 0;
+    clear.a = 0;
+    GXSetCopyClear(clear, 0xffffff);
+
+    m_usbStream.DeleteBuffer();
+    MemFree(m_rsdItem);
+    ClearTextureData();
+    Memory.DestroyStage(m_stage);
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004c098
+ * PAL Size: 160b
+ * EN Address: 0x8004BE8C
+ * EN Size: 160b
+ * JP Address: 0x8004B8CC
+ * JP Size: 160b
+ */
+void CMaterialEditorPcs::ClearTextureData()
+{
+    unsigned int i = 0;
+
+    m_loadedTextureCount = 0;
+
+    do {
+        MemFree(m_textureData[i]);
+        MemFree(m_tlutData[i]);
+        MemFree(m_texObj[i]);
+        MemFree(m_tlutObj0[i]);
+        MemFree(m_tlutObj1[i]);
+        MemFree(m_textureHeader[i]);
+        i += 1;
+    } while (i < 0x10);
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004BEC8
+ * PAL Size: 464b
+ * EN Address: 0x8004BCBC
+ * EN Size: 464b
+ * JP Address: 0x8004B6FC
+ * JP Size: 464b
+ */
+void CMaterialEditorPcs::calcViewer()
+{
+    Mtx cameraMatrix;
+    SRT srt;
+    Mtx flipMatrix;
+
+    USBPcs.mccReadData();
+
+    int usbDone = m_usbStream.IsUSBStreamDataDone();
+    if (usbDone != 0) {
+        SetUSBData();
+        m_usbStream.SetUSBStreamDataDone();
+    }
+
+    srt.Identity();
+    srt.m_position.x = m_usbTransform.m_cameraPosition.x;
+    srt.m_position.y = m_usbTransform.m_cameraPosition.y;
+    srt.m_position.z = -m_usbTransform.m_cameraPosition.z;
+    CameraPcs.SetViewerSRT(&srt);
+
+    CameraPcs.GetViewMatrix(cameraMatrix);
+
+    m_unkMatrix.value[0][0] = m_usbTransform.m_viewMatrix[0][0];
+    m_unkMatrix.value[0][1] = m_usbTransform.m_viewMatrix[0][1];
+    m_unkMatrix.value[0][2] = m_usbTransform.m_viewMatrix[0][2];
+    m_unkMatrix.value[0][3] = m_usbTransform.m_viewMatrix[0][3];
+    m_unkMatrix.value[1][0] = m_usbTransform.m_viewMatrix[1][0];
+    m_unkMatrix.value[1][1] = m_usbTransform.m_viewMatrix[1][1];
+    m_unkMatrix.value[1][2] = m_usbTransform.m_viewMatrix[1][2];
+    m_unkMatrix.value[1][3] = m_usbTransform.m_viewMatrix[1][3];
+    m_unkMatrix.value[2][0] = m_usbTransform.m_viewMatrix[2][0];
+    m_unkMatrix.value[2][1] = m_usbTransform.m_viewMatrix[2][1];
+    m_unkMatrix.value[2][2] = m_usbTransform.m_viewMatrix[2][2];
+    m_unkMatrix.value[2][3] = m_usbTransform.m_viewMatrix[2][3];
+
+    PSMTXTranspose(m_unkMatrix.value, m_unkMatrix.value);
+
+    m_unkMatrix.value[0][1] = -m_unkMatrix.value[0][1];
+    m_unkMatrix.value[1][1] = -m_unkMatrix.value[1][1];
+    m_unkMatrix.value[2][1] = -m_unkMatrix.value[2][1];
+    m_unkMatrix.value[2][0] = -m_unkMatrix.value[2][0];
+    m_unkMatrix.value[2][1] = -m_unkMatrix.value[2][1];
+    m_unkMatrix.value[2][2] = -m_unkMatrix.value[2][2];
+
+    PSMTXIdentity(flipMatrix);
+    flipMatrix[1][1] = -1.0f;
+    PSMTXConcat(m_unkMatrix.value, flipMatrix, m_unkMatrix.value);
+
+    PSMTXIdentity(flipMatrix);
+    flipMatrix[2][2] = -1.0f;
+    PSMTXConcat(m_unkMatrix.value, flipMatrix, m_unkMatrix.value);
+
+    PSMTXConcat(cameraMatrix, m_unkMatrix.value, cameraMatrix);
+    GXLoadPosMtxImm(cameraMatrix, 0);
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004b2cc
+ * PAL Size: 3068b
+ * EN Address: 0x8004B0C0
+ * EN Size: 3068b
+ * JP Address: 0x8004AAE4
+ * JP Size: 3096b
+ */
+void CMaterialEditorPcs::drawViewer()
+{
+    static char* pFan = "|/-\\";
+    static int alive = 0;
+    alive++;
+    char fan = pFan[(alive >> 4) % 4];
+    Graphic.Printf("MaterialEditor [%c]", (int)fan);
+
+    if (m_displayTextureEnabled != 0) {
+        return;
+    }
+
+    GXColor tevReg2Color;
+    GXColor tevReg1Color;
+    ZLIST* zlist = &m_zlist1;
+    _ZLISTITEM* it = zlist->m_root.m_previous;
+    while (it != 0) {
+        RSDLISTITEM* listItem = reinterpret_cast<RSDLISTITEM*>(zlist->GetDataNext(&it));
+        RSDITEM* model = listItem->rsdItem;
+
+        GXSetArray(GX_VA_POS, model->m_positions, 0xC);
+        GXSetArray(GX_VA_NRM, model->m_normals, 0xC);
+        GXSetNumChans(1);
+        GXClearVtxDesc();
+        GXSetChanCtrl(GX_COLOR0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+        GXSetChanCtrl(GX_ALPHA0, GX_FALSE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+        GXSetNumTevStages(1);
+        _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+        _GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+        GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+
+        GXColor ambColor = {0xFF, 0xFF, 0xFF, 0xFF};
+        GXColor matColor = ambColor;
+        GXSetChanAmbColor(GX_COLOR0, ambColor);
+        GXSetChanMatColor(GX_COLOR0, matColor);
+
+        GXSetVtxDesc(GX_VA_POS, GX_INDEX16);
+        GXSetVtxDesc(GX_VA_NRM, GX_INDEX16);
+        GXSetVtxDesc(GX_VA_CLR0, GX_INDEX8);
+        GXSetVtxDesc(GX_VA_TEX0, GX_INDEX16);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_NRM, GX_NRM_XYZ, GX_F32, 0);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+        GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_F32, 0);
+        GXSetNumTexGens(1);
+        GXSetNumTevStages(1);
+        GXSetTexCoordGen2(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_FALSE, GX_PTIDENTITY);
+        _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+
+        for (int pass = 0; pass < 2; pass++) {
+            for (u32 polyIndex = 0; polyIndex < model->countC; polyIndex++) {
+                if ((model->m_polygons[polyIndex].flags & 0x200) != 0) {
+                    GXSetCullMode(GX_CULL_NONE);
+                } else {
+                    GXSetCullMode(GX_CULL_BACK);
+                }
+
+                if (pass == 1) {
+                    if ((model->m_polygons[polyIndex].flags & 0x400) == 0) {
+                        continue;
+                    }
+
+                    u16 blendMode = model->m_polygons[polyIndex].blendMode;
+                    int srcFactor = 1;
+                    int dstFactor = 1;
+                    int blend = 1;
+                    int src = blendMode & 3;
+                    int dst = (blendMode >> 2) & 3;
+
+                    if ((src == 0) && (dst == 0)) {
+                        srcFactor = 4;
+                        dstFactor = 5;
+                    } else if ((src == 0) && (dst == 2)) {
+                        srcFactor = 4;
+                        dstFactor = 1;
+                    } else if ((src == 2) && (dst == 0)) {
+                        blend = 3;
+                        srcFactor = 1;
+                        dstFactor = 1;
+                    }
+
+                    GXSetZCompLoc(GX_FALSE);
+                    _GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+                    _GXSetBlendMode(static_cast<_GXBlendMode>(blend), static_cast<_GXBlendFactor>(srcFactor),
+                                    static_cast<_GXBlendFactor>(dstFactor), GX_LO_COPY);
+                    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+                    GXSetCullMode(GX_CULL_NONE);
+                } else if (pass == 0) {
+                    if ((model->m_polygons[polyIndex].flags & 0x400) != 0) {
+                        continue;
+                    }
+
+                    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+                    _GXSetBlendMode(GX_BM_NONE, GX_BL_ZERO, GX_BL_ZERO, GX_LO_OR);
+                }
+
+                int primitiveType = model->m_polygons[polyIndex].flags & 0xf;
+                int vertexCount = 3;
+                switch (static_cast<unsigned char>(model->m_polygons[polyIndex].textureMarker)) {
+                case 'G':
+                default:
+                    break;
+                case 'H':
+                    if (static_cast<s16>(m_loadedTextureCount) > model->m_polygons[polyIndex].textureIndex) {
+                        s16* textureHeader = m_textureHeader[model->m_polygons[polyIndex].textureIndex];
+                        float scaleU = static_cast<float>(1.0 / static_cast<double>(textureHeader[2]));
+                        float scaleV = static_cast<float>(1.0 / static_cast<double>(textureHeader[3]));
+                        MaterialEditorPolygon* poly = &model->m_polygons[polyIndex];
+                        s16 u = poly->u0;
+
+                        if (u < 0) {
+                            poly->texCoord[0][0] = (scaleU * static_cast<float>(u)) + 1.0f;
+                        } else {
+                            poly->texCoord[0][0] = scaleU * static_cast<float>(u);
+                        }
+                        poly = &model->m_polygons[polyIndex];
+                        u = poly->u1;
+                        if (u < 0) {
+                            poly->texCoord[1][0] = (scaleU * static_cast<float>(u)) + 1.0f;
+                        } else {
+                            poly->texCoord[1][0] = scaleU * static_cast<float>(u);
+                        }
+                        poly = &model->m_polygons[polyIndex];
+                        u = poly->u2;
+                        if (u < 0) {
+                            poly->texCoord[2][0] = (scaleU * static_cast<float>(u)) + 1.0f;
+                        } else {
+                            poly->texCoord[2][0] = scaleU * static_cast<float>(u);
+                        }
+                        poly = &model->m_polygons[polyIndex];
+                        u = poly->u3;
+                        if (u < 0) {
+                            poly->texCoord[3][0] = (scaleU * static_cast<float>(u)) + 1.0f;
+                        } else {
+                            poly->texCoord[3][0] = scaleU * static_cast<float>(u);
+                        }
+
+                        int v;
+                        v = model->m_polygons[polyIndex].v0;
+                        if (v < 0) {
+                            model->m_polygons[polyIndex].v0 = v * -1U;
+                        }
+                        v = model->m_polygons[polyIndex].v1;
+                        if (v < 0) {
+                            model->m_polygons[polyIndex].v1 = v * -1U;
+                        }
+                        v = model->m_polygons[polyIndex].v2;
+                        if (v < 0) {
+                            model->m_polygons[polyIndex].v2 = v * -1U;
+                        }
+                        v = model->m_polygons[polyIndex].v3;
+                        if (v < 0) {
+                            model->m_polygons[polyIndex].v3 = v * -1U;
+                        }
+
+                        poly = &model->m_polygons[polyIndex];
+                        poly->texCoord[0][1] = -(scaleV * static_cast<float>(poly->v0) - 1.0f);
+                        poly = &model->m_polygons[polyIndex];
+                        poly->texCoord[1][1] = -(scaleV * static_cast<float>(poly->v1) - 1.0f);
+                        poly = &model->m_polygons[polyIndex];
+                        poly->texCoord[2][1] = -(scaleV * static_cast<float>(poly->v2) - 1.0f);
+                        poly = &model->m_polygons[polyIndex];
+                        poly->texCoord[3][1] = -(scaleV * static_cast<float>(poly->v3) - 1.0f);
+                        DCStoreRange(&model->m_polygons[polyIndex], sizeof(MaterialEditorPolygon));
+
+                        if (textureHeader[1] == 0x20) {
+                            GXSetNumTevStages(1);
+                            GXSetNumTexGens(1);
+                            GXLoadTexObj(m_texObj[model->m_polygons[polyIndex].textureIndex], static_cast<_GXTexMapID>(model->m_polygons[polyIndex].textureIndex));
+                            _GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
+                            _GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+                            _GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA, GX_CA_ZERO);
+                            _GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_2, GX_TRUE, GX_TEVPREV);
+                        }
+
+                        if ((textureHeader[1] == 4) || (textureHeader[1] == 8)) {
+                            GXSetNumTevStages(3);
+                            GXSetNumTexGens(1);
+
+                            tevReg1Color.r = 0xff;
+                            tevReg1Color.g = 0xff;
+                            tevReg1Color.b = 0;
+                            tevReg1Color.a = 0;
+                            tevReg2Color.r = 0;
+                            tevReg2Color.g = 0;
+                            tevReg2Color.b = 0xff;
+                            tevReg2Color.a = 0xff;
+
+                            GXSetTevColor(GX_TEVREG1, tevReg1Color);
+                            GXSetTevColor(GX_TEVREG2, tevReg2Color);
+                            GXSetTexCoordGen2(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_FALSE, GX_PTIDENTITY);
+                            _GXSetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_ALPHA, GX_CH_ALPHA, GX_CH_ALPHA);
+                            _GXSetTevSwapModeTable(GX_TEV_SWAP2, GX_CH_BLUE, GX_CH_BLUE, GX_CH_BLUE, GX_CH_ALPHA);
+                            GXSetTevDirect(GX_TEVSTAGE0);
+                            _GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_C1, GX_CC_ZERO);
+                            _GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_FALSE, GX_TEVPREV);
+                            _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP1);
+                            _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+                            GXSetTevDirect(GX_TEVSTAGE1);
+                            _GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_TEXC, GX_CC_C2, GX_CC_CPREV);
+                            _GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO);
+                            _GXSetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+                            _GXSetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+                            _GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP2);
+                            _GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP1, GX_COLOR_NULL);
+                            GXSetTevDirect(GX_TEVSTAGE2);
+                            _GXSetTevColorIn(GX_TEVSTAGE2, GX_CC_ZERO, GX_CC_CPREV, GX_CC_RASC, GX_CC_ZERO);
+                            _GXSetTevAlphaIn(GX_TEVSTAGE2, GX_CA_ZERO, GX_CA_APREV, GX_CA_RASA, GX_CA_ZERO);
+                            _GXSetTevColorOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_2, GX_TRUE, GX_TEVPREV);
+                            _GXSetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_4, GX_TRUE, GX_TEVPREV);
+                            _GXSetTevSwapMode(GX_TEVSTAGE2, GX_TEV_SWAP0, GX_TEV_SWAP0);
+                            _GXSetTevOrder(GX_TEVSTAGE2, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+                            GXInitTexObjTlut(m_texObj[model->m_polygons[polyIndex].textureIndex], 0);
+                            GXLoadTexObj(m_texObj[model->m_polygons[polyIndex].textureIndex], GX_TEXMAP0);
+                            GXInitTexObjTlut(m_texObj[model->m_polygons[polyIndex].textureIndex], 1);
+                            GXLoadTexObj(m_texObj[model->m_polygons[polyIndex].textureIndex], GX_TEXMAP1);
+                            GXLoadTlut(m_tlutObj0[model->m_polygons[polyIndex].textureIndex], 0);
+                            GXLoadTlut(m_tlutObj1[model->m_polygons[polyIndex].textureIndex], 1);
+                        }
+                    }
+                }
+
+                GXSetVtxDesc(GX_VA_NRM, GX_INDEX16);
+                GXSetVtxDesc(GX_VA_TEX0, GX_INDEX16);
+                GXSetArray(GX_VA_CLR0, model->m_polygons[polyIndex]._30, 4);
+                GXSetArray(GX_VA_TEX0, model->m_polygons[polyIndex].texCoord, 8);
+
+                u32 posIndex[4];
+                u32 clrIndex[4];
+                posIndex[0] = model->m_polygons[polyIndex].index0;
+                posIndex[1] = model->m_polygons[polyIndex].index1;
+                posIndex[2] = model->m_polygons[polyIndex].index2;
+                clrIndex[0] = 0;
+                clrIndex[1] = 1;
+                clrIndex[2] = 2;
+
+                if (primitiveType == 0) {
+                    GXBegin(GX_TRIANGLES, GX_VTXFMT0, 3);
+                }
+                if (primitiveType == 1) {
+                    GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+                    vertexCount = 4;
+                    posIndex[2] = model->m_polygons[polyIndex].index3;
+                    posIndex[3] = model->m_polygons[polyIndex].index2;
+                    clrIndex[2] = 3;
+                    clrIndex[3] = 2;
+                }
+
+                u32 colorIndex;
+                u8 i = 0;
+                while (i < vertexCount) {
+#if TARGET_PC
+                    // d: Aurora has no write-gather pipe at 0xCC008000; the indices as GX
+                    // vertex calls, same order and widths (POS, NRM index16; CLR0 index8; TEX0
+                    // index16: the descriptor set above).
+                    GXPosition1x16(static_cast<u16>(posIndex[i]));
+                    GXNormal1x16(static_cast<u16>(posIndex[i]));
+                    colorIndex = clrIndex[i];
+                    i++;
+                    GXColor1x8(static_cast<u8>(colorIndex));
+                    GXTexCoord1x16(static_cast<u16>(colorIndex));
+#else
+                    GXWGFifo.u16 = static_cast<u16>(posIndex[i]);
+                    GXWGFifo.u16 = static_cast<u16>(posIndex[i]);
+                    colorIndex = clrIndex[i];
+                    i++;
+                    GXWGFifo.u8 = static_cast<u8>(colorIndex);
+                    GXWGFifo.u16 = static_cast<u16>(colorIndex);
+#endif
+                }
+#if TARGET_PC
+                GXEnd(); // Aurora closes the draw here (empty on the console; no-op without a GXBegin)
+#endif
+            }
+        }
+    }
+}
+/*
+ * --INFO--
+ * PAL Address: 0x8004b21c
+ * PAL Size: 176b
+ * EN Address: 0x8004B010
+ * EN Size: 176b
+ * JP Address: 0x8004AA34
+ * JP Size: 176b
+ */
+void CMaterialEditorPcs::CreateBoundaryBox(Vec& minPos, Vec& maxPos, long count, const Vec* points)
+{
+    f32 maxInit = 10000.0f;
+    minPos.x = minPos.y = minPos.z = maxInit;
+    f32 minInit = -10000.0f;
+    maxPos.x = maxPos.y = maxPos.z = minInit;
+
+    for (; count > 0; count--, points++) {
+        const Vec& point = *points;
+        if (minPos.x > point.x) {
+            minPos.x = point.x;
+        }
+        if (minPos.y > point.y) {
+            minPos.y = point.y;
+        }
+        if (minPos.z > point.z) {
+            minPos.z = point.z;
+        }
+        if (maxPos.x < point.x) {
+            maxPos.x = point.x;
+        }
+        if (maxPos.y < point.y) {
+            maxPos.y = point.y;
+        }
+        if (maxPos.z < point.z) {
+            maxPos.z = point.z;
+        }
+    }
+}
+
+#pragma pool_data off

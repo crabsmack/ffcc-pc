@@ -1,0 +1,194 @@
+ffcc-pc patch 0076: a large replacement texture is uploaded over several frames
+
+Why: a published texture pack for this game holds 1,071 PNGs of up to 8192x2816 (92 MB decoded, 206 of them over 16 MB). Upstream
+bounds what a frame publishes at 12 MiB, but always lets the first texture through whole: at 1440p the pack missed 6.8 % of the
+dungeon route's frames (p95 46 ms, p99 110 ms) against none without it, with the same median (4.6 and 4.3 ms).
+
+What: process_streaming uploads a decoded replacement in rows of blocks, at most the budget per frame, and publishes it when it is
+whole; until then the original is drawn, as while it decodes. A started upload is finished before the next begins. RGBA8 textures
+uploaded this way can also be attachments, so their first partial write is cleared by the GPU. The blocking path (patch 0021) and
+thumbnails are unchanged.
+
+
+
+diff --git a/lib/gfx/texture_replacement.cpp b/lib/gfx/texture_replacement.cpp
+--- a/lib/gfx/texture_replacement.cpp
++++ b/lib/gfx/texture_replacement.cpp
+@@ -119,6 +119,11 @@
+   EntryLoadSnapshot entry;
+   std::optional<gfx::ConvertedTexture> texture;
+   bool thumbnailStored = false;
++  // ffcc-pc patch 0076: how far a full load's upload is (upload_part)
++  gfx::TextureHandle upload;
++  uint32_t uploadMip = 0;
++  uint32_t uploadRow = 0;      // in blocks
++  uint64_t uploadOffset = 0;   // in texture->data
+ };
+ 
+ struct SourceKeyHash {
+@@ -931,42 +936,13 @@
+   return s_pendingFullLoads.size();
+ }
+ 
+-uint64_t converted_upload_bytes(const gfx::ConvertedTexture& texture) noexcept {
+-  const auto info = gfx::format_info(texture.format);
+-  uint64_t total = 0;
+-  for (uint32_t mip = 0; mip < texture.mips; ++mip) {
+-    const uint64_t width = std::max(texture.width >> mip, 1u);
+-    const uint64_t height = std::max(texture.height >> mip, 1u);
+-    const uint64_t widthBlocks = (width + info.blockWidth - 1) / info.blockWidth;
+-    const uint64_t heightBlocks = (height + info.blockHeight - 1) / info.blockHeight;
+-    const uint64_t bytesPerRow = widthBlocks * info.blockSize;
+-    const uint64_t alignedBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
+-    if (heightBlocks != 0 && alignedBytesPerRow > UINT64_MAX / heightBlocks) {
+-      return UINT64_MAX;
+-    }
+-    const uint64_t mipBytes = alignedBytesPerRow * heightBlocks;
+-    if (mipBytes > UINT64_MAX - total) {
+-      return UINT64_MAX;
+-    }
+-    total += mipBytes;
+-  }
+-  return total;
+-}
+-
+-bool publish_fits_budget(uint64_t publishedCount, uint64_t publishedBytes, uint64_t nextBytes) noexcept {
+-  if (publishedCount == 0) {
+-    return true;
+-  }
+-  return nextBytes <= gx::texture::ReplacementPublishBudgetBytes &&
+-         publishedBytes <= gx::texture::ReplacementPublishBudgetBytes - nextBytes;
+-}
+-
+ std::string entry_path_for_log(const ReplacementEntry& entry) {
+   return entry.kind == EntryKind::Virtual ? entry.virtualPath : io::fs_path_to_string(entry.path);
+ }
+ 
+ gfx::TextureHandle create_converted_texture_handle(const EntryLoadSnapshot& entry,
+-                                                   const gfx::ConvertedTexture& replacement) noexcept {
++                                                   const gfx::ConvertedTexture& replacement,
++                                                   bool write = true) noexcept {
+   const auto label = entry.label.empty() ? fmt::format("TextureReplacement {}", entry.id) : entry.label;
+   const wgpu::Extent3D size{
+       .width = replacement.width,
+@@ -975,7 +951,11 @@
+   };
+   const wgpu::TextureDescriptor textureDescriptor{
+       .label = label.c_str(),
+-      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
++      // ffcc-pc patch 0076: a level written in parts is cleared first; one that can be an attachment is cleared by
++      // the GPU, any other from a buffer of zeros as large as the level
++      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst |
++               (!write && replacement.format == wgpu::TextureFormat::RGBA8Unorm ? wgpu::TextureUsage::RenderAttachment
++                                                                                : wgpu::TextureUsage::None),
+       .dimension = wgpu::TextureDimension::e2D,
+       .size = size,
+       .format = replacement.format,
+@@ -994,8 +974,59 @@
+   auto handle = std::make_shared<gfx::TextureRef>(std::move(texture), std::move(textureView), wgpu::TextureView{}, size,
+                                                   replacement.format, replacement.mips, gfx::InvalidTextureFormat);
+   handle->isReplacement = true;
+-  aurora::gfx::write_texture(*handle, replacement.data);
++  if (write) {
++    aurora::gfx::write_texture(*handle, replacement.data);
++  }
+   return handle;
++}
++
++// ffcc-pc patch 0076: uploads the next rows of a decoded replacement, at most `budget` bytes (at least one row of
++// blocks). Returns the bytes used; the upload is complete when uploadMip reaches the texture's mips.
++uint64_t upload_part(LoadCompletion& completion, uint64_t budget) noexcept {
++  const auto& texture = *completion.texture;
++  if (!completion.upload) {
++    completion.upload = create_converted_texture_handle(completion.entry, texture, false);
++  }
++  const auto info = gfx::format_info(texture.format);
++  uint64_t used = 0;
++  while (completion.uploadMip < texture.mips) {
++    const uint32_t mip = completion.uploadMip;
++    const uint32_t widthBlocks = (std::max(texture.width >> mip, 1u) + info.blockWidth - 1) / info.blockWidth;
++    const uint32_t heightBlocks = (std::max(texture.height >> mip, 1u) + info.blockHeight - 1) / info.blockHeight;
++    const uint32_t bytesPerRow = widthBlocks * info.blockSize;
++    const uint64_t alignedBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
++    uint64_t rows = heightBlocks - completion.uploadRow;
++    const uint64_t fit = budget > used ? (budget - used) / alignedBytesPerRow : 0;
++    if (fit < rows) {
++      if (fit == 0 && used != 0) {
++        break;
++      }
++      rows = std::max<uint64_t>(fit, 1);
++    }
++    const uint64_t bytes = rows * bytesPerRow;
++    CHECK(completion.uploadOffset + bytes <= texture.data.size(), "upload_part: expected at least {} bytes, got {}",
++          completion.uploadOffset + bytes, texture.data.size());
++    gfx::queue_texture_upload_data(texture.data.data() + completion.uploadOffset, bytesPerRow,
++                                   static_cast<uint32_t>(rows),
++                                   wgpu::TexelCopyTextureInfo{
++                                       .texture = completion.upload->texture,
++                                       .mipLevel = mip,
++                                       .origin = {.x = 0, .y = completion.uploadRow * info.blockHeight, .z = 0},
++                                   },
++                                   wgpu::Extent3D{
++                                       .width = widthBlocks * info.blockWidth,
++                                       .height = static_cast<uint32_t>(rows) * info.blockHeight,
++                                       .depthOrArrayLayers = 1,
++                                   });
++    completion.uploadOffset += bytes;
++    used += rows * alignedBytesPerRow;
++    completion.uploadRow += static_cast<uint32_t>(rows);
++    if (completion.uploadRow == heightBlocks) {
++      completion.uploadRow = 0;
++      ++completion.uploadMip;
++    }
++  }
++  return used;
+ }
+ 
+ gfx::TextureHandle create_raw_texture_handle(const ReplacementEntry& entry) noexcept {
+@@ -1770,8 +1801,13 @@
+       const auto it = s_pendingFullLoads.find(id);
+       return it == s_pendingFullLoads.end() ? 0 : it->second;
+     };
+-    std::stable_sort(s_readyPublishes.begin(), s_readyPublishes.end(),
+-                     [&](const auto& lhs, const auto& rhs) { return priority(lhs.entry.id) > priority(rhs.entry.id); });
++    // ffcc-pc patch 0076: a started upload is finished before the next begins
++    std::stable_sort(s_readyPublishes.begin(), s_readyPublishes.end(), [&](const auto& lhs, const auto& rhs) {
++      if (static_cast<bool>(lhs.upload) != static_cast<bool>(rhs.upload)) {
++        return static_cast<bool>(lhs.upload);
++      }
++      return priority(lhs.entry.id) > priority(rhs.entry.id);
++    });
+   }
+ 
+   StreamingStats stats;
+@@ -1791,13 +1827,18 @@
+       continue;
+     }
+ 
+-    const uint64_t bytes = converted_upload_bytes(*completion.texture);
+-    if (!publish_fits_budget(stats.publishes, stats.publishBytes, bytes)) {
++    // ffcc-pc patch 0076: a replacement larger than a frame's budget goes up over several frames; the original
++    // is drawn until it is whole
++    if (stats.publishBytes >= gx::texture::ReplacementPublishBudgetBytes) {
+       deferred.push_back(std::move(completion));
+       continue;
+     }
+-
+-    auto handle = create_converted_texture_handle(completion.entry, *completion.texture);
++    stats.publishBytes += upload_part(completion, gx::texture::ReplacementPublishBudgetBytes - stats.publishBytes);
++    if (completion.uploadMip < completion.texture->mips) {
++      deferred.push_back(std::move(completion));
++      continue;
++    }
++    auto handle = std::move(completion.upload);
+     bool published = false;
+     {
+       std::lock_guard lock{s_registryMutex};
+@@ -1816,7 +1857,6 @@
+     gx::texture::invalidate_replacement(completion.entry.id);
+     gx::texture::invalidate_bindings();
+     ++stats.publishes;
+-    stats.publishBytes += bytes;
+   }
+   s_readyPublishes = std::move(deferred);
+   stats.pendingLoads = pending_full_load_count();

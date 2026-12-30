@@ -1,0 +1,321 @@
+ffcc-pc patch 0030: the input delay follows the link's measured round trip
+
+Why (ffcc-pc, 2026-12-25): every session's delay went from the 2 it asked for to at least 5 frames within
+seconds, even between two copies on one PC, and a peer that ran slowly raised it further (16, about 270 ms, in one replay):
+late rows count as misses whether the link or the peer's computer is late, and more delay can't make a slow peer faster.
+Nothing knew the link's length: the driver's estimate times one POST against the other's, which cross (29 ms read on a
+200 ms link), so a first version bounded by it held a 200 ms session at 4 frames and about two thirds of full speed.
+
+What: each seat probes the link every 250 ms (RNET_PKT_LINK_PROBE, answered at once by every seat) and keeps the lowest
+recent round trip of each (rnet_session_link_rtt_ms). The link needs its one-way time in ticks plus 2, and at least 3
+(RBE_RB_DELAY_FLOOR): the host goes there at its first look, never below it, and never more than 2 above it. Until a
+round trip is known, 3 to 16. RBE_RB_DELAY_CAP=0 with RBE_RB_DELAY_FLOOR=5: the old rule, the control.
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -614,6 +614,10 @@ typedef struct RNetObsRowStats
+     rnet_u32 rows_unavailable;   /* requests whose first row it didn't hold (not yet played, or gone from its ring) */
+ } RNetObsRowStats;
+ void rnet_session_observer_rows(const RNetSession *s, RNetObsRowStats *out);
++/* ffcc-pc patch 0030: the link's round trip in ms (0: not measured yet), from probes every 250 ms: per seat the lowest
++ * recent answer (forgotten by an eighth an answer), so a seat busy with a frame doesn't count as a long link. The
++ * longest of them; the hub's host adds its two longest (a row between two guests travels both). */
++rnet_u32 rnet_session_link_rtt_ms(const RNetSession *s);
+ 
+ int rnet_session_send_rb_resolved(RNetSession *s, rnet_u32 resolved_through);
+ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through);
+diff --git a/src/protocol/rnet_protocol.c b/src/protocol/rnet_protocol.c
+--- a/src/protocol/rnet_protocol.c
++++ b/src/protocol/rnet_protocol.c
+@@ -656,6 +656,26 @@ int rnet_proto_encode_input_req(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u
+     return finish_packet(out, c, cap);
+ }
+ 
++/* ffcc-pc patch 0030 */
++int rnet_proto_encode_link_probe(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
++                                 rnet_u8 answer, rnet_u8 for_slot, rnet_u32 stamp)
++{
++    rnet_u8 *c = out;
++    if (cap < 22)
++    {
++        return -1;
++    }
++    write_u32(&c, magic);
++    write_u16(&c, RNET_PKT_LINK_PROBE);
++    write_u32(&c, session_id);
++    *c++ = local_slot;
++    *c++ = answer;
++    *c++ = for_slot;
++    *c++ = 0;
++    write_u32(&c, stamp);
++    return finish_packet(out, c, cap);
++}
++
+ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RNetDecodedPacket *out)
+ {
+     const rnet_u8 *c;
+@@ -1011,6 +1031,17 @@ int rnet_proto_decode(const rnet_u8 *data, size_t len, rnet_u32 expect_magic, RN
+         (void)*c++;
+         out->rb_resolved_through = read_u32(&c);
+         break;
++    case RNET_PKT_LINK_PROBE:   /* ffcc-pc patch 0030 */
++        if ((size_t)(end - c) != 8)
++        {
++            return -1;
++        }
++        out->local_slot = *c++;
++        out->probe_answer = *c++;
++        out->probe_for = *c++;
++        (void)*c++;
++        out->probe_stamp = read_u32(&c);
++        break;
+     case RNET_PKT_INPUT_REQ:   /* ffcc-pc patch 0028 */
+     {
+         rnet_u8 k;
+diff --git a/src/protocol/rnet_protocol.h b/src/protocol/rnet_protocol.h
+--- a/src/protocol/rnet_protocol.h
++++ b/src/protocol/rnet_protocol.h
+@@ -58,6 +58,10 @@ extern "C" {
+ #define RNET_INPUT_REQ_MAX 8u
+ #define RNET_INPUT_ANSWER_ACK 0xffffffffu
+ 
++/* ffcc-pc patch 0030: a seat asks how long the link takes (kind 0, every 250 ms, to every seat); each seat answers at
++ * once (kind 1) with the asker's slot and its stamp. Only the asker reads its own clock. */
++#define RNET_PKT_LINK_PROBE 29
++
+ #define RNET_MODSET_TEXT_MAX 1024u
+ #define RNET_MODSET_REASON_MAX 96u
+ 
+@@ -210,6 +214,9 @@ int rnet_proto_encode_input_req(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u
+                                 rnet_u16 input_epoch, rnet_u8 n, const rnet_u8 *slots, const rnet_u32 *from,
+                                 const rnet_u8 *count);
+ 
++int rnet_proto_encode_link_probe(rnet_u8 *out, size_t cap, rnet_u32 magic, rnet_u32 session_id, rnet_u8 local_slot,
++                                 rnet_u8 answer, rnet_u8 for_slot, rnet_u32 stamp);   /* ffcc-pc patch 0030 */
++
+ typedef struct RNetDecodedPacket
+ {
+     rnet_u16 type;
+@@ -280,6 +287,10 @@ typedef struct RNetDecodedPacket
+     rnet_u8 req_slot[RNET_INPUT_REQ_MAX];
+     rnet_u32 req_from[RNET_INPUT_REQ_MAX];
+     rnet_u8 req_count[RNET_INPUT_REQ_MAX];
++    /* LINK_PROBE (ffcc-pc patch 0030) */
++    rnet_u8 probe_answer;
++    rnet_u8 probe_for;
++    rnet_u32 probe_stamp;
+ } RNetDecodedPacket;
+ 
+ /* Add a generation trailer to rollback control packets. */
+diff --git a/src/sched/rnet_sched.c b/src/sched/rnet_sched.c
+--- a/src/sched/rnet_sched.c
++++ b/src/sched/rnet_sched.c
+@@ -34,7 +34,25 @@ static const char *rnet_env(const char *primary, const char *legacy)
+ 
+ /* §104/§105: auto-delay / lobby seed floors (shared with sync_delay). */
+ #define RB_FORCE_TURN_DELAY_FLOOR 6
+-#define RB_AUTO_DELAY_LOWER_FLOOR 5
++#define RB_AUTO_DELAY_LOWER_FLOOR 3   /* ffcc-pc patch 0030 (was 5) */
++#define RB_ADAPT_DELAY_MAX            16
++
++/* ffcc-pc patch 0030: the smallest delay (RBE_RB_DELAY_FLOOR), and the largest the controllers may raise it to:
++ * two more than the measured link needs (rb_delay_need). */
++static int rb_env_range(const char *name, int dflt, int lo, int hi)
++{
++    const char *e = rnet_env(name, NULL);
++    int v = (e && e[0]) ? atoi(e) : dflt;
++    return v < lo ? lo : v > hi ? hi : v;
++}
++static int rb_delay_floor(void)
++{
++    static int s_floor = -1;
++    if (s_floor < 0)
++        s_floor = rb_env_range("RBE_RB_DELAY_FLOOR", RB_AUTO_DELAY_LOWER_FLOOR, 2, RB_ADAPT_DELAY_MAX);
++    return s_floor;
++}
++static int rb_delay_cap(void);
+ 
+ /* ------------------------------------------------------------------ */
+ /* Bridge + host gates                                                 */
+@@ -84,6 +102,30 @@ static uint32_t sched_rtt_ms(void)
+     return 0u;
+ }
+ 
++/* ffcc-pc patch 0030: what the measured link needs: its one-way time in ticks, and two (0: not measured, or
++ * RBE_RB_DELAY_CAP=0: the round trip isn't used, the control) */
++static int rb_delay_need(void)
++{
++    static int s_on = -1;
++    RNetSession *s = sched_session();
++    uint32_t rtt;
++    int need;
++    if (s_on < 0)
++        s_on = rb_env_range("RBE_RB_DELAY_CAP", 1, 0, 1);
++    rtt = s_on && s ? rnet_session_link_rtt_ms(s) : 0u;
++    if (!rtt)
++        return 0;
++    need = 2 + (int)((rtt + 33u) / 34u);
++    if (need < rb_delay_floor())
++        need = rb_delay_floor();
++    return need > RB_ADAPT_DELAY_MAX ? RB_ADAPT_DELAY_MAX : need;
++}
++static int rb_delay_cap(void)
++{
++    const int need = rb_delay_need();
++    return !need || need + 2 > RB_ADAPT_DELAY_MAX ? RB_ADAPT_DELAY_MAX : need + 2;
++}
++
+ static uint8_t sched_episode_active(void)
+ {
+     return g_sb.gates.episode_active ? g_sb.gates.episode_active(g_sb.gates.ctx) : 0u;
+@@ -197,18 +239,18 @@ void rnet_sched_sync_delay_from_session(void)
+     /* §105: rollback never runs undersized D from lobby seed (session-149
+      * started D=4 → invent storm → auto-delay ratchet to 7). Floor matches
+      * auto-delay lower bound; Force-TURN keeps its higher floor via adapt. */
+-    if (d >= 2u && d < (rnet_u8)RB_AUTO_DELAY_LOWER_FLOOR &&
++    if (d >= 2u && d < (rnet_u8)rb_delay_floor() &&
+         rnet_sched_rollback_active() && rnet_sched_real_delay_enabled()) {
+         static int s_floor_log;
+         if (!s_floor_log) {
+             fprintf(stderr,
+                     "rbe: delay floor %u → %u (rollback min D; "
+                     "lobby seed was undersized)\n",
+-                    (unsigned)d, (unsigned)RB_AUTO_DELAY_LOWER_FLOOR);
++                    (unsigned)d, (unsigned)rb_delay_floor());
+             fflush(stderr);
+             s_floor_log = 1;
+         }
+-        d = (rnet_u8)RB_AUTO_DELAY_LOWER_FLOOR;
++        d = (rnet_u8)rb_delay_floor();
+     }
+     if (d >= 2u && (int)d != *g_sb.input_delay) {
+         fprintf(stderr, "rbe: delay committed %d → %u (session)\n",
+@@ -1311,14 +1353,14 @@ static void np_adapt_delay_on_pcap_enter(uint32_t now)
+     if (g_adapt_last_bump_ms != 0u &&
+         (uint32_t)(now - g_adapt_last_bump_ms) < RB_ADAPT_COOLDOWN_MS)
+         return;
+-    if (sched_delay() >= RB_ADAPT_DELAY_MAX)
++    if (sched_delay() >= rb_delay_cap())
+         return;
+ 
+     {
+         int old_d = sched_delay();
+         int new_d = old_d + 1;
+-        if (new_d > RB_ADAPT_DELAY_MAX)
+-            new_d = RB_ADAPT_DELAY_MAX;
++        if (new_d > rb_delay_cap())
++            new_d = rb_delay_cap();
+         if (rnet_session_request_delay_change(s, (rnet_u8)new_d)) {
+             g_adapt_last_bump_ms = now ? now : 1u;
+             g_pcap_freeze_enters_window = 0u;
+@@ -1486,14 +1528,16 @@ static void np_auto_delay_tick(uint32_t now)
+         target = d;
+     }
+     {
+-        int floor_d = RB_AUTO_DELAY_LOWER_FLOOR;
++        int floor_d = rb_delay_need();
++        if (!floor_d)
++            floor_d = rb_delay_floor();
+         if (g_sb.force_turn)
+             floor_d = RB_FORCE_TURN_DELAY_FLOOR;
+         if (target < floor_d)
+             target = floor_d;
+     }
+-    if (target > RB_ADAPT_DELAY_MAX)
+-        target = RB_ADAPT_DELAY_MAX;
++    if (target > rb_delay_cap())
++        target = d > rb_delay_cap() ? d - 1 : rb_delay_cap();
+ 
+     if (target == d) {
+         s_agree_streak = 0u;
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -344,6 +344,8 @@ struct RNetSession
+     } obs_plant[4];
+     int obs_plant_n;
+     RNetObsRowStats obs;
++    rnet_u64 probe_last_ms;    /* ffcc-pc patch 0030 (rnet_session_link_rtt_ms) */
++    rnet_u32 link_low_ms[RNET_MAX_SLOTS];
+     int rb_ctrl_cap;           /* the episode-control queues' capacity (RNET_RB_CTRL_QUEUE, or the env's lower) */
+     /* ffcc-pc patch 0024: the queues' counters (rnet_session_rb_ctrl_stats): datagrams queued and refused by kind
+      * (RNET_RB_CTRL_SYNC.. order), and the most any queue held at once (and its kind) */
+@@ -1155,6 +1157,29 @@ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+             answer_input_req(s, pkt);
+         }
+         break;
++    case RNET_PKT_LINK_PROBE:
++        /* ffcc-pc patch 0030: answer a seat's probe; time the answers to this seat's */
++        if (s->is_observer || pkt->local_slot >= s->cfg.slot_count || pkt->local_slot == s->cfg.local_slot)
++        {
++            break;
++        }
++        if (!pkt->probe_answer)
++        {
++            rnet_u8 pbuf[RNET_MAX_PACKET];
++            int plen = rnet_proto_encode_link_probe(pbuf, sizeof(pbuf), s->cfg.protocol_magic, s->cfg.session_id,
++                                                    s->wire_slot, 1, pkt->local_slot, pkt->probe_stamp);
++            if (plen > 0)
++                send_raw(s, pbuf, plen);
++        }
++        else if (pkt->probe_for == s->cfg.local_slot)
++        {
++            const rnet_u32 took = (rnet_u32)session_now(s) - pkt->probe_stamp;
++            rnet_u32 *low = &s->link_low_ms[pkt->local_slot];
++            const rnet_u32 kept = *low + *low / 8u + 1u;
++            if (took <= 5000u)
++                *low = *low && kept < took ? kept : took ? took : 1u;
++        }
++        break;
+     case RNET_PKT_DELAY_SYNC:
+         /* Immediate when already past effective_tick (or not RUNNING yet).
+          * Otherwise queue so both peers commit on the same sim tick. */
+@@ -3476,6 +3501,19 @@ void rnet_session_pump(RNetSession *s)
+             s->last_hello_ms = now;
+         }
+     }
++    if (s->phase == RNET_PHASE_RUNNING && !s->is_observer)   /* ffcc-pc patch 0030 */
++    {
++        rnet_u64 now = session_now(s);
++        if (now - s->probe_last_ms >= 250ULL)
++        {
++            rnet_u8 buf[RNET_MAX_PACKET];
++            int len = rnet_proto_encode_link_probe(buf, sizeof(buf), s->cfg.protocol_magic, s->cfg.session_id,
++                                                   s->wire_slot, 0, 0xffu, (rnet_u32)now);
++            if (len > 0)
++                send_raw(s, buf, len);
++            s->probe_last_ms = now;
++        }
++    }
+     observer_request_rows(s);   /* ffcc-pc patch 0028: an observer's missing rows (no-op on a seat) */
+     send_input_bundle(s);
+     /* Retransmit pending DELAY_SYNC until both peers apply (UDP). */
+@@ -5353,6 +5391,28 @@ void rnet_session_rb_ctrl_stats(const RNetSession *s, RNetRbCtrlStats *out)
+ }
+ 
+ /* ffcc-pc patch 0019 */
++rnet_u32 rnet_session_link_rtt_ms(const RNetSession *s)
++{
++    rnet_u32 first = 0, second = 0;
++    rnet_u8 i;
++    if (s == NULL)
++        return 0;
++    for (i = 0; i < s->cfg.slot_count; ++i)
++    {
++        const rnet_u32 v = s->link_low_ms[i];
++        if (v > first)
++        {
++            second = first;
++            first = v;
++        }
++        else if (v > second)
++        {
++            second = v;
++        }
++    }
++    return s->cfg.local_slot == 0 ? first + second : first;
++}
++
+ void rnet_session_observer_rows(const RNetSession *s, RNetObsRowStats *out)
+ {
+     if (out == NULL)

@@ -1,0 +1,604 @@
+diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
+--- a/src/wm_menu.cpp
++++ b/src/wm_menu.cpp
+@@ -29,4 +29,34 @@
+ #include "ffcc/mesmenu.h"
+ #include "ffcc/file.h"
++#if TARGET_PC
++extern "C" int port_p5_ws_2d(int mode);   // widescreen's 2D policy (port/p5/picture.h; 1 = span)
++// port/p7/seats_link.cpp, seats_vm.cpp: the title's character select over players 5-8 too.
++// The game's select entries are already 8 (m_charaSelectData, kWmCharaSelectCount) with 4 used; while
++// the second JoyBus exists (max_players 8 and a GBA port 5-8: players 5-8's GBAs on its channels
++// 0-3) the per-controller loops run over 8, seats 4-7 reach their link through PortJoybus/PortGbaQue
++// and their wmBackupParams through PortWmBackup, and WmWorldState's two [4] party copies keep seats
++// 4-7 in side words. Otherwise the loops are the game's 4 and nothing else changes.
++extern "C" short* port_wm_menu_party_seat(int which, int seat);   // which 0: original, 1: current
++static inline int PortWmChans()
++{
++	return port_link_seats_exist() ? 8 : 4;
++}
++static inline short& PortWmOrigParty(WmWorldState* s, int i)
++{
++	return i < 4 ? s->m_originalBackupParams[i] : *port_wm_menu_party_seat(0, i);
++}
++static inline short& PortWmParty(WmWorldState* s, int i)
++{
++	return i < 4 ? s->m_backupParams[i] : *port_wm_menu_party_seat(1, i);
++}
++// GbaQue's controller and radar modes for both instances (the second's SetMType reaches its own JoyBus)
++static inline void PortWmControllerMode(int mode)
++{
++	GbaQue.SetControllerMode(mode);
++	if (port_link_seats_exist()) {
++		PortGbaQue(4).SetControllerMode(mode);
++	}
++}
++#endif /* TARGET_PC */
+ 
+ #include <dolphin/gx.h>
+@@ -40,5 +70,8 @@
+ #include "ffcc/fontman.h"
+ 
++#if !TARGET_PC
++// TARGET_PC: the host CRT's <string.h> declares strstr (const char* return in C++); host CRT
+ extern "C" char* strstr(const char*, const char*);
++#endif /* !TARGET_PC */
+ 
+ namespace std {
+@@ -567,5 +600,9 @@ void CMenuPcs::loadData()
+ #endif
+ 	m_menuResultCode = 0;
++#if TARGET_PC
++	PortWmControllerMode(1);
++#else
+ 	GbaQue.SetControllerMode(1);
++#endif /* TARGET_PC */
+ 
+ 	static char* tName[] = {
+@@ -848,8 +885,15 @@ void CMenuPcs::loadData()
+ 
+ 	m_wmWorldState->m_menuMode = 0;
++#if TARGET_PC
++	for (i = 0; i < PortWmChans(); i++) {
++		PortWmOrigParty(m_wmWorldState, i) = static_cast<short>(PortWmBackup(i));
++		PortWmParty(m_wmWorldState, i) = static_cast<short>(PortWmBackup(i));
++	}
++#else
+ 	for (i = 0; i < 4; i++) {
+ 		m_wmWorldState->m_originalBackupParams[i] = Game.m_gameWork.m_wmBackupParams[i];
+ 		m_wmWorldState->m_backupParams[i] = Game.m_gameWork.m_wmBackupParams[i];
+ 	}
++#endif /* TARGET_PC */
+ 
+ #ifdef VERSION_GCCJGC
+@@ -1054,9 +1098,18 @@ inline void CMenuPcs::InitCSelCurPos()
+ {
+ 	signed char usedMask = 0;
++#if TARGET_PC
++	const int chans = PortWmChans();
++	for (int i = 0; i < chans; i++) {
++#else
+ 	for (int i = 0; i < kWmMenuControllerCount; i++) {
++#endif /* TARGET_PC */
+ 		m_wm.m_charaSelectData[i].m_cmakeReady = 0;
+ 		m_wm.m_charaSelectData[i].m_cmakePending = 0;
+ 		m_wm.m_charaSelectData[i].m_confirmed = 0;
++#if TARGET_PC
++		int slot = PortWmParty(m_wmWorldState, i);
++#else
+ 		int slot = m_wmWorldState->m_backupParams[i];
++#endif /* TARGET_PC */
+ 		if (slot < 0) {
+ 			m_wm.m_charaSelectData[i].m_currentSlot = -1;
+@@ -1067,5 +1120,9 @@ inline void CMenuPcs::InitCSelCurPos()
+ 	}
+ 
++#if TARGET_PC
++	for (int i = 0; i < chans; i++) {
++#else
+ 	for (int i = 0; i < kWmMenuControllerCount; i++) {
++#endif /* TARGET_PC */
+ 		if (m_wm.m_charaSelectData[i].m_currentSlot < 0) {
+ 			int slot;
+@@ -1189,5 +1246,9 @@ void CMenuPcs::destroyWorld()
+ 
+ 	GXSetCopyClear(Graphic.GetCopyClearColor(), 0x00FFFFFF);
++#if TARGET_PC
++	PortWmControllerMode(0);
++#else
+ 	GbaQue.SetControllerMode(0);
++#endif /* TARGET_PC */
+ }
+ 
+@@ -1479,7 +1540,13 @@ void CMenuPcs::CalcMCardMenu()
+ 		}
+ 		ClrMcList();
++#if TARGET_PC
++		for (int i = 0; i < PortWmChans(); i++) {
++			PortWmBackup(i) = PortWmOrigParty(m_wmWorldState, i);
++		}
++#else
+ 		for (int i = 0; i < kWmMenuControllerCount; i++) {
+ 			Game.m_gameWork.m_wmBackupParams[i] = m_wmWorldState->m_originalBackupParams[i];
+ 		}
++#endif /* TARGET_PC */
+ 		m_wmWorldState->m_flag0A = 0;
+ 		m_wmWorldState->m_worldReady = 1;
+@@ -2056,7 +2123,13 @@ void CMenuPcs::CalcLoadMenu()
+ 		ClrMcList();
+ 
++#if TARGET_PC
++		for (int i = 0; i < PortWmChans(); i++) {
++			PortWmBackup(i) = PortWmOrigParty(m_wmWorldState, i);
++		}
++#else
+ 		for (int i = 0; i < kWmMenuControllerCount; i++) {
+ 			Game.m_gameWork.m_wmBackupParams[i] = m_wmWorldState->m_originalBackupParams[i];
+ 		}
++#endif /* TARGET_PC */
+ 		if (m_wmWorldState->m_menuMode == 8 && m_cmakeWorkCardChannel != 0) {
+ 			m_mcCtrl.SetSlot((int)m_cmakeWorkCardChannel - 1);
+@@ -2426,8 +2499,15 @@ void CMenuPcs::CalcLoadMenu()
+ 
+ 				if (m_wmWorldState->m_menuMode != 8) {
++#if TARGET_PC
++					for (int i = 0; i < PortWmChans(); i++) {
++						PortWmOrigParty(m_wmWorldState, i) = static_cast<short>(PortWmBackup(i));
++						PortWmParty(m_wmWorldState, i) = static_cast<short>(PortWmBackup(i));
++					}
++#else
+ 					for (int i = 0; i < kWmMenuControllerCount; i++) {
+ 						m_wmWorldState->m_originalBackupParams[i] = static_cast<short>(Game.m_gameWork.m_wmBackupParams[i]);
+ 						m_wmWorldState->m_backupParams[i] = static_cast<short>(Game.m_gameWork.m_wmBackupParams[i]);
+ 					}
++#endif /* TARGET_PC */
+ 				}
+ 			}
+@@ -4612,7 +4692,13 @@ void CMenuPcs::SetWorldParam(int code, int value)
+ 		int i = 0;
+ 		do {
++#if TARGET_PC
++			PortGbaQue(i).SetRadarMode(PortGbaQueChan(i), 0);
++			i = i + 1;
++		} while (i < PortWmChans());
++#else
+ 			GbaQue.SetRadarMode(i, 0);
+ 			i = i + 1;
+ 		} while (i < 4);
++#endif /* TARGET_PC */
+ 		break;
+ 	}
+@@ -6250,5 +6336,9 @@ void CMenuPcs::CalcChara()
+ 	unsigned int selectedMask = 0;
+ 
++#if TARGET_PC
++	for (i = 0; i < PortWmChans(); i++) {
++#else
+ 	for (i = 0; i < kWmMenuControllerCount; i++) {
++#endif /* TARGET_PC */
+ 		if (m_wm.m_charaSelectData[i].m_connected == 1) {
+ 			selectedMask |= 1u << static_cast<unsigned int>(m_wm.m_charaSelectData[i].m_currentSlot);
+@@ -6451,5 +6541,9 @@ void CMenuPcs::PCAnimCtrl()
+ 
+ 	selectedMask = 0;
++#if TARGET_PC
++	for (int j = 0; j < PortWmChans(); j++) {
++#else
+ 	for (int j = 0; j < kWmMenuControllerCount; j++) {
++#endif /* TARGET_PC */
+ 		if (charaSelect[j].m_connected != 0 && charaSelect[j].m_confirmed != 0) {
+ 			selectedMask |= 1 << charaSelect[j].m_currentSlot;
+@@ -6551,5 +6645,9 @@ void CMenuPcs::DrawChara()
+ 
+ 		int selectedMask = 0;
++#if TARGET_PC
++		for (int chan = 0; chan < PortWmChans(); chan++) {
++#else
+ 		for (int chan = 0; chan < 4; chan++) {
++#endif /* TARGET_PC */
+ 			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[chan];
+ 			const int slot = entry.m_currentSlot;
+@@ -6652,6 +6750,11 @@ void CMenuPcs::CalcCharaSelect()
+ 	CCaravanWork* work;
+ 
++#if TARGET_PC
++	unsigned short padRepeat[8];
++	unsigned short padTrig[8];
++#else
+ 	unsigned short padRepeat[4];
+ 	unsigned short padTrig[4];
++#endif /* TARGET_PC */
+ 	int requestCancel;
+ 	int requestFinalize;
+@@ -6677,5 +6780,9 @@ void CMenuPcs::CalcCharaSelect()
+ 	requestCancel = 0;
+ 	requestFinalize = 0;
++#if TARGET_PC
++	for (i = 0; i < PortWmChans(); i++) {
++#else
+ 	for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 		WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
+ 
+@@ -6687,5 +6794,9 @@ void CMenuPcs::CalcCharaSelect()
+ 		}
+ 
++#if TARGET_PC
++		entry.m_padType = PortJoybus(i).GetPadType(PortJoybusChan(i));
++#else
+ 		entry.m_padType = Joybus.GetPadType(i);
++#endif /* TARGET_PC */
+ 		if ((entry.m_padType == 0x09000000) || (entry.m_padType == -0x74F00000) ||
+ 		    (entry.m_padType == -0x78000000)) {
+@@ -6696,5 +6807,9 @@ void CMenuPcs::CalcCharaSelect()
+ 			}
+ 		} else {
++#if TARGET_PC
++			entry.m_connected = static_cast<unsigned char>(PortJoybus(i).GetGBAConnect(PortJoybusChan(i)));
++#else
+ 			entry.m_connected = static_cast<unsigned char>(Joybus.GetGBAConnect(i));
++#endif /* TARGET_PC */
+ 		}
+ 
+@@ -6714,10 +6829,18 @@ void CMenuPcs::CalcCharaSelect()
+ 	if (m_menuWindowInfo->state != 3) {
+ 		unsigned short anyTrig;
++#if TARGET_PC
++		for (i = anyTrig = 0; i < PortWmChans(); i++) {
++#else
+ 		for (i = anyTrig = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 			anyTrig |= padTrig[i];
+ 		}
+ 		if (m_menuWindowInfo->state == 1 && (anyTrig & 0x300) != 0) {
+ 			m_menuWindowInfo->state = 2;
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 				WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
+ 				if (entry.m_confirmed != 0) {
+@@ -6745,5 +6868,9 @@ void CMenuPcs::CalcCharaSelect()
+ #else
+ 		pendingMask = 0;
++#if TARGET_PC
++		for (i = 0; i < PortWmChans(); i++) {
++#else
+ 		for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 			if (Game.m_gameWork.m_menuStageMode != 0) {
+ 				break;
+@@ -6754,5 +6881,9 @@ void CMenuPcs::CalcCharaSelect()
+ 		}
+ 
++#if TARGET_PC
++		for (i = 0; i < PortWmChans(); i++) {
++#else
+ 		for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 			if (Game.m_gameWork.m_menuStageMode != 0) {
+ 				break;
+@@ -6761,5 +6892,9 @@ void CMenuPcs::CalcCharaSelect()
+ 
+ 			if (entry.m_connected == 0) {
++#if TARGET_PC
++				PortGbaQue(i).ClrCmakeInfo(PortGbaQueChan(i));
++#else
+ 				GbaQue.ClrCmakeInfo(i);
++#endif /* TARGET_PC */
+ #ifdef VERSION_GCCP01
+ 				if (entry.m_cmakeReady == 1) {
+@@ -6786,6 +6921,11 @@ void CMenuPcs::CalcCharaSelect()
+ 					ChgModel(entry.m_currentSlot, -1, -1, -1);
+ 				}
++#if TARGET_PC
++			} else if (entry.m_cmakePending == 0 && static_cast<int>(PortJoybus(i).GetMType(PortJoybusChan(i))) == 1) {
++				PortJoybus(i).SetMType(PortJoybusChan(i), 4);
++#else
+ 			} else if (entry.m_cmakePending == 0 && static_cast<int>(Joybus.GetMType(i)) == 1) {
+ 				Joybus.SetMType(i, 4);
++#endif /* TARGET_PC */
+ 			}
+ 		}
+@@ -6817,5 +6957,9 @@ void CMenuPcs::CalcCharaSelect()
+ 		int connectedCount = 0;
+ 		int readyMask;
++#if TARGET_PC
++		for (i = readyMask = 0; i < PortWmChans(); i++) {
++#else
+ 		for (i = readyMask = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
+ 			if (entry.m_connected != 0) {
+@@ -6838,7 +6982,13 @@ void CMenuPcs::CalcCharaSelect()
+ 		}
+ 
++#if TARGET_PC
++		unsigned short* pRep = padRepeat + PortWmChans() - 1;
++		unsigned short* pTrig = padTrig + PortWmChans() - 1;
++		i = PortWmChans() - 1;
++#else
+ 		unsigned short* pRep = padRepeat + 3;
+ 		unsigned short* pTrig = padTrig + 3;
+ 		i = 3;
++#endif /* TARGET_PC */
+ 		for (; i >= 0; i--, pRep--, pTrig--) {
+ 			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
+@@ -6923,5 +7073,9 @@ void CMenuPcs::CalcCharaSelect()
+ 							Sound.PlaySe(4, 0x40, 0x7F, 0);
+ 						} else {
++#if TARGET_PC
++							for (other = 0; other < PortWmChans(); other++) {
++#else
+ 							for (other = 0; other < 4; other++) {
++#endif /* TARGET_PC */
+ 								if (i != other && m_wm.m_charaSelectData[other].m_cmakePending != 0 &&
+ 								    m_wm.m_charaSelectData[other].m_currentSlot == entry.m_currentSlot) {
+@@ -6930,9 +7084,17 @@ void CMenuPcs::CalcCharaSelect()
+ 								}
+ 							}
++#if TARGET_PC
++							if (other >= PortWmChans()) {
++#else
+ 							if (other >= 4) {
++#endif /* TARGET_PC */
+ 								if (Game.m_gameWork.m_menuStageMode != 0) {
+ 									m_singleCmakeSlot = entry.m_currentSlot;
+ 								} else {
++#if TARGET_PC
++									PortGbaQue(i).InitCmakeInfo(PortGbaQueChan(i), entry.m_currentSlot);
++#else
+ 									GbaQue.InitCmakeInfo(i, entry.m_currentSlot);
++#endif /* TARGET_PC */
+ 									entry.m_cmakePending = 1;
+ 								}
+@@ -6941,5 +7103,9 @@ void CMenuPcs::CalcCharaSelect()
+ 						}
+ 					} else {
++#if TARGET_PC
++						for (other = 0; other < PortWmChans(); other++) {
++#else
+ 						for (other = 0; other < 4; other++) {
++#endif /* TARGET_PC */
+ 							if (i != other && m_wm.m_charaSelectData[other].m_confirmed != 0 &&
+ 							    m_wm.m_charaSelectData[other].m_currentSlot == entry.m_currentSlot) {
+@@ -6948,5 +7114,9 @@ void CMenuPcs::CalcCharaSelect()
+ 							}
+ 						}
++#if TARGET_PC
++						if (other >= PortWmChans()) {
++#else
+ 						if (other >= 4) {
++#endif /* TARGET_PC */
+ 							if (work->m_caravanLocalFlags != 0) {
+ 								if (Game.m_gameWork.m_menuStageMode != 0) {
+@@ -6985,5 +7155,9 @@ void CMenuPcs::CalcCharaSelect()
+ 		if (requestCancel) {
+ 			int anySelected = 0;
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 				if ((m_wm.m_charaSelectData[i].m_confirmed != 0) || (m_wm.m_charaSelectData[i].m_cmakePending != 0)) {
+ 					anySelected = 1;
+@@ -7002,10 +7176,18 @@ void CMenuPcs::CalcCharaSelect()
+ 		if (requestFinalize) {
+ 			int activeCount = 0;
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 				if (m_wm.m_charaSelectData[i].m_confirmed != 0) {
+ 					activeCount++;
+ 				}
+ 			}
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 				if (m_wm.m_charaSelectData[i].m_cmakePending != 0) {
+ 					activeCount = 0;
+@@ -7026,5 +7208,9 @@ void CMenuPcs::CalcCharaSelect()
+ 
+ 		int finishedMask = 0;
++#if TARGET_PC
++		for (i = 0; i < PortWmChans(); i++) {
++#else
+ 		for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 			if (m_wm.m_charaSelectData[i].m_confirmed != 0) {
+ 				finishedMask |= 1 << i;
+@@ -7035,5 +7221,9 @@ void CMenuPcs::CalcCharaSelect()
+ 			m_wmWorldState->m_delay = 10;
+ 		} else {
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 				if (m_wm.m_charaSelectData[i].m_connected == 0 && m_wm.m_charaSelectData[i].m_disconnectTime < 0x1E) {
+ 					readyMask |= 1 << i;
+@@ -7050,5 +7240,9 @@ void CMenuPcs::CalcCharaSelect()
+ 			GbaQue.SetControllerMode(1);
+ #endif
++#if TARGET_PC
++			for (i = 0; i < PortWmChans(); i++) {
++#else
+ 			for (i = 0; i < kWmMenuControllerCount; i++) {
++#endif /* TARGET_PC */
+ 				WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
+ 				if (entry.m_cmakePending != 0) {
+@@ -7061,5 +7255,9 @@ void CMenuPcs::CalcCharaSelect()
+ 					entry.m_cmakeReady = entry.m_cmakePending = entry.m_confirmed = retry = 0;
+ 					for (; retry < 10; retry++) {
++#if TARGET_PC
++						if (PortJoybus(i).SetMType(PortJoybusChan(i), 4) == 0) {
++#else
+ 						if (Joybus.SetMType(i, 4) == 0) {
++#endif /* TARGET_PC */
+ 							break;
+ 						}
+@@ -7143,5 +7341,9 @@ void CMenuPcs::DrawCharaName()
+ 	activeMask = 0;
+ 	pendingMask = 0;
++#if TARGET_PC
++	for (i = 0; i < PortWmChans(); i++) {
++#else
+ 	for (i = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 		const WmCharaSelectEntry* entry = &selectEntries[i];
+ 		if (entry->m_connected != 0) {
+@@ -7319,5 +7521,9 @@ void CMenuPcs::DrawCMLife()
+ 	int i;
+ 	unsigned int readyMask = 0;
++#if TARGET_PC
++	for (slot = 0; slot < PortWmChans(); slot++) {
++#else
+ 	for (slot = 0; slot < 4; slot++) {
++#endif /* TARGET_PC */
+ 		const WmCharaSelectEntry& entry = m_wm.m_charaSelectData[slot];
+ 		if (entry.m_connected != 0 && entry.m_cmakePending == 0 && entry.m_cmakeReady == 0) {
+@@ -7622,6 +7828,11 @@ void CMenuPcs::WMChgMenu()
+ 
+ #ifndef VERSION_GCCJGC
++#if TARGET_PC
++			for (int channel = 0; channel < PortWmChans(); channel++) {
++				PortGbaQue(channel).ClrCmakeInfo(PortGbaQueChan(channel));
++#else
+ 			for (int channel = 0; channel < 4; channel++) {
+ 				GbaQue.ClrCmakeInfo(channel);
++#endif /* TARGET_PC */
+ 			}
+ #endif
+@@ -7639,6 +7850,11 @@ void CMenuPcs::WMChgMenu()
+ 	case 0: {
+ 		if (m_wmWorldState->m_menuMode == 4) {
++#if TARGET_PC
++			for (int i = 0; i < PortWmChans(); i++) {
++				PortWmBackup(i) = PortWmParty(m_wmWorldState, i);
++#else
+ 			for (int i = 0; i < kWmMenuControllerCount; i++) {
+ 				Game.m_gameWork.m_wmBackupParams[i] = m_wmWorldState->m_backupParams[i];
++#endif /* TARGET_PC */
+ 			}
+ 			m_wmMoveMenuActive = 1;
+@@ -7704,9 +7920,18 @@ void CMenuPcs::WMChgMenu()
+ inline void CMenuPcs::SetParty()
+ {
++#if TARGET_PC
++	for (int i = 0; i < PortWmChans(); i++) {
++#else
+ 	for (int i = 0; i < kWmMenuControllerCount; i++) {
++#endif /* TARGET_PC */
+ 		const int slot = m_wm.m_charaSelectData[i].m_confirmed != 0
+ 		    ? m_wm.m_charaSelectData[i].m_currentSlot : -1;
++#if TARGET_PC
++		PortWmBackup(i) = slot;
++		PortWmParty(m_wmWorldState, i) = static_cast<short>(slot);
++#else
+ 		Game.m_gameWork.m_wmBackupParams[i] = slot;
+ 		m_wmWorldState->m_backupParams[i] = static_cast<short>(slot);
++#endif /* TARGET_PC */
+ 	}
+ }
+@@ -7836,5 +8061,9 @@ inline void CMenuPcs::SetMakeChara(int channel)
+ {
+ 	GbaCMakeInfo info;
++#if TARGET_PC
++	PortGbaQue(channel).GetCMakeInfo(PortGbaQueChan(channel), &info);
++#else
+ 	GbaQue.GetCMakeInfo(channel, &info);
++#endif /* TARGET_PC */
+ 
+ 	int caravanSlot = info.m_playerSlot;
+@@ -8050,9 +8279,17 @@ void CMenuPcs::CalcMainMenuSub()
+ 				} else if ((btn & 0x200) != 0) {
+ 					m_wmMenuRotation = m_wmMenuTargetRotation;
++#if TARGET_PC
++					for (i = n = 0; i < PortWmChans(); i++) {
++#else
+ 					for (i = n = 0; i < 4; i++) {
++#endif /* TARGET_PC */
+ 						if (Game.m_gameWork.m_menuStageMode != 0 && i != 0) {
+ 							break;
+ 						}
++#if TARGET_PC
++						if (PortWmParty(m_wmWorldState, i) >= 0) {
++#else
+ 						if (m_wmWorldState->m_backupParams[i] >= 0) {
++#endif /* TARGET_PC */
+ 							n++;
+ 						}
+@@ -8265,17 +8502,40 @@ void CMenuPcs::CalcMainMenuSub()
+ inline void CMenuPcs::ChkSelectParty()
+ {
++#if TARGET_PC
++	for (int i = 0; i < PortWmChans(); i++) {
++		if (Game.m_caravanWorkArr[PortWmOrigParty(m_wmWorldState, i)].m_shopState == 0) {
++			PortWmOrigParty(m_wmWorldState, i) = -1;
++#else
+ 	for (int i = 0; i < kWmMenuControllerCount; i++) {
+ 		if (Game.m_caravanWorkArr[m_wmWorldState->m_originalBackupParams[i]].m_shopState == 0) {
+ 			m_wmWorldState->m_originalBackupParams[i] = -1;
++#endif /* TARGET_PC */
+ 		}
++#if TARGET_PC
++		if (Game.m_caravanWorkArr[PortWmParty(m_wmWorldState, i)].m_shopState == 0) {
++			PortWmParty(m_wmWorldState, i) = -1;
++#else
+ 		if (Game.m_caravanWorkArr[m_wmWorldState->m_backupParams[i]].m_shopState == 0) {
+ 			m_wmWorldState->m_backupParams[i] = -1;
++#endif /* TARGET_PC */
+ 		}
++#if TARGET_PC
++		const int slot = PortWmBackup(i);
++#else
+ 		const int slot = Game.m_gameWork.m_wmBackupParams[i];
++#endif /* TARGET_PC */
+ 		if (Game.m_caravanWorkArr[slot].m_shopState == 0) {
++#if TARGET_PC
++			PortWmBackup(i) = -1;
++#else
+ 			Game.m_gameWork.m_wmBackupParams[i] = -1;
++#endif /* TARGET_PC */
+ 		}
+ 		if (Game.m_caravanWorkArr[slot].m_shopBusyFlag != 0) {
++#if TARGET_PC
++			PortWmBackup(i) = -1;
++#else
+ 			Game.m_gameWork.m_wmBackupParams[i] = -1;
++#endif /* TARGET_PC */
+ 		}
+ 	}
+@@ -9006,5 +9266,11 @@ inline void CMenuPcs::DrawHelpBase(int texture, float alpha)
+ 	MenuPcs.SetTexture(static_cast<CMenuPcs::TEX>(texture));
+ 	float height = 40.0f;
++#if TARGET_PC
++	const int p5Was = port_p5_ws_2d(1);   // widescreen: the band behind the help line reaches both edges
++#endif /* TARGET_PC */
+ 	MenuPcs.DrawRect(0, 0.0f, static_cast<float>(424.0 - height), 640.0f, height, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
++#if TARGET_PC
++	port_p5_ws_2d(p5Was);
++#endif /* TARGET_PC */
+ }
+ 
+@@ -9926,4 +10192,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
+ 	AlphaNormal();
+ 
++#if TARGET_PC
++	const int p5Was = port_p5_ws_2d(1);   // widescreen: the full-screen filter spans the picture
++#endif /* TARGET_PC */
+ 	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
+ 	float tall = 448.0f;
+@@ -9934,4 +10203,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
+ 	GXPosition3f32(wide, tall, zero);
+ 	GXPosition3f32(zero, tall, zero);
++#if TARGET_PC
++	port_p5_ws_2d(p5Was);
++#endif /* TARGET_PC */
+ }
+ 

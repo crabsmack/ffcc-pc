@@ -1,0 +1,63 @@
+#include "ffcc/pppRandDownIV.h"
+#include "global.h"
+#include "ffcc/partMng.h"
+#include "ffcc/math.h"
+#include "types.h"
+#include "ffcc/pppColor.h"
+#include "ffcc/ppp_linkage.h"
+#include "ffcc/ppp_default_buffer.h"
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int randint(int value, float scale)
+{
+    return (int)((float)value * scale);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80061a88
+ * PAL Size: 404b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppRandDownIV(_pppPObject* basePtr, RandDownIVParams* in, _pppCtrlTable* ctrl)
+{
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    f32 value;
+    f32* valuePtr;
+
+    if (in->targetId == basePtr->m_graphId) {
+        value = -Math.RandF();
+        if (in->useNormalDistribution != 0) {
+            f32 randValue = value - Math.RandF();
+            f32 scale = 0.5f;
+            value = randValue * scale;
+        }
+
+        valuePtr = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+        *valuePtr = value;
+    } else {
+        if (in->targetId != basePtr->m_graphId) {
+            return;
+        }
+        valuePtr = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+    }
+
+    s32* target = (in->sourceOffset == -1) ? (s32*)gPppDefaultValueBuffer : (s32*)(basePtr->m_workArea + in->sourceOffset);
+    target[0] += randint(in->blend[0], *valuePtr);
+    target[1] += randint(in->blend[1], *valuePtr);
+    target[2] += randint(in->blend[2], *valuePtr);
+}

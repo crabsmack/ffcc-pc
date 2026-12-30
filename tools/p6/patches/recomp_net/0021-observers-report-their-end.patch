@@ -1,0 +1,90 @@
+ffcc-pc patch 0021: an observer reports what it has confirmed, so its relay can wait for it at the end
+
+Why (ffcc-pc, the soak 2026-12-11): patch 0020's END marker lets each seat stay until every seat has
+confirmed its end, but an observer (a spectator) sends none: its host, the hub that relays the seats' rows to it, left
+once the seats were done, and its BYE ended the observer's session with rows still queued: measured in ffcc-pc P6
+R10, the spectator confirmed through 7523 while the players ended at 7533. Every party that still needs data from a
+leaving one needs a way to say so; an observer had none.
+
+What:
+- rnet_rb_driver_observer_end_report(d): an observer, at its end, sends the END marker too (re-sent at most every 50
+  ms), c its confirmed_through + 1;
+- a marker from an observer's wire slot (at or past the seat count) is an observer's report, never a seat's (with one
+  peer seat, rb_from_bit attributes any sender to it): rnet_rb_driver_observer_end_confirmed(d, wire_slot, &through)
+  gives what that observer has confirmed, once its report is in.
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -348,6 +348,11 @@
+  * marker is re-sent every 50 ms while its seat lingers, so this follows the seat's last asks); 0 before, or
+  * from a peer that predates the field. A host may stay until every seat has confirmed its own end. */
+ int rnet_rb_driver_peer_end_confirmed(const RNetRbDriver *d, int slot, uint32_t *through);
++/* ffcc-pc patch 0021: an observer at its end calls observer_end_report at each pump (the END marker with what it
++ * has confirmed, every 50 ms); a host reads each observer's with observer_end_confirmed (1 and the tick it has
++ * confirmed through, by the observer's wire slot), so the observers' relay can stay until they have their end. */
++void rnet_rb_driver_observer_end_report(RNetRbDriver *d);
++int rnet_rb_driver_observer_end_confirmed(const RNetRbDriver *d, int wire_slot, uint32_t *through);
+ void rnet_rb_driver_end_stats(const RNetRbDriver *d, uint32_t *answered, uint32_t *asked, uint32_t *ignored);
+ 
+ /* Diagnostics. */
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -450,6 +450,8 @@
+     uint32_t end_peer_mask;         /* peers whose END marker is held */
+     uint32_t end_peer_last[RB_MAX_SLOTS];
+     uint32_t end_peer_confirmed[RB_MAX_SLOTS];   /* patch 0020: the marker's confirmed_through + 1 (0: unknown) */
++    uint32_t end_obs_mask;                       /* patch 0021: observers (wire slots) whose report is in ... */
++    uint32_t end_obs_confirmed[32];              /* ... and what each has confirmed, + 1 */
+     uint32_t end_ignored;           /* other episode wire read at the end, dropped */
+     uint32_t end_answered;          /* commit requests answered at the end */
+     uint32_t end_asked;             /* commit requests we sent at the end */
+@@ -3539,8 +3541,15 @@
+ 
+ static void rb_note_peer_end(RNetRbDriver *d, int from, uint32_t last, uint32_t sim, uint32_t confirmed1)
+ {
+-    uint32_t bit = rb_from_bit(d, from);
++    uint32_t bit;
+     int slot;
++    if (from >= rb_slot_count(d) && from < 32) {   /* patch 0021: an observer's report, never a seat's */
++        d->end_obs_mask |= 1u << from;
++        if (confirmed1)
++            d->end_obs_confirmed[from] = confirmed1;
++        return;
++    }
++    bit = rb_from_bit(d, from);
+     if (!bit)
+         return;
+     slot = rb_bit_slot(bit);
+@@ -5184,6 +5193,33 @@
+     return 1;
+ }
+ 
++void rnet_rb_driver_observer_end_report(RNetRbDriver *d)
++{
++    RNetSession *s;
++    uint32_t now;
++    if (!d || !d->started || !rb_is_observer(d))
++        return;
++    s = rb_session(d);
++    if (!s)
++        return;
++    now = rb_now(d);
++    if (d->end_sent_ms && (uint32_t)(now - d->end_sent_ms) < RB_END_RESEND_MS)
++        return;
++    rnet_session_send_rb_sync(s, 0u, d->sim, d->sim, rnet_rb_driver_confirmed_through(d) + 1u,
++                              (rnet_u8)rb_local_slot(d), RNET_RB_SYNC_OP_END, 0u);
++    d->end_sent_ms = now ? now : 1u;
++}
++
++int rnet_rb_driver_observer_end_confirmed(const RNetRbDriver *d, int wire_slot, uint32_t *through)
++{
++    if (!d || wire_slot < 0 || wire_slot >= 32 || !(d->end_obs_mask & (1u << wire_slot)) ||
++        !d->end_obs_confirmed[wire_slot])
++        return 0;
++    if (through)
++        *through = d->end_obs_confirmed[wire_slot] - 1u;
++    return 1;
++}
++
+ int rnet_rb_driver_peer_end_confirmed(const RNetRbDriver *d, int slot, uint32_t *through)
+ {
+     if (!d || slot < 0 || slot >= RB_MAX_SLOTS || !(d->end_peer_mask & (1u << slot)) ||

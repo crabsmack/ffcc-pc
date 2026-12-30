@@ -1,0 +1,110 @@
+ffcc-pc patch 0015: two seats ask for a lost boot commit; DROP_COMMIT, its plant
+
+Why: the 2-seat session (60 ms + 5 % loss) failed once with "desync detected at tick 1"
+. The link simulator dropped seat 1's FRAME_COMMIT for tick 0 on
+its way to seat 0. Two seats never ask for a lost commit (rb_request_missing_frame_commits returns
+for one peer), the boot digest gate timed out after 4 s ("starting UNVERIFIED") and
+rnet_hc_heal_stale_gap only heals past an anchor, so seat 0's watermark stayed at nothing for the
+whole match (confirmed 0 of 1,556 ticks, seat 1 1,547) until the facade's stall rule ended it.
+
+What: with two seats the request runs too while a peer's chain has no anchor (no tick matched yet),
+after a 250 ms grace (a normal start's commit is only late), and logs its first request ("RB boot
+commit: ..."). Past the anchor two-seat traffic is unchanged. Env (RNET_RB_ or the alias prefix):
+BOOT_COMMIT_REQUEST=0 restores upstream (the control); DROP_COMMIT=T leaves tick T's commit unsent
+until a peer asks for it (validation only, as FORCE_BOOT_FORK).
+
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -173,6 +173,15 @@
+      * repeat of one it refused repeats the NACK, since that is what was lost. */
+     uint32_t begin_resend_ms;
+     uint32_t frame_commit_request_ms;
++    /* ffcc-pc patch 0015: two seats ask for a lost commit while their chain has
++     * no anchor yet (BOOT_COMMIT_REQUEST, default 1; 0 = upstream: never), and
++     * the validation plant DROP_COMMIT=T sends tick T's commit late (not at
++     * all until asked), as one lost datagram would. */
++    int      boot_commit_request;
++    int      drop_commit_tick;
++    uint32_t boot_commit_since_ms;
++    uint32_t n_boot_commit_requests;
++#define RB_BOOT_COMMIT_GRACE_MS 250u
+     uint32_t answered_mask;
+     uint32_t n_begin_resent;
+ #define RB_BEGIN_SEEN 32
+@@ -635,11 +644,20 @@
+ {
+     RNetSession *s = rb_session(d);
+     uint32_t now, mask;
+-    int i, sent = 0;
++    int i, sent = 0, two;
+     if (!s || (d->stage != kRbIdle && d->stage != kRbTipHold))
+         return;
+     mask = rb_expect_mask(d);
+-    if (rb_popcount(mask) <= 1)
++    /* ffcc-pc patch 0015: two seats too, but only while the chain has no
++     * anchor. A lost tick-0 commit was never repaired with two seats: the
++     * boot digest gate timed out ("starting UNVERIFIED") and
++     * rnet_hc_heal_stale_gap only heals past an anchor, so this peer's
++     * watermark stayed at nothing for the whole match (measured: ffcc-pc P6
++     * B5, 60 ms + 5 % loss, seat 0 confirmed 0 of 1,556 ticks while seat 1
++     * confirmed 1,547; the host's stall rule then ended it as a desync at
++     * tick 1). Past the anchor two-seat traffic is as before. */
++    two = rb_popcount(mask) <= 1;
++    if (two && !d->boot_commit_request)
+         return; /* retain two-seat wire traffic */
+     now = rb_now(d);
+     if ((uint32_t)(now - d->frame_commit_request_ms) < 50u)
+@@ -647,12 +665,26 @@
+     for (i = 0; i < RB_MAX_SLOTS; ++i) {
+         uint32_t next;
+         if (!(mask & (1u << i)))
++            continue;
++        if (two && d->hc[i].resolved_valid)
+             continue;
+         next = d->hc[i].resolved_valid ? d->hc[i].resolved_through + 1u : 0u;
+         if (next >= d->sim ||
+             !rnet_hc_local_digest(&d->hc[i], next, NULL) ||
+             rnet_hc_peer_digest(&d->hc[i], next, NULL))
+             continue;
++        if (two) {
++            /* the commit is late, not lost, for a round trip or so: a normal
++             * start sends no request */
++            if (!d->boot_commit_since_ms)
++                d->boot_commit_since_ms = now ? now : 1u;
++            if ((uint32_t)(now - d->boot_commit_since_ms) < RB_BOOT_COMMIT_GRACE_MS)
++                continue;
++            if (d->n_boot_commit_requests++ == 0u)
++                rb_log(d, "RB boot commit: seat %d's commit for tick %u not in after %u ms -- "
++                          "asking for it (ffcc-pc patch 0015)\n", i, (unsigned)next,
++                       (unsigned)(now - d->boot_commit_since_ms));
++        }
+         rnet_session_send_rb_sync(s, 0u, next, 0u, 0u, (rnet_u8)i,
+                                   RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST, 0u);
+         sent = 1;
+@@ -1704,6 +1736,15 @@
+                           "(validation only)\n", d->force_mispredict_every);
+     }
+     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
++    /* ffcc-pc patch 0015 (see rb_request_missing_frame_commits) */
++    d->boot_commit_request = rb_env_int(d, "BOOT_COMMIT_REQUEST", 1, 0, 1);
++    d->drop_commit_tick = rb_env_int(d, "DROP_COMMIT", -1, 0, 0x3fffffff);
++    if (d->drop_commit_tick >= 0)
++        rb_log_raw(d, "rbe: DROP_COMMIT -- tick %d's FRAME_COMMIT not sent unless asked "
++                      "(validation only)\n", d->drop_commit_tick);
++    if (!d->boot_commit_request)
++        rb_log_raw(d, "rbe: BOOT_COMMIT_REQUEST=0 -- two seats never ask for a lost commit "
++                      "(upstream; validation only)\n");
+     d->force_mod_mismatch = rb_env_int(d, "FORCE_MOD_MISMATCH", 0, 0, 1);
+     {
+         const char *v = rb_env_str(d, "FORCE_MODSET", NULL, 0);
+@@ -4739,7 +4780,9 @@
+                    (unsigned)master);
+     }
+     rb_hc_note_local(d, d->sim, master);
+-    if (s)
++    if (s && d->drop_commit_tick >= 0 && d->sim == (uint32_t)d->drop_commit_tick)
++        rb_log(d, "RB DROP_COMMIT: tick %u's commit not sent (validation)\n", (unsigned)d->sim);
++    else if (s)
+         rnet_session_send_rb_frame_commit(s, d->sim, master);
+ 
+     d->sim++;

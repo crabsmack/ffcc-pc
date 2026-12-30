@@ -1,0 +1,410 @@
+#include "ffcc/pppKeShpTail2X.h"
+#include "global.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppShape.h"
+#include <dolphin/gx.h>
+#include <dolphin/mtx.h>
+#include <dolphin/types.h>
+#include <string.h>
+
+STATIC_ASSERT(offsetof(struct pppKeShpTail2X, m_object.m_workArea) == 0x80);
+
+struct KeShpTail2XWork {
+    u8 m_count;
+    u8 m_head;
+    u16 m_frameAcc;
+    u16 m_shapeFrame;
+    u16 m_shapePrevFrame;
+    Vec m_posHistory[31];
+};
+
+struct KeShpTail2XAlphaWork {
+    u8 _pad0[6];
+    s16 m_alpha;
+};
+STATIC_ASSERT(offsetof(KeShpTail2XAlphaWork, m_alpha) == 6);
+
+inline void U8ToF32(pppFVECTOR4* dest, u8* src)
+{
+    dest->x = src[0];
+    dest->y = src[1];
+    dest->z = src[2];
+    dest->w = src[3];
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80088698
+ * PAL Size: 88b
+ * EN Address: 0x80088034
+ * EN Size: 88b
+ * JP Address: 0x80087A9C
+ * JP Size: 88b
+ */
+void pppKeShpTail2XDes(_pppPObject* obj, _pppCtrlTable* ctrlTable)
+{
+    KeShpTail2XWork* work = (KeShpTail2XWork*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[0]);
+
+    work->m_frameAcc = 0;
+    work->m_shapeFrame = 0;
+    work->m_shapePrevFrame = 0;
+    work->m_head = 0;
+    work->m_count = 0x1f;
+    memset(work->m_posHistory, 0, sizeof(work->m_posHistory));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800886f0
+ * PAL Size: 88b
+ * EN Address: 0x8008808C
+ * EN Size: 88b
+ * JP Address: 0x80087AF4
+ * JP Size: 88b
+ */
+void pppKeShpTail2XCon(_pppPObject* obj, _pppCtrlTable* ctrlTable)
+{
+    KeShpTail2XWork* work = (KeShpTail2XWork*)(obj->m_workArea + ctrlTable->m_serializedDataOffsets[0]);
+
+    work->m_frameAcc = 0;
+    work->m_shapeFrame = 0;
+    work->m_shapePrevFrame = 0;
+    work->m_head = 0;
+    work->m_count = 0x1f;
+    memset(work->m_posHistory, 0, sizeof(work->m_posHistory));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80088748
+ * PAL Size: 1796b
+ * EN Address: 0x800880E4
+ * EN Size: 1796b
+ * JP Address: 0x80087B4C
+ * JP Size: 1800b
+ */
+void pppKeShpTail2XDraw(struct pppKeShpTail2X* obj, pppKeShpTail2XStep* step, _pppCtrlTable* ctrlTable)
+{
+    s32 curIndex;
+    Vec* history;
+    KeShpTail2XWork* work;
+    pppShapeSt* shape;
+    tagOAN3_SHAPE* shapeEntry;
+    s32 count;
+    s32 nextIndex;
+    s32 lastIndex;
+    float alphaMul;
+    float curX;
+    pppFVECTOR4 colorEnd;
+    float colorStepR;
+    float colorStepG;
+    float colorStepB;
+    float colorStepA;
+    float diffR;
+    float diffG;
+    float diffB;
+    float diffA;
+    pppFMATRIX localBase;
+    pppFMATRIX initMtx;
+    pppFMATRIX drawMtx ATTRIBUTE_ALIGN(8);
+    Vec zeroVec;
+    Vec initialSeg;
+    Vec pos;
+    Vec zeroVecB;
+    Vec seg;
+    pppFVECTOR4 colorStart;
+    float curY;
+    float curZ;
+    float nextBaseX;
+    float segDx;
+    float segDy;
+    float segDz;
+    float nextBaseY;
+    float nextBaseZ;
+    float segLen;
+    float trailStep;
+    float segBaseX;
+    float segBaseY;
+    float segBaseZ;
+    float segRemain;
+    float countMinusOne;
+    float drawScale;
+    float scaleStepDelta;
+    u8 zEnable;
+    float segCursor = 0.0f;
+    s32 dataValIndex;
+
+    dataValIndex = step->m_dataValIndex;
+    if (dataValIndex == 0xffff) {
+        return;
+    }
+
+    count = step->m_drawCount;
+    countMinusOne = (float)(count - 1);
+    alphaMul = (float)((KeShpTail2XAlphaWork*)(
+        obj->m_object.m_workArea + ctrlTable->m_serializedDataOffsets[1]))->m_alpha / 16384.0f;
+    U8ToF32(&colorStart, &step->m_colorStartR);
+    U8ToF32(&colorEnd, &step->m_colorEndR);
+    colorStart.w *= alphaMul;
+    colorEnd.w *= alphaMul;
+    diffA = colorStart.w - colorEnd.w;
+    diffR = colorStart.x - colorEnd.x;
+    diffG = colorStart.y - colorEnd.y;
+    diffB = colorStart.z - colorEnd.z;
+    if (countMinusOne != segCursor) {
+        colorStepR = diffR / countMinusOne;
+        colorStepG = diffG / countMinusOne;
+        colorStepB = diffB / countMinusOne;
+        colorStepA = diffA / countMinusOne;
+    } else {
+        colorStepR = 0.5f;
+        colorStepG = colorStepR;
+        colorStepB = colorStepR;
+        colorStepA = colorStepR;
+    }
+
+    work = reinterpret_cast<KeShpTail2XWork*>(
+        obj->m_object.m_workArea + ctrlTable->m_serializedDataOffsets[0]);
+    shape = ppvEnv->m_shapeTablePtr[dataValIndex];
+    pppShapeAnimData* shapeAnim = static_cast<pppShapeAnimData*>(shape->m_animData);
+    {
+        u16 prevFrame = work->m_shapePrevFrame;
+#if TARGET_PC
+        // the pointer through int truncated and sign-extended it on x64 (0xffffffff8113....,
+        // reached once the file list draws the user's saves: CMenuPcs::DrawLoadMenu)
+        short shapeOffset = (shapeAnim->m_frames + prevFrame)->m_shapeOffset;
+#else
+        short shapeOffset = *reinterpret_cast<short*>(
+            reinterpret_cast<int>(shapeAnim) + prevFrame * sizeof(pppShapeAnimFrame) +
+            offsetof(pppShapeAnimData, m_frames));
+#endif /* TARGET_PC */
+        shapeEntry = reinterpret_cast<tagOAN3_SHAPE*>(
+            reinterpret_cast<unsigned char*>(shapeAnim) + shapeOffset);
+    }
+
+    pppCopyMatrix(localBase, obj->m_object.m_localMatrix);
+    pppUnitMatrix(initMtx);
+
+    drawScale = step->m_scaleStart;
+    scaleStepDelta = (drawScale - step->m_scaleEnd) / countMinusOne;
+    trailStep = step->m_stepDistance * ppvMng->m_scale.x;
+
+    history = work->m_posHistory;
+    curIndex = work->m_head;
+    nextIndex = curIndex + 1;
+    lastIndex = work->m_count - 1;
+    curX = history[curIndex].x;
+    curY = history[curIndex].y;
+    curZ = history[curIndex].z;
+    segBaseX = curX;
+    segBaseY = curY;
+    segBaseZ = curZ;
+    if (curIndex == lastIndex) {
+        nextIndex = 0;
+    }
+    nextBaseX = history[nextIndex].x;
+    nextBaseY = history[nextIndex].y;
+    nextBaseZ = history[nextIndex].z;
+    segDx = nextBaseX - curX;
+    segDy = nextBaseY - curY;
+    segDz = nextBaseZ - curZ;
+    zeroVec.z = 0.0f;
+    zeroVec.y = 0.0f;
+    zeroVec.x = 0.0f;
+    initialSeg.x = segDx;
+    initialSeg.y = segDy;
+    initialSeg.z = segDz;
+    segLen = PSVECDistance(&zeroVec, &initialSeg);
+    segRemain = segLen;
+
+    if (step->m_drawFirst == 0) {
+        goto update_step;
+    }
+
+draw_loop:
+    pos.x = curX;
+    pos.y = curY;
+    pos.z = curZ;
+
+    if (step->m_worldSpaceMode == 0) {
+        PSMTXScaleApply(obj->m_object.m_localMatrix.value, obj->m_object.m_drawMatrix.value,
+                        localBase.value[0][0] * (drawScale * ppvMng->m_scale.x),
+                        localBase.value[1][1] * (drawScale * ppvMng->m_scale.y),
+                        localBase.value[2][2] * (drawScale * ppvMng->m_scale.z));
+        PSMTXMultVec(ppvWorldMatrix, &pos, &pos);
+        PSMTXCopy(obj->m_object.m_drawMatrix.value, drawMtx.value);
+    } else if (step->m_worldSpaceMode == 1) {
+        pppUnitMatrix(drawMtx);
+        drawMtx.value[0][0] = drawScale * (localBase.value[0][0] * ppvMng->m_scale.x);
+        drawMtx.value[1][1] = drawScale * (localBase.value[1][1] * ppvMng->m_scale.y);
+        drawMtx.value[2][2] = drawScale * (localBase.value[2][2] * ppvMng->m_scale.z);
+        PSMTXMultVec(ppvCameraMatrix, &pos, &pos);
+    }
+
+    drawMtx.value[0][3] = pos.x;
+    drawMtx.value[1][3] = pos.y;
+    drawMtx.value[2][3] = pos.z;
+
+    if (step->m_zDisable) {
+        zEnable = 0;
+    } else {
+        zEnable = 1;
+    }
+    pppSetDrawEnv(0, &drawMtx, (step->m_useEnvDepth != 0) ? step->m_envDepth : 0.0f, 0,
+                  step->m_drawA, step->m_blendMode, 0, zEnable, 1, 0);
+
+    {
+        GXColor amb;
+        amb.r = (u8)colorStart.x;
+        amb.g = (u8)colorStart.y;
+        amb.b = (u8)colorStart.z;
+        amb.a = (u8)colorStart.w;
+        GXSetChanAmbColor(GX_COLOR0A0, amb);
+    }
+
+    pppSetBlendMode(step->m_blendMode);
+    pppDrawShp(shapeEntry, ppvEnv->m_materialSetPtr, step->m_blendMode);
+
+update_step:
+    count--;
+    if (count == 0) {
+        return;
+    }
+
+    colorStart.x -= colorStepR;
+    colorStart.y -= colorStepG;
+    colorStart.z -= colorStepB;
+    colorStart.w -= colorStepA;
+    drawScale -= scaleStepDelta;
+    if (trailStep <= 0.0f) {
+        return;
+    }
+advance_segment:
+    if (segRemain >= trailStep) {
+        curX = (segDx * segCursor) / segLen;
+        curY = (segDy * segCursor) / segLen;
+        curZ = (segDz * segCursor) / segLen;
+        curX += segBaseX;
+        curY += segBaseY;
+        curZ += segBaseZ;
+        segCursor += trailStep;
+        segRemain -= trailStep;
+        goto draw_loop;
+    }
+
+    if (nextIndex++ == lastIndex) {
+        nextIndex = 0;
+    }
+    if (nextIndex == curIndex) {
+        return;
+    }
+
+move_next_segment:
+    segCursor -= segLen;
+    segBaseX = nextBaseX;
+    segBaseY = nextBaseY;
+    segBaseZ = nextBaseZ;
+    segDy = (nextBaseY = history[nextIndex].y) - segBaseY;
+    segDz = (nextBaseZ = history[nextIndex].z) - segBaseZ;
+    segDx = (nextBaseX = history[nextIndex].x) - segBaseX;
+    zeroVecB.z = 0.0f;
+    zeroVecB.y = 0.0f;
+    zeroVecB.x = 0.0f;
+    seg.x = segDx;
+    seg.y = segDy;
+    seg.z = segDz;
+    segLen = PSVECDistance(&zeroVecB, &seg);
+    segRemain += segLen;
+    goto advance_segment;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80088e4c
+ * PAL Size: 992b
+ * EN Address: 0x800887E8
+ * EN Size: 992b
+ * JP Address: 0x80088254
+ * JP Size: 992b
+ */
+void pppKeShpTail2X(struct pppKeShpTail2X* obj, pppKeShpTail2XStep* step, _pppCtrlTable* ctrlTable)
+{
+    KeShpTail2XWork* work;
+    pppFMATRIX outMatrix;
+    Vec historyPos ATTRIBUTE_ALIGN(8);
+    Vec initPos ATTRIBUTE_ALIGN(8);
+    Vec pos ATTRIBUTE_ALIGN(8);
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    work = (KeShpTail2XWork*)(obj->m_object.m_workArea + ctrlTable->m_serializedDataOffsets[0]);
+
+    if (obj->m_object.m_graphId == 0) {
+        if (step->m_worldSpaceMode == 0) {
+            initPos.x = obj->m_object.m_localMatrix.value[0][3];
+            initPos.y = obj->m_object.m_localMatrix.value[1][3];
+            initPos.z = obj->m_object.m_localMatrix.value[2][3];
+        } else if (step->m_worldSpaceMode == 1) {
+            pppMulMatrix(outMatrix, ppvMng->m_matrix, obj->m_object.m_localMatrix);
+            initPos.x = outMatrix.value[0][3];
+            initPos.y = outMatrix.value[1][3];
+            initPos.z = outMatrix.value[2][3];
+        }
+
+        pppCopyVector(historyPos, initPos);
+
+        Vec* history = work->m_posHistory;
+        s32 count = work->m_count;
+        for (; count > 0; count--) {
+            pppCopyVector(*history, historyPos);
+            history++;
+        }
+    }
+
+    if (work->m_head == 0) {
+        work->m_head = work->m_count;
+    }
+    work->m_head--;
+
+    if (step->m_worldSpaceMode == 0) {
+        pos.x = obj->m_object.m_localMatrix.value[0][3];
+        pos.y = obj->m_object.m_localMatrix.value[1][3];
+        pos.z = obj->m_object.m_localMatrix.value[2][3];
+    } else if (step->m_worldSpaceMode == 1) {
+        pppMulMatrix(outMatrix, ppvMng->m_matrix, obj->m_object.m_localMatrix);
+        pos.x = outMatrix.value[0][3];
+        pos.y = outMatrix.value[1][3];
+        pos.z = outMatrix.value[2][3];
+    }
+
+    pppCopyVector(work->m_posHistory[work->m_head], pos);
+
+    {
+        pppShapeAnimData* shape =
+            static_cast<pppShapeAnimData*>(ppvEnv->m_shapeTablePtr[step->m_dataValIndex]->m_animData);
+        u16 shapeFrame;
+        pppShapeAnimFrame* frameEntry;
+
+        shapeFrame = work->m_shapeFrame;
+        work->m_shapePrevFrame = shapeFrame;
+
+        work->m_frameAcc += step->m_frameStep;
+        frameEntry = &shape->m_frames[shapeFrame];
+        if (work->m_frameAcc >= frameEntry->m_duration) {
+            work->m_frameAcc -= frameEntry->m_duration;
+            work->m_shapeFrame++;
+            if (work->m_shapeFrame >= shape->m_frameCount) {
+                if ((frameEntry->m_flags & 0x80) != 0) {
+                    work->m_shapeFrame = 0;
+                    work->m_frameAcc = 0;
+                } else {
+                    work->m_frameAcc = 0;
+                    work->m_shapeFrame--;
+                }
+            }
+        }
+    }
+}

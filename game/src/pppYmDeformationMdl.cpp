@@ -1,0 +1,333 @@
+#include "ffcc/pppYmDeformationMdl.h"
+#include "global.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/mapmesh.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppYmEnv.h"
+#include "ffcc/pppTypes.h"
+#include "ffcc/textureman.h"
+
+#include <dolphin/gx.h>
+#include <dolphin/mtx.h>
+#include "ffcc/ppp_linkage.h"
+#if TARGET_PC
+extern "C" float port_p5_ws_cull_scale(void);   // port/p5/picture.cpp: 1 unless widescreen is on
+#endif /* TARGET_PC */
+
+STATIC_ASSERT(offsetof(_pppPObject, m_workArea) == 0x80);
+
+typedef VYmDeformationMdl YmDeformationMdlState;
+
+static inline YmDeformationMdlState* DeformationMdlState(pppYmDeformationMdl* object, _pppCtrlTable* ctrl)
+{
+    return reinterpret_cast<YmDeformationMdlState*>(
+        object->m_workArea + ctrl->m_serializedDataOffsets[2]);
+}
+
+static inline VColor* DeformationMdlColorInfo(pppYmDeformationMdl* object, _pppCtrlTable* ctrl)
+{
+    return reinterpret_cast<VColor*>(
+        object->m_workArea + ctrl->m_serializedDataOffsets[1]);
+}
+
+static inline _pppEnvSt* DeformationMdlEnv()
+{
+    return ppvEnv;
+}
+
+static inline Mtx& CameraMatrix()
+{
+    return CameraPcs.m_cameraMatrix;
+}
+
+static inline Mtx44& CameraScreenMatrix()
+{
+    return CameraPcs.m_screenMatrix;
+}
+
+static inline float DeformationMdlZero()
+{
+    return 0.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 264b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void SetUpIndWarp(VYmDeformationMdl* work)
+{
+    Mtx rotMtx;
+    float indMtx[2][3];
+
+    GXSetNumIndStages(1);
+    GXSetIndTexOrder(GX_INDTEXSTAGE0, GX_TEXCOORD1, GX_TEXMAP1);
+    GXSetTevIndWarp(GX_TEVSTAGE0, GX_INDTEXSTAGE0, GX_TRUE, GX_FALSE, GX_ITM_0);
+    GXSetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+
+    if ((work->m_angle == 0) || (work->m_angle == 0x168)) {
+        work->m_angle = 1;
+    }
+
+    PSMTXRotRad(rotMtx, 'z', 0.017453292f * (float)work->m_angle);
+    indMtx[0][0] = rotMtx[0][0] * work->m_scale;
+    indMtx[0][1] = rotMtx[0][1] * work->m_scale;
+    indMtx[0][2] = DeformationMdlZero();
+    indMtx[1][0] = rotMtx[1][0] * work->m_scale;
+    indMtx[1][1] = rotMtx[1][1] * work->m_scale;
+    indMtx[1][2] = DeformationMdlZero();
+    GXSetIndTexMtx(GX_ITM_0, indMtx, 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 120b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void DisableIndWarp()
+{
+    Mtx rotMtx;
+    float indMtx[2][3];
+    const float zero = 0.0f;
+
+    GXSetTevDirect(GX_TEVSTAGE1);
+    GXSetNumIndStages(0);
+    GXSetIndTexCoordScale(GX_INDTEXSTAGE0, GX_ITS_1, GX_ITS_1);
+
+    PSMTXRotRad(rotMtx, 'z', zero);
+    indMtx[0][0] = zero;
+    indMtx[0][1] = zero;
+    indMtx[0][2] = zero;
+    indMtx[1][0] = zero;
+    indMtx[1][1] = zero;
+    indMtx[1][2] = zero;
+    GXSetIndTexMtx(GX_ITM_0, indMtx, 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d19f0
+ * PAL Size: 1384b
+ * EN Address: 0x800D11BC
+ * EN Size: 1384b
+ * JP Address: 0x800CEDA4
+ * JP Size: 1384b
+ */
+void pppRenderYmDeformationMdl(pppYmDeformationMdl* pppYmDeformationMdl, pppYmDeformationMdlStep* step, _pppCtrlTable* ctrl)
+{
+    YmDeformationMdlState* state = DeformationMdlState(pppYmDeformationMdl, ctrl);
+    VColor* colorInfo;
+    CMapMesh* model;
+    Mtx indWarpMtx;
+    Mtx44 screenMtx;
+    Mtx cameraMtx;
+    Mtx texMtx;
+    int textureIndex = 0;
+    int left;
+    int top;
+    int width;
+    int height;
+    _GXTexObj* backTexture;
+    CTexture* texture;
+
+    if (step->m_dataValIndex == 0xFFFF) {
+        return;
+    }
+
+    _pppEnvSt* env = DeformationMdlEnv();
+    model = env->m_mapMeshPtr[step->m_dataValIndex];
+    colorInfo = DeformationMdlColorInfo(pppYmDeformationMdl, ctrl);
+    texture = model->GetTexture(env->m_materialSetPtr, textureIndex);
+
+    PSMTXIdentity(indWarpMtx);
+    pppSetBlendMode(0);
+    _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+
+    u8 zEnable;
+    if (step->m_disableZ) {
+        zEnable = 0;
+    } else {
+        zEnable = 1;
+    }
+    pppSetDrawEnv(
+        &colorInfo->m_color, &pppYmDeformationMdl->m_drawMatrix, step->m_envDepth, step->m_lightTarget,
+        step->m_fogIndex, step->m_blendMode, step->m_cullMode,
+        zEnable, 1, 0);
+
+    GXSetNumTevStages(1);
+    GXSetNumTexGens(2);
+    GXSetNumChans(1);
+    _GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
+    _GXSetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_RED);
+    _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP1);
+    _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+    _GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_TEXA, GX_CC_ZERO);
+    _GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    _GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_TEXA);
+    _GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+
+    pppSetBlendMode(step->m_blendMode);
+    if (step->m_blendMode == 0) {
+        _GXSetBlendMode(GX_BM_BLEND, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_AND);
+    }
+    if (step->m_blendMode == 3) {
+        _GXSetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_INVSRCALPHA, GX_LO_AND);
+        _GXSetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+    }
+
+    _GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD0, GX_TEXMAP1, GX_COLOR_NULL);
+    _GXSetTevOp(GX_TEVSTAGE1, GX_REPLACE);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_INDEX16);
+    GXSetVtxDesc(GX_VA_NRM, GX_INDEX16);
+    GXSetVtxDesc(GX_VA_CLR0, GX_INDEX16);
+    GXSetVtxDesc(GX_VA_TEX0, GX_INDEX16);
+
+    left = 0;
+    top = 0;
+    width = 0x280;
+    height = 0x1c0;
+    backTexture = Graphic.GetBackBufferRect(left, top, width, height, 0);
+    if (backTexture != 0) {
+        PSMTXIdentity(texMtx);
+        PSMTX44Copy(CameraScreenMatrix(), screenMtx);
+        PSMTXCopy(CameraMatrix(), cameraMtx);
+
+        texMtx[0][0] = screenMtx[0][0];
+        texMtx[1][0] = screenMtx[1][0];
+        texMtx[2][0] = screenMtx[2][0];
+        texMtx[0][1] = screenMtx[0][1];
+        texMtx[1][1] = screenMtx[1][1];
+        texMtx[2][1] = screenMtx[2][1];
+        texMtx[0][2] = screenMtx[0][2];
+        texMtx[1][2] = screenMtx[1][2];
+        texMtx[2][2] = screenMtx[2][2];
+        texMtx[0][0] = texMtx[0][0] * (320.0f / (float)width);
+#if TARGET_PC
+        texMtx[0][0] *= port_p5_ws_cull_scale();   // widescreen: the screen copy is the widened picture
+#endif /* TARGET_PC */
+        texMtx[1][1] = texMtx[1][1] * -(224.0f / (float)height);
+        texMtx[0][2] = -0.5f;
+        texMtx[1][2] = -0.5f;
+        texMtx[2][2] = -1.0f;
+        PSMTXConcat(texMtx, pppYmDeformationMdl->m_drawMatrix.value, texMtx);
+        GXLoadTexMtxImm(texMtx, 0x1E, GX_MTX3x4);
+        GXSetTexCoordGen2(GX_TEXCOORD0, GX_TG_MTX3x4, GX_TG_POS, 0x1E, GX_FALSE, GX_PTIDENTITY);
+        GXSetTexCoordGen2(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, GX_FALSE, GX_PTIDENTITY);
+        SetUpIndWarp(state);
+
+        GXLoadTexObj(backTexture, GX_TEXMAP0);
+        GXLoadTexObj(&texture->m_texObj, GX_TEXMAP1);
+        pppDrawMesh(reinterpret_cast<pppModelSt*>(model), pppYmDeformationMdl->m_drawMatrixPtr, 0);
+
+        DisableIndWarp();
+
+        _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        _GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        pppInitBlendMode();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d1f58
+ * PAL Size: 308b
+ * EN Address: 0x800D1724
+ * EN Size: 308b
+ * JP Address: 0x800CF30C
+ * JP Size: 308b
+ */
+void pppFrameYmDeformationMdl(pppYmDeformationMdl* pppYmDeformationMdl, pppYmDeformationMdlStep* step, _pppCtrlTable* ctrl)
+{
+    YmDeformationMdlState* state;
+
+    if ((ppvUserStopPartF == 0) &&
+        ((state = DeformationMdlState(pppYmDeformationMdl, ctrl)),
+         (step->m_dataValIndex != 0xFFFF))) {
+        CalcGraphValue(
+            pppYmDeformationMdl, step->m_graphId, state->m_scale, state->m_values[0],
+            state->m_values[1], step->m_scaleValueAdd, step->m_scaleVelocityAdd,
+            step->m_scaleAccelerationAdd);
+        CalcGraphValue(
+            pppYmDeformationMdl, step->m_graphId, state->m_values[2], state->m_values[3],
+            state->m_values[4], step->m_angleValueAdd, step->m_angleVelocityAdd,
+            step->m_angleAccelerationAdd);
+
+        if (ppvIsLoopCalc == 0) {
+            if (state->m_direction != 0) {
+                state->m_angle = state->m_angle + (int)state->m_values[2];
+                if (state->m_angle > step->m_angleLimit) {
+                    state->m_direction = 0;
+                }
+            } else {
+                state->m_angle = state->m_angle - (int)state->m_values[2];
+                if ((int)state->m_angle < -(int)step->m_angleLimit) {
+                    state->m_direction = 1;
+                }
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d208c
+ * PAL Size: 4b
+ * EN Address: 0x800D1858
+ * EN Size: 4b
+ * JP Address: 0x800CF440
+ * JP Size: 4b
+ */
+void pppDestructYmDeformationMdl(pppYmDeformationMdl*, _pppCtrlTable*)
+{
+    return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d2090
+ * PAL Size: 48b
+ * EN Address: 0x800D185C
+ * EN Size: 48b
+ * JP Address: 0x800CF444
+ * JP Size: 52b
+ */
+void pppConstruct2YmDeformationMdl(pppYmDeformationMdl* pppYmDeformationMdl_, _pppCtrlTable* ctrl)
+{
+    float value = 0.0f;
+    YmDeformationMdlState* state = DeformationMdlState(pppYmDeformationMdl_, ctrl);
+
+    state->m_scale = state->m_values[0] = state->m_values[1] = value;
+    state->m_values[2] = state->m_values[3] = state->m_values[4] = value;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d20c0
+ * PAL Size: 64b
+ * EN Address: 0x800D188C
+ * EN Size: 64b
+ * JP Address: 0x800CF478
+ * JP Size: 68b
+ */
+void pppConstructYmDeformationMdl(pppYmDeformationMdl* pppYmDeformationMdl_, _pppCtrlTable* ctrl)
+{
+    float zero = 0.0f;
+    YmDeformationMdlState* state = DeformationMdlState(pppYmDeformationMdl_, ctrl);
+
+    state->m_angle = 0;
+    state->m_direction = 1;
+    state->m_scale = state->m_values[0] = state->m_values[1] = zero;
+    state->m_values[2] = state->m_values[3] = state->m_values[4] = zero;
+}

@@ -1,0 +1,201 @@
+ffcc-pc patch 0031: the start of a session doesn't flood the link
+
+Why (ffcc-pc, 2026-12-29): two things sent far more than a slow link carries before the first tick.
+- The host's mod set went out "every 30 ticks" until every peer confirmed it, but no tick runs before that: one copy per pump.
+- The state transfer (the host's card, 225 KB packed) used the LAN budget on every transport but ICE: 256 KiB at once, and
+  all of it again after 40 ms without an ACK. Over the internet any round trip above 40 ms repeated it; on a 50 KB/s link
+  that drops, 27 MB went out in one 5 s window.
+A session over a wireless link measured slow and uneven sent 2,213 datagrams (1.8 MB) in its first 5 s and was refused after
+4 s as "mod_set_not_agreed", although both sides had the same set.
+
+What: the mod set goes out at most every 100 ms (RB_MODSET_RESEND_MS; 0: every pump). The transfer takes the ICE pacing on
+every transport (RNET_STATE_PACED=0: the old rule), with no resend sooner than twice the measured round trip (patch 0030)
+and the wait growing by half at each timeout, to 1 s. A peer that has polled but never answered is given up after 10 s
+instead of 4 (START_GATES_PROGRESS=0 keeps 4). A peer that answers "no" is still refused at once.
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -228,6 +228,8 @@ struct RNetRbDriver {
+     uint8_t  modset_ok;         /* ...and it finished in agreement */
+     uint8_t  modset_sent;
+     uint32_t modset_since_ms;
++    uint32_t modset_sent_ms;    /* ffcc-pc patch 0031: when the host last sent its set */
++    uint32_t modset_resend_ms;  /* ffcc-pc patch 0031: at most one copy in this many ms (0: one every pump, upstream) */
+     char     modset_reason[96];
+     uint8_t  ident_sent;
+     uint8_t  ident_owed;         /* a peer repeated its IDENT: it may lack ours */
+@@ -1500,6 +1502,8 @@ static uint8_t rb_gate_pre_admit_hold(void *ctx, uint32_t sim, uint32_t wire,
+  * and an answer lost on the link would otherwise end the match on the bound.
+  */
+ #define RB_MODSET_TIMEOUT_MS 4000u
++#define RB_MODSET_TIMEOUT_POLLED_MS 10000u   /* ffcc-pc patch 0031: once the peer is known to be there; an answer can
++                                              * take seconds on a full link */
+ 
+ static void rb_modset_fail(RNetRbDriver *d, const char *why)
+ {
+@@ -1542,12 +1546,16 @@ static void rb_modset_pump(RNetRbDriver *d)
+     if (host) {
+         /* Publish, then wait to be told it can be honoured. Re-sent while
+          * unanswered: this is one packet and the link may drop it. */
+-        if (!d->modset_sent || (d->sim % 30u) == 0u) {
++        /* ffcc-pc patch 0031: paced by the clock. sim stands at 0 until this is settled, so upstream's "every 30
++         * ticks" was every pump, hundreds a second, on the link the answer has to come back on. */
++        if (!d->modset_sent || (uint32_t)(rb_now(d) - d->modset_sent_ms) >= d->modset_resend_ms) {
+             /* Validation (FORCE_MODSET="<text>"): publish a set the peer
+              * genuinely cannot match, so the refusal can be proven to fire. */
+             const char *t = d->force_modset[0] ? d->force_modset : d->local_modset;
+-            if (rnet_session_send_modset(s, t) == 0)
++            if (rnet_session_send_modset(s, t) == 0) {
+                 d->modset_sent = 1u;
++                d->modset_sent_ms = rb_now(d);
++            }
+         }
+         while (rnet_session_take_modset_ack(s, &status, reason, sizeof(reason))) {
+             uint32_t bit = rb_from_bit(d, rnet_session_rb_last_take_from(s));
+@@ -1619,7 +1627,8 @@ static void rb_modset_pump(RNetRbDriver *d)
+         }
+     }
+ 
+-    if ((uint32_t)(rb_now(d) - d->modset_since_ms) > RB_MODSET_TIMEOUT_MS)
++    if ((uint32_t)(rb_now(d) - d->modset_since_ms) >
++        (d->start_gates_progress ? RB_MODSET_TIMEOUT_POLLED_MS : RB_MODSET_TIMEOUT_MS))
+     {
+         char why[160];
+         if (host)
+@@ -1930,6 +1939,7 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
+     d->tiphold_fix = rb_env_int(d, "TIPHOLD_FIX", 1, 0, 1);   /* ffcc-pc patch 0023 */
+     d->retry_hold = rb_env_int(d, "RETRY_HOLD", 1, 0, 1);   /* ffcc-pc patch 0029 */
++    d->modset_resend_ms = (uint32_t)rb_env_int(d, "MODSET_RESEND_MS", 100, 0, 5000);   /* ffcc-pc patch 0031 */
+     /* ffcc-pc patch 0015 (see rb_request_missing_frame_commits) */
+     d->boot_commit_request = rb_env_int(d, "BOOT_COMMIT_REQUEST", 1, 0, 1);
+     d->drop_commit_tick = rb_env_int(d, "DROP_COMMIT", -1, 0, 0x3fffffff);
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -1698,11 +1698,35 @@ static int state_transport_is_ice(const RNetSession *s)
+     return s != NULL && (s->transport.mode == RNET_TRANSPORT_ICE || s->transport.mode == RNET_TRANSPORT_ICE_HUB);
+ }
+ 
++/* ffcc-pc patch 0031: every transport takes the ICE pacing. The "LAN" budget (256 KiB at once, all of it again after
++ * 40 ms without an ACK) is also what a hub over the internet used: any round trip above 40 ms sent everything twice, and
++ * a slow link never got out of it (27 MB in 5 s for a 225 KB blob). RNET_STATE_PACED=0: the old rule, the control. */
++#define RNET_STATE_PACED_ACK_TO_MAX_MS 1000u
++static int state_paced(const RNetSession *s)
++{
++    static int on = -1;
++    if (on < 0)
++    {
++        const char *v = getenv("RNET_STATE_PACED");
++        on = !(v != NULL && v[0] == '0');
++    }
++    return s != NULL && (on || state_transport_is_ice(s));
++}
++
++/* No resend sooner than twice the link's measured round trip. */
++static rnet_u32 state_ack_timeout_floor(const RNetSession *s)
++{
++    const rnet_u32 rtt = rnet_session_link_rtt_ms(s);
++    const rnet_u32 ms = 2u * rtt + 20u;
++    return ms < RNET_STATE_ICE_ACK_TO_MIN_MS ? RNET_STATE_ICE_ACK_TO_MIN_MS
++           : ms > RNET_STATE_PACED_ACK_TO_MAX_MS ? RNET_STATE_PACED_ACK_TO_MAX_MS : ms;
++}
++
+ static void state_pacing_reset(RNetSession *s)
+ {
+     if (s == NULL)
+         return;
+-    if (state_transport_is_ice(s))
++    if (state_paced(s))
+     {
+         rnet_u32 cwnd = RNET_STATE_ICE_CWND_START;
+         rnet_u32 chunks = RNET_STATE_ICE_CHUNKS_START;
+@@ -1721,6 +1745,8 @@ static void state_pacing_reset(RNetSession *s)
+         s->tx.cwnd = cwnd;
+         s->tx.chunks_cap = chunks;
+         s->tx.ack_timeout_ms = RNET_STATE_ICE_ACK_TO_START_MS;
++        if (s->tx.ack_timeout_ms < state_ack_timeout_floor(s))
++            s->tx.ack_timeout_ms = state_ack_timeout_floor(s);
+     }
+     else
+     {
+@@ -1732,7 +1758,7 @@ static void state_pacing_reset(RNetSession *s)
+ 
+ static void state_pacing_on_ack_progress(RNetSession *s)
+ {
+-    if (s == NULL || !state_transport_is_ice(s))
++    if (s == NULL || !state_paced(s))
+         return;
+     /* Additive increase: +8 KiB and +2 chunks/pump per advancing ACK. */
+     if (s->tx.cwnd < RNET_STATE_ICE_CWND_MAX)
+@@ -1747,17 +1773,17 @@ static void state_pacing_on_ack_progress(RNetSession *s)
+         if (s->tx.chunks_cap > RNET_STATE_ICE_CHUNKS_MAX)
+             s->tx.chunks_cap = RNET_STATE_ICE_CHUNKS_MAX;
+     }
+-    if (s->tx.ack_timeout_ms > RNET_STATE_ICE_ACK_TO_MIN_MS)
++    if (s->tx.ack_timeout_ms > state_ack_timeout_floor(s))
+     {
+         s->tx.ack_timeout_ms -= 5u;
+-        if (s->tx.ack_timeout_ms < RNET_STATE_ICE_ACK_TO_MIN_MS)
+-            s->tx.ack_timeout_ms = RNET_STATE_ICE_ACK_TO_MIN_MS;
+     }
++    if (s->tx.ack_timeout_ms < state_ack_timeout_floor(s))
++        s->tx.ack_timeout_ms = state_ack_timeout_floor(s);
+ }
+ 
+ static void state_pacing_on_timeout(RNetSession *s)
+ {
+-    if (s == NULL || !state_transport_is_ice(s))
++    if (s == NULL || !state_paced(s))
+         return;
+     /* Multiplicative decrease — juice/TURN drop when we outrun the relay. */
+     s->tx.cwnd /= 2u;
+@@ -1766,9 +1792,9 @@ static void state_pacing_on_timeout(RNetSession *s)
+     s->tx.chunks_cap /= 2u;
+     if (s->tx.chunks_cap < RNET_STATE_ICE_CHUNKS_MIN)
+         s->tx.chunks_cap = RNET_STATE_ICE_CHUNKS_MIN;
+-    s->tx.ack_timeout_ms += 20u;
+-    if (s->tx.ack_timeout_ms > RNET_STATE_ICE_ACK_TO_MAX_MS)
+-        s->tx.ack_timeout_ms = RNET_STATE_ICE_ACK_TO_MAX_MS;
++    s->tx.ack_timeout_ms += s->tx.ack_timeout_ms / 2u;   /* ffcc-pc patch 0031: upstream +20 ms, at most 180 */
++    if (s->tx.ack_timeout_ms > RNET_STATE_PACED_ACK_TO_MAX_MS)
++        s->tx.ack_timeout_ms = RNET_STATE_PACED_ACK_TO_MAX_MS;
+     /* Decay sticky so the next transfer does not restart at a failed peak. */
+     if (s->state_sticky_cwnd > s->tx.cwnd)
+         s->state_sticky_cwnd = s->tx.cwnd;
+@@ -1778,7 +1804,7 @@ static void state_pacing_on_timeout(RNetSession *s)
+ 
+ static void state_pacing_remember_success(RNetSession *s)
+ {
+-    if (s == NULL || !state_transport_is_ice(s))
++    if (s == NULL || !state_paced(s))
+         return;
+     if (s->tx.cwnd > s->state_sticky_cwnd)
+         s->state_sticky_cwnd = s->tx.cwnd;
+@@ -1970,7 +1996,7 @@ static void state_drive_sender(RNetSession *s)
+     rnet_u32 window_end;
+     rnet_u32 min_ack;
+     rnet_u32 sent_this_pump = 0;
+-    const int is_ice = state_transport_is_ice(s);
++    const int is_ice = state_paced(s);
+     const rnet_u64 kBeginRetransmitMs = is_ice ? 80ULL : 40ULL;
+     rnet_u32 cwnd;
+     rnet_u32 chunks_cap;
+@@ -2114,7 +2140,7 @@ static void state_drive_sender(RNetSession *s)
+                 "rnet_state: xfer_id=%u op=%u %u/%u acked (%u KiB/s) cwnd=%u chunks=%u to=%ums%s%s\n",
+                 (unsigned)s->tx.xfer_id, (unsigned)s->tx.op, (unsigned)min_ack,
+                 (unsigned)s->tx.total, kib_s, (unsigned)s->tx.cwnd, (unsigned)s->tx.chunks_cap,
+-                (unsigned)s->tx.ack_timeout_ms, is_ice ? " (ice)" : "", rcv);
++                (unsigned)s->tx.ack_timeout_ms, is_ice ? " (paced)" : "", rcv);
+         s->tx.last_progress_log_ms = now;
+         s->tx.last_progress_acked = min_ack;
+     }
+@@ -2279,7 +2305,7 @@ static void state_on_chunk(RNetSession *s, const RNetDecodedPacket *pkt)
+         rnet_u64 now = session_now(s);
+         /* ICE: ACK every chunk so the sender's cwnd can grow without waiting
+          * on a 4ms coalesce that fights TURN RTT. LAN keeps light coalescing. */
+-        if (state_transport_is_ice(s) || now - rx->last_ack_ms >= 4ULL ||
++        if (state_paced(s) || now - rx->last_ack_ms >= 4ULL ||
+             rx->contiguity >= rx->total)
+         {
+             state_rx_send_ack(s, rx);

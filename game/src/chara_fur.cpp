@@ -1,0 +1,1861 @@
+#include "ffcc/chara_fur.h"
+#include "ffcc/joybusconst.h"
+#include "ffcc/cardconst.h"
+#include "global.h"
+#include "ffcc/chara.h"
+#include "ffcc/charaobj.h"
+#include "ffcc/cflat_data.h"
+#include "ffcc/math.h"
+#include "ffcc/mesmenu.h"
+#include "ffcc/gobject.h"
+#include "ffcc/game.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/linkage.h"
+#include "ffcc/materialman.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/p_chara.h"
+#include "ffcc/p_menu.h"
+#include "ffcc/p_light.h"
+#include "ffcc/p_tina.h"
+#include "ffcc/partMng.h"
+#include "ffcc/pad.h"
+#include "ffcc/ptrarray_fwd.h"
+#include "ffcc/sound.h"
+#include "ffcc/system.h"
+#include "ffcc/textureman.h"
+#include "ffcc/cflat_runtime2.h"
+
+#include <stddef.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdlib.h>
+#include <string.h>
+#if TARGET_PC
+#include "../../port/gekko/kernels.h"   // the paired-single asm in C
+#include "../../port/dm/gc_ptr.h"       // be16: display lists stay big-endian
+extern "C" void port_gx_split_frame(const char* who);   // port/main.cpp
+extern "C" void port_fur_probe_capture(const void* base);   // port/debug/fur_probe.cpp (FFCC_FUR_PROBE)
+// port/p7/mog_game.cpp: Mog's fur painted in multiplayer. The pad the painting
+// reads (0 unless mog_multiplayer is on in a multiplayer stage: then the painter's, the seat whose party
+// object is in the paint mode), and 1 when that painter's pad has no stick (a GBA): the D-pad moves the
+// cursor, and pushed past the picture's edge turns him, as the GameCube pad's stick and D-pad do
+extern "C" int port_mog_fur_port(void);
+extern "C" int port_mog_fur_dpad(void);
+// the observer (reads only): the frame's turn buttons, his pose state and the comment he makes (-1 none)
+extern "C" void port_mog_fur_seen(int rotateButtons, int state, int message);
+// a draw's bind of the model's texture set is put back after it (port/p5/poses.cpp), so the fur, drawn after
+// the body and painted between draws, binds its own model's set for as long as it reads the materials
+extern "C" int port_p5_model_lend(CChara::CModel* model, int phase);
+namespace {
+struct PortFurBind {
+	CChara::CModel* m_model;
+	int m_lent;
+	PortFurBind(CChara::CModel* model, CMaterialSet* set, CTextureSet* textures)
+		: m_model(model), m_lent(port_p5_model_lend(model, 0))
+	{
+		if (m_lent) {
+			set->SetTextureSet(textures);
+		}
+	}
+	~PortFurBind()
+	{
+		if (m_lent) {
+			port_p5_model_lend(m_model, 1);
+		}
+	}
+};
+}
+#endif /* TARGET_PC */
+
+#ifdef VERSION_GCCJGC
+#include <math.h>
+#else
+extern "C" {
+double atan2(double, double);
+double sqrt(double);
+}
+#endif
+
+STATIC_ASSERT(sizeof(CChara::MogFurState) == 0x2054);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_dirty) == 0x2000);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_cursorX) == 0x2008);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_cursorY) == 0x200C);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_timestamp) == 0x2010);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_score) == 0x2014);
+STATIC_ASSERT(offsetof(CChara::MogFurState, m_alphaScore) == 0x2050);
+
+struct MogWorkState
+{
+    int m_state;
+    int m_frameCount;
+    int m_pickTicks;
+    int m_idleTicks;
+    int m_offColorTicks;
+    int m_eraseTicks;
+    int m_prevScore[3];
+    int m_loopSeHandle;
+    int m_started;
+};
+
+STATIC_ASSERT(sizeof(MogWorkState) == 0x2C);
+extern MogWorkState m_mogWork;
+static float m_height;
+static void* m_pDisplayList;
+static void* m_pTexBuf;
+static unsigned int m_seed;
+
+static inline int FurTexelIndex(int x, int y, int tileRowStride)
+{
+	int index = (x / 4) * 0x10 + (y / 4) * tileRowStride;
+	index += x % 4 + (y % 4) * 4;
+	return index;
+}
+
+namespace std {
+inline double sqrt(int x)
+{
+	return ::sqrt(static_cast<double>(x));
+}
+
+inline double atan2(int y, int x)
+{
+	return ::atan2(static_cast<double>(y), static_cast<double>(x));
+}
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 176b
+ * EN Address: 0x801007FC
+ * EN Size: 252b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int nearColor(CColor src, CColor ref)
+{
+	int hits = 0;
+
+	int d = abs(static_cast<int>(src.color.r) - static_cast<int>(ref.color.r));
+	d += 7 - static_cast<int>(src.color.a);
+	hits += d <= 5 ? 1 : 0;
+
+	d = abs(static_cast<int>(src.color.g) - static_cast<int>(ref.color.g));
+	d += 7 - static_cast<int>(src.color.a);
+	hits += d <= 5 ? 1 : 0;
+
+	d = abs(static_cast<int>(src.color.b) - static_cast<int>(ref.color.b));
+	d += 7 - static_cast<int>(src.color.a);
+	hits += d <= 5 ? 1 : 0;
+
+	return hits == 3 ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 8b
+ * EN Address: 0x800FC56C
+ * EN Size: 8b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline void mySrand(int seed)
+{
+	m_seed = seed;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 44b
+ * EN Address: 0x800FC574
+ * EN Size: 48b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline int myRand(int range)
+{
+	m_seed = m_seed * 0x41C64E6D + 0x3039;
+	return (m_seed >> 16) % range;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 144b
+ * EN Address: 0x800FC5A4
+ * EN Size: 124b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static inline float myRandFPM(float scale)
+{
+	return scale * (-1.0f + (2.0f / 32767.0f) * static_cast<float>(myRand(32767)));
+}
+
+static void brush(unsigned short*, int, int, float, float, int, _GXColor, _GXColor*, _GXColor*);
+
+namespace {
+
+static inline unsigned char MogRadarType()
+{
+	return Game.m_gameWork.m_mogScoreRadarType;
+}
+
+static inline _GXColor MogBrushColor(unsigned char radarType)
+{
+	switch (radarType) {
+	case 0:
+		return CColor(0xF, 4, 4, 2).color;
+	case 1:
+		return CColor(4, 8, 0xF, 2).color;
+	case 2:
+		return CColor(4, 0xF, 4, 2).color;
+	case 3:
+		return CColor(0xF, 0xF, 0xF, 4).color;
+	case 4:
+		return CColor(0, 0, 0, 2).color;
+	default:
+		return CColor(0xF, 4, 4, 2).color;
+	}
+}
+
+static inline void StopMogLoopSe(MogWorkState& work)
+{
+	if (work.m_loopSeHandle != 0) {
+		Sound.StopSe(work.m_loopSeHandle);
+		work.m_loopSeHandle = 0;
+	}
+}
+
+} // namespace
+
+#if TARGET_PC
+static CColor s_furColor[2] = { CColor(0x80, 0x80, 0x80, 0xFF), CColor(0xF0, 0xF0, 0xF0, 0) };
+static CColor s_furColorR[2] = { CColor(0, 0, 0, 0), CColor(8, 8, 8, 0) };
+static CVector s_furVel = CVector(0.0f, 4.0f, 0.0f);
+static CVector s_furVelR = CVector(0.0f, 0.25f, 0.0f);
+static CVector s_furAccel = CVector(0.0f, 0.0f, 0.0f);
+static CVector s_furAccelR = CVector(0.0f, 0.0f, 0.0f);
+#endif
+/*
+ * --INFO--
+ * PAL Address: 0x800e3304
+ * PAL Size: 4996b
+ * EN Address: 0x800FC620
+ * EN Size: 2652b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::makeFurTex()
+{
+	CHairSet hairSet[0x20];
+
+#if TARGET_PC
+	// the same values from file scope (s_fur* above): a guarded function-local static escapes the
+	// soft reset's re-run of the unit's initializers (port/compat/ffcc_reset_sections.h)
+	CColor (&color)[2] = s_furColor;
+	CColor (&colorr)[2] = s_furColorR;
+	CVector& vel = s_furVel;
+	CVector& velr = s_furVelR;
+	CVector& accel = s_furAccel;
+	CVector& accelr = s_furAccelR;
+#else
+	static CColor color[2] = { CColor(0x80, 0x80, 0x80, 0xFF), CColor(0xF0, 0xF0, 0xF0, 0) };
+	static CColor colorr[2] = { CColor(0, 0, 0, 0), CColor(8, 8, 8, 0) };
+	static CVector vel = CVector(0.0f, 4.0f, 0.0f);
+	static CVector velr = CVector(0.0f, 0.25f, 0.0f);
+	static CVector accel = CVector(0.0f, 0.0f, 0.0f);
+	static CVector accelr = CVector(0.0f, 0.0f, 0.0f);
+#endif
+
+	mySrand(0);
+
+	float weightScale = 0.5f;
+
+	for (int i = 0; i < 0x20; i++) {
+		hairSet[i].m_vec0 = vel + velr * myRandFPM(1.0f);
+		hairSet[i].m_vec1 = accel + accelr * myRandFPM(1.0f);
+
+		hairSet[i].m_colors[0] = color[0] + colorr[0] * myRandFPM(1.0f);
+		hairSet[i].m_colors[1] = color[1] + colorr[1] * myRandFPM(1.0f);
+
+		float endY = hairSet[i].m_vec0.y + weightScale * hairSet[i].m_vec1.y;
+		if (m_height < endY) {
+			m_height = endY;
+		}
+	}
+
+	GXSetPixelFmt(GX_PF_RGBA6_Z24, GX_ZC_LINEAR);
+	_GXColor savedCopyClear = Graphic.GetCopyClearColor();
+	GXSetAlphaUpdate(GX_TRUE);
+	GXSetViewport(0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f);
+	GXSetScissor(0, 0, 0x80, 0x80);
+	_GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_AND);
+	GXSetZCompLoc(GX_FALSE);
+	_GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+	GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+	GXSetCullMode(GX_CULL_NONE);
+	GXSetNumTevStages(1);
+	_GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+	_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+	GXSetNumChans(1);
+	GXSetChanCtrl(GX_COLOR0A0, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+	GXClearVtxDesc();
+	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GXSetVtxDesc(GX_VA_CLR0, GX_DIRECT);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_CLR0, GX_CLR_RGBA, GX_RGBA8, 0);
+	GXSetTexCopySrc(0, 0, 0x80, 0x80);
+	GXSetTexCopyDst(0x80, 0x80, GX_TF_IA4, GX_FALSE);
+
+	Mtx posMtx;
+	posMtx[0][0] = 1.0f;
+	posMtx[1][0] = 0.0f;
+	posMtx[2][0] = 0.0f;
+	posMtx[0][1] = 0.0f;
+	posMtx[1][1] = 0.0f;
+	posMtx[2][1] = 1.0f;
+	posMtx[0][2] = 0.0f;
+	posMtx[1][2] = 8.0f * (-1.0f / m_height);
+	posMtx[2][2] = 0.0f;
+	posMtx[0][3] = 0.0f;
+	posMtx[1][3] = 0.0f;
+	posMtx[2][3] = 0.0f;
+
+	Mtx44 projection;
+	PSMTX44Identity(projection);
+	GXSetProjection(projection, GX_ORTHOGRAPHIC);
+
+	m_pTexBuf = Memory._Alloc(0x20000, CharaPcs.m_loadStages[CCharaPcs::LOAD_STAGE_ANIM], "chara_fur.cpp", 0xE9, 0);
+	DCInvalidateRange(m_pTexBuf, 0x20000);
+
+	float weightScale2 = 0.5f;
+	float scaleBase2 = 1.0f;
+	float quarterStep = 0.25f;
+	float layerStep = 0.125f;
+
+	for (int layer = 0; layer < 8; layer++) {
+		posMtx[2][3] -= m_height * layerStep;
+		GXLoadPosMtxImm(posMtx, GX_PNMTX0);
+		GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+
+		float layerT = static_cast<float>(layer) * layerStep;
+		float layerFactor = layerT * layerT;
+
+		CColor clearColor = color[0] * (scaleBase2 - layerFactor) + color[1] * layerFactor;
+		clearColor.color.a = 0;
+		Graphic.SetCopyClear(clearColor.color, 0xFFFFFF);
+		GXCopyTex(static_cast<unsigned char*>(m_pTexBuf) + layer * 0x4000, GX_TRUE);
+		GXSetZMode(GX_TRUE, GX_LEQUAL, GX_FALSE);
+
+		mySrand(0);
+		for (int hair = 0; hair < 0x4000; hair++) {
+			GXBegin(GX_LINESTRIP, GX_VTXFMT0, 5);
+
+			float rootX = myRandFPM(1.0f);
+			float rootZ = myRandFPM(1.0f);
+			CVector root = CVector(rootX, 0.0f, rootZ);
+
+			CHairSet& src = hairSet[myRand(0x20)];
+
+			float t = 0.0f;
+			for (int v = 0; v < 5; v++) {
+				float t2 = t * t;
+				CVector pos = root + src.m_vec0 * t + src.m_vec1 * (weightScale2 * t2);
+				float px = pos.x;
+				float py = pos.y;
+				float pz = pos.z;
+
+				CColor color = src.m_colors[0] * (scaleBase2 - t2) + src.m_colors[1] * t2;
+#if TARGET_PC
+				// d: Aurora has no write-gather pipe at 0xCC008000; the same writes as GX
+				// vertex calls (POS f32 x3, CLR0 RGBA8 as the GXColor's bytes: the u32 load is
+				// GameCube byte order only on the console).
+				GXPosition3f32(px, py, pz);
+				GXColor4u8(color.color.r, color.color.g, color.color.b, color.color.a);
+#else
+				GXWGFifo.f32 = px;
+				GXWGFifo.f32 = py;
+				GXWGFifo.f32 = pz;
+				GXWGFifo.u32 = *reinterpret_cast<unsigned int*>(&color.color);
+#endif
+				t += quarterStep;
+			}
+#if TARGET_PC
+			GXEnd(); // Aurora closes the draw here (empty on the console)
+#endif
+
+			GXBegin(GX_POINTS, GX_VTXFMT0, 5);
+			t = 0.0f;
+			for (int v = 0; v < 5; v++) {
+				float t2 = t * t;
+				CVector pos = root + src.m_vec0 * t + src.m_vec1 * (weightScale2 * t2);
+				float px = pos.x;
+				float py = pos.y;
+				float pz = pos.z;
+
+				CColor color = src.m_colors[0] * (scaleBase2 - t2) + src.m_colors[1] * t2;
+#if TARGET_PC
+				// d: as in the line strip above.
+				GXPosition3f32(px, py, pz);
+				GXColor4u8(color.color.r, color.color.g, color.color.b, color.color.a);
+#else
+				GXWGFifo.f32 = px;
+				GXWGFifo.f32 = py;
+				GXWGFifo.f32 = pz;
+				GXWGFifo.u32 = *reinterpret_cast<unsigned int*>(&color.color);
+#endif
+				t += quarterStep;
+			}
+#if TARGET_PC
+			GXEnd(); // Aurora closes the draw here (empty on the console)
+#endif
+		}
+
+		GXCopyTex(static_cast<unsigned char*>(m_pTexBuf) + layer * 0x4000, GX_TRUE);
+#if TARGET_PC
+		// 32,768 draws per layer; all 8 overflow one Aurora frame's uniform and vertex
+		// buffers (Aurora aborts). The EFB was just copied and cleared: end the Aurora frame here.
+		port_gx_split_frame("CChara::makeFurTex");
+#endif /* TARGET_PC */
+	}
+
+#if TARGET_PC
+	// FFCC_FUR_PROBE reads the 8 layers back and logs their hashes (a diagnostic)
+	port_fur_probe_capture(m_pTexBuf);
+#endif /* TARGET_PC */
+	GXPixModeSync();
+	Graphic.SetViewport();
+	Graphic.SetCopyClear(savedCopyClear, 0xFFFFFF);
+	GXSetTexCopySrc(0, 0, 0x280, 0x1C0);
+	GXCopyTex(Graphic.m_scratchTextureBuffer, GX_TRUE);
+	Graphic._WaitDrawDone("chara_fur.cpp", 0x138);
+	if (m_pDisplayList != 0) {
+		Memory.Free(m_pDisplayList);
+		m_pDisplayList = 0;
+	}
+	Graphic.SetViewport();
+	Graphic.SetStdPixelFmt();
+	GXSetAlphaUpdate(GX_FALSE);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e32c8
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::freeFurTex()
+{
+	if (m_pTexBuf != 0) {
+		Memory.Free(m_pTexBuf);
+		m_pTexBuf = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e25e8
+ * PAL Size: 3296b
+ * EN Address: 0x800FD0BC
+ * EN Size: 3772b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::CModel::DrawFur(Mtx viewMtx, int shadowPass)
+{
+	if (m_flags10CBits.m_flag10C_40 == 0) {
+		return;
+	}
+
+#if TARGET_PC
+	const PortFurBind portBind(this, m_data->m_materialSet, m_texSet);
+#endif /* TARGET_PC */
+	const int materialCount = m_data->m_materialSet->GetNumMaterial();
+
+	int hasFurMaterial = 0;
+	for (int i = 0; i < materialCount; i++) {
+		CMaterial* material = m_data->m_materialSet->m_materials[i];
+		if (material->m_singleTextureFlag != 0) {
+			hasFurMaterial = 1;
+			break;
+		}
+	}
+	if (!hasFurMaterial) {
+		return;
+	}
+
+	float furDepth;
+	CVector viewPos;
+	CVector modelPos;
+	modelPos.x = m_matrix[0][3];
+	modelPos.y = m_matrix[1][3];
+	modelPos.z = m_matrix[2][3];
+	PSMTXMultVec(viewMtx, modelPos, viewPos);
+	if (-1.0f <= viewPos.z) {
+		furDepth = 0.0f;
+	} else {
+		Vec4d clipPos;
+		Math.MTX44MultVec4(CameraPcs.m_screenMatrix, viewPos, &clipPos);
+		furDepth = -clipPos.z / clipPos.w;
+	}
+
+	float furStep = m_furStep;
+	float furLength = m_furLenScale * (1.0f - furDepth) + m_furLenScale;
+
+	_GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_AND);
+	GXSetZCompLoc((u8)0);
+	_GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+	GXSetZMode((u8)1, (GXCompare)3, (u8)0);
+	GXSetCullMode(GX_CULL_FRONT);
+	GXClearVtxDesc();
+	GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+	GXSetVtxDesc(GX_VA_NRM, GX_INDEX16);
+	GXSetVtxDesc(GX_VA_TEX0, GX_INDEX16);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_NRM, GX_NRM_XYZ, GX_S16, m_data->m_normQuant & 0xFF);
+	GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_TEX0, GX_TEX_ST, GX_S16, 0x0C);
+	LightPcs.EnableLight(1, 1);
+	GXSetZMode((u8)1, (GXCompare)3, (u8)0);
+	const float shadeScale = 255.0f;
+	const float furCurVal = m_furCur;
+	GXSetChanMatColor(GX_COLOR0A0, CColor(static_cast<unsigned char>(shadeScale * furCurVal),
+	                                static_cast<unsigned char>(shadeScale * furCurVal),
+	                                static_cast<unsigned char>(shadeScale * furCurVal), 0xFF)
+	                             .color);
+	LightPcs.SetAmbientAlpha(m_lightAlpha);
+	GXSetNumIndStages(0);
+	GXSetNumTevStages(2);
+	GXSetTevDirect(GX_TEVSTAGE0);
+	_GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	_GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
+	_GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO);
+	_GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+	GXSetTevDirect(GX_TEVSTAGE1);
+	_GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+	_GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_ZERO, GX_CC_CPREV, GX_CC_TEXC, GX_CC_ZERO);
+	_GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_ZERO);
+	_GXSetTevColorOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+	_GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR0A0);
+
+	Mtx texMtx;
+	PSMTXIdentity(texMtx);
+	texMtx[0][0] = furStep;
+	texMtx[1][1] = furStep;
+	GXLoadTexMtxImm(texMtx, GX_TEXMTX0, GX_MTX2x4);
+
+	const int posQuant = m_data->m_posQuant & 0xFF;
+	const int normQuant = m_data->m_normQuant & 0xFF;
+	int prevExtraTexture = -1;
+	int prevExtraTextureFormat = -1;
+
+	CChara::CMesh* mesh = m_meshes;
+
+	for (unsigned int meshIndex = 0; meshIndex < m_data->m_meshCount; meshIndex++, mesh++) {
+		if (mesh->m_workPositions == 0) {
+			continue;
+		}
+		if (((m_meshVisibleMask >> meshIndex) & 1) == 0) {
+			continue;
+		}
+
+		Mtx meshMtx;
+		if (mesh->m_data->m_skinCount != 0) {
+			PSMTXCopy(m_drawMtx, meshMtx);
+		} else {
+			PSMTXConcat(m_drawMtx, m_nodes[mesh->m_data->m_nodeIndex].m_mtx, meshMtx);
+		}
+
+		int shadowCount = 0;
+		if (shadowPass != 0) {
+			CMaterial* shadowMaterials[2] = {0, 0};
+			MtxPtr shadowMatrices[2] = {0, 0};
+			shadowCount = MaterialMan.GetCharaShadow(2, shadowMaterials, shadowMatrices, modelPos, 100.0f, 20.0f, 0);
+			for (int shadowIndex = 0; shadowIndex < shadowCount; shadowIndex++) {
+				const int shadowTexMap = shadowIndex + 3;
+				int shadowTexMtxId = GX_TEXMTX1;
+				shadowTexMtxId += shadowIndex * 3;
+				TextureMan.SetTexture(static_cast<GXTexMapID>(shadowTexMap), shadowMaterials[shadowIndex]->GetTexture(0));
+
+				Mtx shadowTexMtx;
+				PSMTXConcat(shadowMatrices[shadowIndex], meshMtx, shadowTexMtx);
+				GXLoadTexMtxImm(shadowTexMtx, shadowTexMtxId, GX_MTX3x4);
+				GXSetTexCoordGen(static_cast<GXTexCoordID>(shadowTexMap), GX_TG_MTX3x4, GX_TG_POS, shadowTexMtxId);
+			}
+		}
+
+		Mtx modelViewMtx;
+		PSMTXConcat(viewMtx, meshMtx, modelViewMtx);
+		GXLoadPosMtxImm(modelViewMtx, GX_PNMTX0);
+
+		Mtx normalMtx;
+		PSMTXCopy(modelViewMtx, normalMtx);
+		normalMtx[0][3] = 0.0f;
+		normalMtx[1][3] = 0.0f;
+		normalMtx[2][3] = 0.0f;
+		GXLoadNrmMtxImm(normalMtx, GX_PNMTX0);
+#if TARGET_PC
+		// GameCube byte order (skin()'s big-endian normals, the disc's UVs): true sizes, le = false
+		GXSetArray(GX_VA_NRM, mesh->m_workNormals, mesh->m_data->m_normalCount * 6, 6, false);
+		GXSetArray(GX_VA_TEX0, mesh->m_data->m_uvs, mesh->m_data->m_uvCount * sizeof(S16Vec2d), sizeof(S16Vec2d), false);
+#else
+		GXSetArray(GX_VA_NRM, mesh->m_workNormals, 6);
+		GXSetArray(GX_VA_TEX0, mesh->m_data->m_uvs, sizeof(S16Vec2d));
+#endif /* TARGET_PC */
+
+		int normGqr;
+		unsigned int posGqr = m_data->m_posQuant;
+		normGqr = m_data->m_normQuant;
+		CChara::CMesh::CDisplayList* displayList = mesh->m_data->m_displayLists;
+		Chara.gqrInit(posGqr << 0x18 | 0x70000 | posGqr << 8 | 7, normGqr << 0x18 | 0x70000 | normGqr << 8 | 7,
+		              0xC070C07);
+		int displayCount = mesh->m_data->m_displayListCount - 1;
+		for (; displayCount >= 0; displayCount--, displayList++) {
+			CMaterial* material = m_data->m_materialSet->m_materials[displayList->m_material];
+			if (material->m_singleTextureFlag == 0) {
+				continue;
+			}
+
+			TextureMan.SetTexture(GX_TEXMAP0, material->GetTexture(0));
+			int hasExtraTexture;
+			int extraTextureFormat;
+			if (material->m_textureIndices[1] != -1) {
+				CTexture* extraTexture = material->GetTexture(1);
+				hasExtraTexture = 1;
+				TextureMan.SetTexture(GX_TEXMAP2, extraTexture);
+				extraTextureFormat = extraTexture->m_format;
+			} else {
+				hasExtraTexture = 0;
+				extraTextureFormat = -1;
+			}
+
+			if (prevExtraTexture != hasExtraTexture || prevExtraTextureFormat != extraTextureFormat) {
+				prevExtraTexture = hasExtraTexture;
+				prevExtraTextureFormat = extraTextureFormat;
+				GXSetTevDirect(GX_TEVSTAGE0);
+				_GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+				_GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_RASC, GX_CC_ZERO);
+				_GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO);
+				_GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+				_GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+				_GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+
+				int tevStage = 1;
+				for (int shadowStage = 0; shadowStage < shadowCount; tevStage++, shadowStage++) {
+					GXSetTevDirect(static_cast<GXTevStageID>(tevStage));
+					_GXSetTevSwapMode(static_cast<GXTevStageID>(tevStage), GX_TEV_SWAP0, GX_TEV_SWAP0);
+					_GXSetTevColorIn(static_cast<GXTevStageID>(tevStage), GX_CC_CPREV, GX_CC_TEXC, GX_CC_TEXA, GX_CC_ZERO);
+					_GXSetTevAlphaIn(static_cast<GXTevStageID>(tevStage), GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+					_GXSetTevColorOp(static_cast<GXTevStageID>(tevStage), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE,
+					                 GX_TEVPREV);
+					_GXSetTevAlphaOp(static_cast<GXTevStageID>(tevStage), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE,
+					                 GX_TEVPREV);
+					_GXSetTevOrder(static_cast<GXTevStageID>(tevStage), static_cast<GXTexCoordID>(shadowStage + 3),
+					               static_cast<GXTexMapID>(shadowStage + 3), GX_COLOR_NULL);
+				}
+
+				GXSetTevDirect(static_cast<GXTevStageID>(tevStage));
+				_GXSetTevSwapMode(static_cast<GXTevStageID>(tevStage), GX_TEV_SWAP0, GX_TEV_SWAP0);
+				_GXSetTevColorIn(static_cast<GXTevStageID>(tevStage), GX_CC_ZERO, GX_CC_CPREV, GX_CC_TEXC, GX_CC_ZERO);
+				_GXSetTevAlphaIn(static_cast<GXTevStageID>(tevStage), GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA, GX_CA_ZERO);
+				_GXSetTevColorOp(static_cast<GXTevStageID>(tevStage), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_2, GX_TRUE,
+				                 GX_TEVPREV);
+				_GXSetTevAlphaOp(static_cast<GXTevStageID>(tevStage), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE,
+				                 GX_TEVPREV);
+				_GXSetTevOrder(static_cast<GXTevStageID>(tevStage), GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR_NULL);
+
+				int tevStageCount = tevStage + 1;
+				if (hasExtraTexture == 0) {
+					GXSetNumTexGens(static_cast<u8>(shadowCount + 2));
+					GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+					GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX0);
+				} else {
+					GXSetTevDirect(static_cast<GXTevStageID>(tevStageCount));
+					_GXSetTevSwapMode(static_cast<GXTevStageID>(tevStageCount), GX_TEV_SWAP0, GX_TEV_SWAP0);
+					if (extraTextureFormat == 5) {
+						_GXSetTevColorIn(static_cast<GXTevStageID>(tevStageCount), GX_CC_ZERO, GX_CC_CPREV, GX_CC_TEXC,
+						                 GX_CC_ZERO);
+						_GXSetTevAlphaIn(static_cast<GXTevStageID>(tevStageCount), GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA,
+						                 GX_CA_ZERO);
+						_GXSetTevColorOp(static_cast<GXTevStageID>(tevStageCount), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						                 GX_TRUE, GX_TEVPREV);
+						_GXSetTevAlphaOp(static_cast<GXTevStageID>(tevStageCount), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						                 GX_TRUE, GX_TEVPREV);
+					} else {
+						_GXSetTevColorIn(static_cast<GXTevStageID>(tevStageCount), GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO,
+						                 GX_CC_CPREV);
+						_GXSetTevAlphaIn(static_cast<GXTevStageID>(tevStageCount), GX_CA_ZERO, GX_CA_APREV, GX_CA_TEXA,
+						                 GX_CA_ZERO);
+						_GXSetTevColorOp(static_cast<GXTevStageID>(tevStageCount), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						                 GX_TRUE, GX_TEVPREV);
+						_GXSetTevAlphaOp(static_cast<GXTevStageID>(tevStageCount), GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1,
+						                 GX_TRUE, GX_TEVPREV);
+					}
+					_GXSetTevOrder(static_cast<GXTevStageID>(tevStageCount), GX_TEXCOORD2, GX_TEXMAP2, GX_COLOR_NULL);
+					tevStageCount++;
+					GXSetNumTexGens(static_cast<u8>(shadowCount + 3));
+					GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+					GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX0, GX_TEXMTX0);
+					GXSetTexCoordGen(GX_TEXCOORD2, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+				}
+				GXSetNumTevStages(static_cast<u8>(tevStageCount));
+			}
+
+			if ((reinterpret_cast<const unsigned char*>(displayList->m_data)[0] & 7) != 0) {
+				continue;
+			}
+
+			for (int layer = 0; layer < 8; layer++) {
+				register float shellLength = (layer / 8.0f) * furLength;
+				GXTexObj texObj;
+				void* texData = reinterpret_cast<unsigned char*>(m_pTexBuf) + (layer * 0x4000);
+				GXInitTexObj(&texObj, texData, 0x80, 0x80, GX_TF_IA4, GX_REPEAT, GX_REPEAT, GX_FALSE);
+				GXLoadTexObj(&texObj, GX_TEXMAP1);
+
+				int remaining = displayList->m_size;
+				const unsigned char* cursor = reinterpret_cast<const unsigned char*>(displayList->m_data);
+				while (remaining != 0) {
+					int primitive = cursor[0] & 0xF8;
+#if TARGET_PC
+					// display lists stay big-endian (Aurora takes them as they are): the
+					// CPU's reads of their count and indices are big-endian loads
+					unsigned short vertexCount = be16(cursor + 1);
+#else
+					unsigned short vertexCount = *reinterpret_cast<const unsigned short*>(cursor + 1);
+#endif /* TARGET_PC */
+					cursor += 3;
+					remaining -= (vertexCount & 0xFFFF) * 8 + 3;
+					int count = vertexCount;
+					const unsigned short* indices = reinterpret_cast<const unsigned short*>(cursor);
+					if (primitive == GX_TRIANGLES || primitive == GX_TRIANGLESTRIP) {
+						GXBegin(static_cast<GXPrimitive>(primitive), GX_VTXFMT0, count);
+						for (int i = 0; i != count; i++, indices += 4) {
+#if TARGET_PC
+							// big-endian (BeS16Vec): fur_shell_pos dequantizes them as the asm's psq_l does
+							register const BeS16Vec* posPtr = &mesh->m_workPositions[be16(indices + 0)];
+							register const BeS16Vec* normPtr = &mesh->m_workNormals[be16(indices + 1)];
+#else
+							register const S16Vec* posPtr = &mesh->m_workPositions[indices[0]];
+							register const S16Vec* normPtr = &mesh->m_workNormals[indices[1]];
+#endif /* TARGET_PC */
+							Vec shellPos;
+							register Vec* shellPosPtr = &shellPos;
+							register float normXY;
+							register float posXY;
+							register float normZ;
+							register float posZ;
+#if TARGET_PC
+							// b: the asm in C (port/gekko/kernels.h; ps_madd: tolerance)
+							(void)normXY;
+							(void)posXY;
+							(void)normZ;
+							(void)posZ;
+							float shell[3];
+							gekko::fur_shell_pos(posPtr, normPtr, shellLength, shell);
+							shellPosPtr->x = shell[0];
+							shellPosPtr->y = shell[1];
+							shellPosPtr->z = shell[2];
+#else
+							asm {
+								psq_l normXY, 0(normPtr), 0, 6
+								psq_l posXY, 0(posPtr), 0, 5
+								psq_l normZ, 4(normPtr), 1, 6
+								psq_l posZ, 4(posPtr), 1, 5
+								ps_madd normXY, normXY, shellLength, posXY
+								ps_madd normZ, normZ, shellLength, posZ
+								psq_st normXY, 0(shellPosPtr), 0, 0
+								psq_st normZ, 8(shellPosPtr), 1, 0
+							}
+#endif /* TARGET_PC */
+							GXPosition3f32(shellPos.x, shellPos.y, shellPos.z);
+#if TARGET_PC
+							GXNormal1x16(be16(indices + 1));
+							GXTexCoord1x16(be16(indices + 3));
+#else
+							GXNormal1x16(indices[1]);
+							GXTexCoord1x16(indices[3]);
+#endif /* TARGET_PC */
+						}
+						GXEnd();
+						cursor = reinterpret_cast<const unsigned char*>(indices);
+					} else if (primitive == 0) {
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	LightPcs.EnableLight(1, 0);
+}
+
+static inline float Min(float a, float b)
+{
+	return (a < b) ? a : b;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e2174
+ * PAL Size: 1140b
+ * EN Address: 0x800FDF78
+ * EN Size: 1600b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void brush(unsigned short* pixels, int width, int height, float fx, float fy, int mode, _GXColor targetColor, _GXColor* centerBefore, _GXColor* centerAfter)
+{
+	*centerAfter = CColor(0x0f, 0x0f, 0x0f, 0);
+	*centerBefore = *centerAfter;
+
+	int texelCountBytes = width * height * 2;
+	int centerX = (int)((float)width * fx);
+	int centerY = (int)((float)height * fy);
+
+	DCInvalidateRange(pixels, texelCountBytes);
+
+	const int rowStride = width * 4;
+	for (int dy = -2; dy <= 2; dy++) {
+		int dx;
+		for (dx = -2; dx <= 2; dx++) {
+			int px = centerX + dx;
+			int py = centerY + dy;
+			int distance;
+			int tileIndex;
+			unsigned short packed;
+			int b;
+			int g;
+			int r;
+			int a;
+
+			if (px < 0 || width <= px || py < 0 || height <= py) {
+				continue;
+			}
+
+			distance = abs(dx) + abs(dy);
+			tileIndex = FurTexelIndex(px, py, rowStride);
+#if TARGET_PC
+			packed = be16(pixels + tileIndex);   // texels stay in GameCube order (Aurora's)
+#else
+			packed = pixels[tileIndex];
+#endif /* TARGET_PC */
+
+			b = packed & 0x0f;
+			g = (packed >> 4) & 0x0f;
+			r = (packed >> 8) & 0x0f;
+			a = (packed >> 12) & 0x07;
+
+			if (distance == 0) {
+				*centerBefore = CColor((unsigned char)r, (unsigned char)g, (unsigned char)b, (unsigned char)a);
+			}
+
+			if (mode != 0) {
+				int reduce = (targetColor.a * (4 - distance)) / 4;
+				a = (a - reduce < 0) ? 0 : a - reduce;
+			} else {
+				float k = Min((float)(distance / 4) + (float)(7 - targetColor.a) / 7.0f, 1.0f);
+				r = (int)((float)r * k + (float)targetColor.r * (1.0f - k));
+				g = (int)((float)g * k + (float)targetColor.g * (1.0f - k));
+				b = (int)((float)b * k + (float)targetColor.b * (1.0f - k));
+				r = (r < 0) ? 0 : (r > 0x0f ? 0x0f : r);
+				g = (g < 0) ? 0 : (g > 0x0f ? 0x0f : g);
+				b = (b < 0) ? 0 : (b > 0x0f ? 0x0f : b);
+			}
+
+#if TARGET_PC
+			be16_store(pixels + tileIndex, (unsigned short)((a << 12) | (r << 8) | (g << 4) | b));
+#else
+			pixels[tileIndex] = (unsigned short)((a << 12) | (r << 8) | (g << 4) | b);
+#endif /* TARGET_PC */
+
+			if (distance == 0) {
+				*centerAfter = CColor((unsigned char)r, (unsigned char)g, (unsigned char)b, (unsigned char)a);
+			}
+		}
+	}
+
+	DCFlushRange(pixels, texelCountBytes);
+	GXInvalidateTexAll();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e13fc
+ * PAL Size: 3448b
+ * EN Address: 0x800FE5B8
+ * EN Size: 3544b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CChara::CModel::PickFur(
+    Mtx viewMtx, _GXColor brushColor, int doPaint, int mode, _GXColor* centerBefore, _GXColor* centerAfter, Vec* outWorldPos)
+{
+	struct CWork
+	{
+		signed int m_projValid : 1;
+		signed int m_edgeFlag : 1;
+		Vec m_viewPos;
+		Vec4d m_clip;
+		Vec2d m_screen;
+		Vec2d m_uv;
+	};
+
+	STATIC_ASSERT(sizeof(CWork) == 0x30);
+	STATIC_ASSERT(offsetof(CWork, m_uv) == 0x28);
+
+	if (m_flags10CBits.m_flag10C_40 == 0) {
+		return -1;
+	}
+
+#if TARGET_PC
+	const PortFurBind portBind(this, m_data->m_materialSet, m_texSet);
+#endif /* TARGET_PC */
+	const float cursorX = Chara.m_sharedState.m_mogFur.m_cursorX;
+	const float cursorY = Chara.m_sharedState.m_mogFur.m_cursorY;
+	float hitU = 0.0f;
+	float hitV = 0.0f;
+	float nearestDepth = 10000000.0f;
+	CVector hitViewPos;
+	hitViewPos.Identity();
+	int hitAny = 0;
+	int hitPaintable = 0;
+	Mtx44 screenMtx;
+	PSMTX44Copy(CameraPcs.m_screenMatrix, screenMtx);
+
+	CChara::CMesh* mesh = m_meshes;
+
+	CWork verts[3];
+
+	for (unsigned int meshIndex = 0; meshIndex < m_data->m_meshCount; meshIndex++, mesh++) {
+		if (mesh->m_workPositions == 0) {
+			continue;
+		}
+		if (((m_meshVisibleMask >> meshIndex) & 1) == 0) {
+			continue;
+		}
+
+		Mtx meshMtx;
+		if (mesh->m_data->m_skinCount != 0) {
+			PSMTXCopy(m_drawMtx, meshMtx);
+		} else {
+			PSMTXConcat(m_drawMtx, m_nodes[mesh->m_data->m_nodeIndex].m_mtx, meshMtx);
+		}
+
+		Mtx modelViewMtx;
+		PSMTXConcat(viewMtx, meshMtx, modelViewMtx);
+		unsigned int posGqr = m_data->m_posQuant;
+		int normGqr = m_data->m_normQuant;
+		CChara::CMesh::CDisplayList* displayList = mesh->m_data->m_displayLists;
+		Chara.gqrInit(posGqr << 0x18 | 0x70000 | posGqr << 8 | 7, normGqr << 0x18 | 0x70000 | normGqr << 8 | 7,
+		              0xC070C07);
+		int displayCount = mesh->m_data->m_displayListCount - 1;
+		for (; displayCount >= 0; displayCount--, displayList++) {
+			CMaterial* material = m_data->m_materialSet->m_materials[displayList->m_material];
+			int paintableMaterial = 0;
+			CTexture* pickTexture = material->GetTexture(1);
+			if (pickTexture != 0 && pickTexture->m_format == GX_TF_RGB5A3) {
+				paintableMaterial = 1;
+			}
+
+			const unsigned char* cursor = reinterpret_cast<const unsigned char*>(displayList->m_data);
+			if ((cursor[0] & 7) == 0) {
+				int remaining = displayList->m_size;
+				while (remaining != 0) {
+					unsigned char command = cursor[0];
+#if TARGET_PC
+					int count = be16(cursor + 1);   // display lists stay big-endian
+#else
+					int count = *reinterpret_cast<const unsigned short*>(cursor + 1);
+#endif /* TARGET_PC */
+					cursor += 3;
+					const int primitive = command & 0xF8;
+					remaining -= (unsigned short)count * 8 + 3;
+					const unsigned short* indices = reinterpret_cast<const unsigned short*>(cursor);
+					int vertexIndex = 0;
+					if (primitive == GX_TRIANGLES || primitive == GX_TRIANGLESTRIP) {
+						while (count--) {
+#if TARGET_PC
+							// big-endian (BeS16Vec / BeS16Vec2d): fur_pos_uv dequantizes them as psq_l does
+							register const BeS16Vec2d* uvPtr = mesh->m_data->m_uvs;
+							register int posOff = be16(indices + 0) * sizeof(S16Vec);
+							register const BeS16Vec* positions = mesh->m_workPositions;
+							register const BeS16Vec* posPtr;
+#else
+							register const S16Vec2d* uvPtr = mesh->m_data->m_uvs;
+							register int posOff = indices[0] * sizeof(S16Vec);
+							register const S16Vec* positions = mesh->m_workPositions;
+							register const S16Vec* posPtr;
+#endif /* TARGET_PC */
+#if TARGET_PC
+							register int uvOff = be16(indices + 3) * sizeof(S16Vec2d);
+#else
+							register int uvOff = indices[3] * sizeof(S16Vec2d);
+#endif /* TARGET_PC */
+							Vec localPos;
+							Vec2d curUV;
+							register Vec* localPosPtr = &localPos;
+							register Vec2d* curUVPtr = &curUV;
+							register float posXY;
+							register float uvST;
+							register float posZ;
+#if TARGET_PC
+							// b: the asm in C (port/gekko/kernels.h): exact dequantization
+							(void)posXY;
+							(void)uvST;
+							(void)posZ;
+							posPtr = reinterpret_cast<const BeS16Vec*>(reinterpret_cast<const unsigned char*>(positions) + posOff);
+							float posOut[3];
+							float uvOut[2];
+							gekko::fur_pos_uv(posPtr, reinterpret_cast<const unsigned char*>(uvPtr) + uvOff, posOut, uvOut);
+							curUVPtr->x = uvOut[0];
+							curUVPtr->y = uvOut[1];
+							localPosPtr->x = posOut[0];
+							localPosPtr->y = posOut[1];
+							localPosPtr->z = posOut[2];
+#else
+							asm {
+								add posPtr, positions, posOff
+								psq_l posXY, 0(posPtr), 0, 5
+								psq_lx uvST, uvPtr, uvOff, 0, 7
+								psq_l posZ, 4(posPtr), 1, 5
+								psq_st uvST, 0(curUVPtr), 0, 0
+								psq_st posXY, 0(localPosPtr), 0, 0
+								psq_st posZ, 8(localPosPtr), 1, 0
+							}
+#endif /* TARGET_PC */
+
+							CWork incoming;
+							PSMTXMultVec(modelViewMtx, &localPos, &incoming.m_viewPos);
+
+							if (incoming.m_viewPos.z >= 0.0f) {
+								incoming.m_projValid = 0;
+							} else {
+								incoming.m_projValid = 1;
+								Math.MTX44MultVec4(screenMtx, &incoming.m_viewPos, &incoming.m_clip);
+								const float invW = 1.0f / incoming.m_clip.w;
+								incoming.m_screen.x = 320.0f * incoming.m_clip.x * invW + 320.0f;
+								incoming.m_screen.y = 224.0f - 224.0f * incoming.m_clip.y * invW;
+								incoming.m_uv.x = curUV.x;
+								incoming.m_uv.y = curUV.y;
+							}
+							verts[0] = verts[1];
+							verts[1] = verts[2];
+							verts[2] = incoming;
+
+							if ((primitive == GX_TRIANGLES && vertexIndex % 3 == 2) ||
+								(primitive == GX_TRIANGLESTRIP && vertexIndex >= 2)) {
+								CWork* vp = &verts[0];
+								int passed = 0;
+								float depth = 0.0f;
+								for (int remainEdges = 3; remainEdges != 0; remainEdges--) {
+									if (vp->m_projValid == 0) {
+										break;
+									}
+									int next = (passed + 1) % 3;
+									const float edge =
+										(cursorY - vp->m_screen.y) * (verts[next].m_screen.x - vp->m_screen.x) -
+										(cursorX - vp->m_screen.x) * (verts[next].m_screen.y - vp->m_screen.y);
+									if (primitive == GX_TRIANGLES || (vertexIndex & 1) == 0) {
+										vp->m_edgeFlag = 0;
+										if (edge > 0.0f) {
+											break;
+										}
+									} else {
+										vp->m_edgeFlag = 1;
+										if (edge < 0.0f) {
+											break;
+										}
+									}
+									depth = depth + vp->m_clip.w;
+									vp++;
+									passed++;
+								}
+
+								if (passed == 3) {
+									depth /= 3.0f;
+									if (nearestDepth > depth) {
+										hitAny = 1;
+										Mtx44 invScreenMtx;
+										PSMTX44Copy(screenMtx, invScreenMtx);
+										C_MTX44Inverse(invScreenMtx, invScreenMtx);
+
+										CVector ray[2];
+										ray[0] = CVector(
+											(cursorX - 320.0f) / 320.0f,
+											-(cursorY - 224.0f) / 224.0f, 0.0f);
+										ray[1] = CVector(ray[0].x, ray[0].y, -100.0f);
+										PSMTX44MultVec(invScreenMtx, ray[0], ray[0]);
+										PSMTX44MultVec(invScreenMtx, ray[1], ray[1]);
+
+										CVector rayDir = ray[1] - ray[0];
+
+										CVector normal;
+										CVector normalA;
+										CVector normalB;
+										PSVECCrossProduct(&verts[1].m_viewPos, &verts[0].m_viewPos, normalA);
+										PSVECCrossProduct(&verts[2].m_viewPos, &verts[0].m_viewPos, normalB);
+										PSVECCrossProduct(normalA, normalB, normal);
+										if (verts[2].m_edgeFlag != 0) {
+											normal = CVector(-normal.x, -normal.y, -normal.z);
+										}
+										normal.Normalize();
+
+										CVector planeDelta = CVector(verts[0].m_viewPos) - ray[0];
+										const float rayDot = PSVECDotProduct(normal, rayDir);
+										const float planeDot = PSVECDotProduct(normal, planeDelta);
+										VECMultAdd(ray[0], rayDir, hitViewPos, planeDot / rayDot);
+
+										CVector hitTo[3];
+										CVector area[3];
+										hitTo[0] = CVector(verts[0].m_viewPos) - hitViewPos;
+										hitTo[1] = CVector(verts[1].m_viewPos) - hitViewPos;
+										hitTo[2] = CVector(verts[2].m_viewPos) - hitViewPos;
+
+										PSVECCrossProduct(hitTo[0], hitTo[1], area[0]);
+										PSVECCrossProduct(hitTo[1], hitTo[2], area[1]);
+										PSVECCrossProduct(hitTo[2], hitTo[0], area[2]);
+										CVector weights = CVector(PSVECMag(area[1]), PSVECMag(area[2]), PSVECMag(area[0])) * 0.5f;
+										PSVECScale(weights, weights,
+											       1.0f / (weights.x + weights.y + weights.z));
+
+										hitU =
+											verts[2].m_uv.x * weights.z + (verts[0].m_uv.x * weights.x + verts[1].m_uv.x * weights.y);
+										hitV =
+											verts[2].m_uv.y * weights.z + (verts[0].m_uv.y * weights.x + verts[1].m_uv.y * weights.y);
+
+										if (outWorldPos != 0) {
+											outWorldPos->x = hitViewPos.x;
+											outWorldPos->y = hitViewPos.y;
+											outWorldPos->z = hitViewPos.z;
+										}
+										if (material->m_singleTextureFlag == 0) {
+											continue;
+										}
+										hitPaintable = paintableMaterial;
+										nearestDepth = depth;
+									}
+								}
+							}
+							vertexIndex++;
+							indices += 4;
+						}
+						cursor = reinterpret_cast<const unsigned char*>(indices);
+					} else if (primitive == 0) {
+						break;
+					}
+				}
+			}
+		}
+	}
+
+	if (doPaint != 0 && hitPaintable != 0) {
+		CTextureSet* textureSet = GetTextureSet();
+		unsigned int textureIdx = static_cast<unsigned int>(textureSet->Find("n915m_2"));
+		CTexture* texture = textureSet->m_textureArray[textureIdx];
+		if (texture != 0) {
+			unsigned short* furTexels = reinterpret_cast<unsigned short*>(texture->m_imageData);
+			int furTexWidth = texture->m_width;
+			int furTexHeight = texture->m_height;
+			if (texture->m_format == GX_TF_RGB5A3 && nearestDepth) {
+				_GXColor paintColor = brushColor;
+				_GXColor before;
+				_GXColor after;
+				brush(furTexels, furTexWidth, furTexHeight, hitU, hitV, mode, paintColor, &before, &after);
+				if (centerBefore != 0) {
+					*centerBefore = before;
+				}
+				if (centerAfter != 0) {
+					*centerAfter = after;
+				}
+			}
+		}
+	}
+
+	if (outWorldPos != 0) {
+		Mtx invViewMtx;
+		PSMTXInverse(viewMtx, invViewMtx);
+		PSMTXMultVec(invViewMtx, outWorldPos, outWorldPos);
+	}
+
+	if (10000000.0f != nearestDepth) {
+		return 1;
+	}
+	return -(hitAny == 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e12e4
+ * PAL Size: 280b
+ * EN Address: 0x800FF390
+ * EN Size: 340b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::CModel::InitMogFurTex()
+{
+	CTextureSet* textureSet = GetTextureSet();
+	unsigned int textureIdx = static_cast<unsigned int>(textureSet->Find("n915m_2"));
+	CTexture* texture = textureSet->GetTexture(textureIdx);
+
+	if ((texture != 0) && (texture->m_format == GX_TF_RGB565)) {
+		texture->SetFormat(GX_TF_RGB5A3);
+		CopyFurTex(0);
+
+		texture->InitTexObj();
+		m_flagsA0Bits.m_flagA0_40 = 1;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e12a0
+ * PAL Size: 68b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::LoadFurTexBuffer(unsigned short* inTexels)
+{
+	memcpy(Chara.m_sharedState.m_mogFur.m_texels, inTexels, 0x2000);
+	CalcMogScore();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e126c
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::SaveFurTexBuffer(unsigned short* outTexels)
+{
+	memcpy(outTexels, Chara.m_sharedState.m_mogFur.m_texels, 0x2000);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e1148
+ * PAL Size: 292b
+ * EN Address: 0x800FF560
+ * EN Size: 184b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::InitFurTexBuffer()
+{
+	for (int y = 0; y < 0x40; y++) {
+		for (int x = 0; x < 0x40; x++) {
+			Chara.m_sharedState.m_mogFur.m_texels[y * 0x40 + x] = 0x7FFF;
+		}
+	}
+
+	m_sharedState.m_mogFur.m_dirty = 0;
+	Chara.m_sharedState.m_mogFur.m_timestamp = System.GetCounter();
+	memset(m_sharedState.m_mogFur.m_score, 0, 0x40);
+	CalcMogScore();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 336b
+ * EN Address: 0x800FF618
+ * EN Size: 348b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CChara::CModel::CopyFurTex(int loadFromTexture)
+{
+	Graphic._WaitDrawDone("chara_fur.cpp", 0x506);
+	CTextureSet* textureSet = GetTextureSet();
+	unsigned int textureIdx = static_cast<unsigned int>(textureSet->Find("n915m_2"));
+	CTexture* texture = textureSet->m_textureArray[textureIdx];
+	if (texture == 0) {
+		return;
+	}
+
+	int height;
+	int width = texture->m_width;
+	height = texture->m_height;
+	void* image = texture->m_imageData;
+	if (loadFromTexture != 0) {
+		memcpy(Chara.m_sharedState.m_mogFur.m_texels, image, 0x2000);
+	} else {
+		DCInvalidateRange(image, width * height * 2);
+		memcpy(image, Chara.m_sharedState.m_mogFur.m_texels, 0x2000);
+	}
+	DCFlushRange(image, width * height * 2);
+	GXInvalidateTexAll();
+#if TARGET_PC
+	// The CPU-painted fur (PickFur's brush writes this image, this copy too) is seen by the next draw through
+	// GXInvalidateTexAll: Aurora patch 0063 hashes a cached texture's bytes again in each new epoch (so the GXInitTexObjData
+	// here is no longer needed)
+#endif /* TARGET_PC */
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e10c0
+ * PAL Size: 136b
+ * EN Address: 0x800FF774
+ * EN Size: 164b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+
+void CChara::ChangeMogMode(int mogMode)
+{
+	if (mogMode != 0) {
+		memset(&m_mogWork, 0, sizeof(m_mogWork));
+		m_sharedState.m_mogFur.m_cursorX = 0x140;
+		m_sharedState.m_mogFur.m_cursorY = 0xE0;
+		m_sharedState.m_mogFur.m_dirty = 0;
+		return;
+	}
+
+	if (m_mogWork.m_loopSeHandle != 0) {
+		Sound.StopSe(m_mogWork.m_loopSeHandle);
+		m_mogWork.m_loopSeHandle = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800e00a8
+ * PAL Size: 4120b
+ * EN Address: 0x800FF818
+ * EN Size: 4068b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CChara::CModel::MogFurFrame(CGObject* gObject)
+{
+	int messageId = -1;
+	int rotateButtons = 0;
+#if TARGET_PC
+	const int furPort = port_mog_fur_port();   // 0: the original's pad
+	const int furDpad = port_mog_fur_dpad();
+	const int heldButtons = (unsigned short)Pad.GetButton(furPort);
+	const int triggerButtons = (unsigned short)Pad.GetButtonDown(furPort);
+	if (Pad.IsOrAnalog(furPort) == 0) {
+		rotateButtons = Pad.GetButton(furPort);
+	}
+	int dpadX = 0;
+	int dpadY = 0;
+	if (furDpad != 0) {
+		// a GBA (no stick, and its SELECT, L, R, B and START are the GBA's or the paint ring's): the D-pad is the
+		// cursor, and pushed on past the picture's edge it is the original's D-pad: left / right turn him, up his
+		// pose, down its second part
+		dpadX = ((heldButtons & PAD_BUTTON_RIGHT) != 0) - ((heldButtons & PAD_BUTTON_LEFT) != 0);
+		dpadY = ((heldButtons & PAD_BUTTON_UP) != 0) - ((heldButtons & PAD_BUTTON_DOWN) != 0);
+		const int cx = Chara.m_sharedState.m_mogFur.m_cursorX;
+		const int cy = Chara.m_sharedState.m_mogFur.m_cursorY;
+		rotateButtons = ((dpadX < 0 && cx <= 0) ? PAD_BUTTON_LEFT : 0) | ((dpadX > 0 && cx >= 0x280) ? PAD_BUTTON_RIGHT : 0) |
+		                ((dpadY > 0 && cy <= 0) ? PAD_BUTTON_UP : 0) | ((dpadY < 0 && cy >= 0x1C0) ? PAD_BUTTON_DOWN : 0);
+	}
+#else
+	const int heldButtons = (unsigned short)Pad.GetButton(0);
+	const int triggerButtons = (unsigned short)Pad.GetButtonDown(0);
+	if (Pad.IsOrAnalog(0) == 0) {
+		rotateButtons = Pad.GetButton(0);
+	}
+#endif /* TARGET_PC */
+
+	if (m_mogWork.m_started == 0) {
+		if ((heldButtons & 0x100) == 0) {
+			m_mogWork.m_started = 1;
+		} else {
+			return;
+		}
+	}
+
+	if (m_mogWork.m_frameCount == 0) {
+		messageId = 0;
+		for (int i = 0; i < 3; i++) {
+			m_mogWork.m_prevScore[i] = Chara.m_sharedState.m_mogFur.m_score[i];
+		}
+	}
+
+	if (m_mogWork.m_state == 0) {
+		if ((rotateButtons & 1) != 0) {
+			gObject->m_rotTargetY -= 0.25f;
+			if (gObject->m_currentAnimSlot < 0) {
+				gObject->PlayAnim(1, 0, 0, -1, -1, 0);
+			}
+		} else if ((rotateButtons & 2) != 0) {
+			gObject->m_rotTargetY += 0.25f;
+			if (gObject->m_currentAnimSlot < 0) {
+				gObject->PlayAnim(1, 0, 0, -1, -1, 0);
+			}
+		} else if (gObject->m_currentAnimSlot >= 0) {
+			gObject->CancelAnim(1);
+		}
+
+		if ((rotateButtons & 8) != 0) {
+			m_mogWork.m_state = 1;
+			gObject->PlayAnim(0x37, 1, 0, -1, -1, 0);
+			messageId = 7;
+		}
+	} else if (m_mogWork.m_state == 1) {
+		if (gObject->m_currentAnimSlot == gObject->m_animSlots[0x37]) {
+			if (gObject->IsLoopAnim(1) != 0) {
+				gObject->PlayAnim(0x38, 1, 0, -1, -1, 0);
+			}
+		} else if (gObject->m_currentAnimSlot == gObject->m_animSlots[0x38]) {
+			if ((rotateButtons & 4) != 0) {
+				gObject->PlayAnim(0x39, 1, 0, -1, -1, 0);
+			}
+		} else if (gObject->IsLoopAnim(1) != 0) {
+			gObject->CancelAnim(1);
+			m_mogWork.m_state = 0;
+		}
+	}
+
+#if TARGET_PC
+	Chara.m_sharedState.m_mogFur.m_cursorX += 10.0f * Pad.GetLeftStickX(furPort);
+	Chara.m_sharedState.m_mogFur.m_cursorY -= 10.0f * Pad.GetLeftStickY(furPort);
+	if (furDpad != 0) {
+		const int step = (heldButtons & 0x100) != 0 ? 2 : 4;   // pixels a frame: 2 while A paints (the stick at 0.2)
+		Chara.m_sharedState.m_mogFur.m_cursorX += step * dpadX;
+		Chara.m_sharedState.m_mogFur.m_cursorY -= step * dpadY;
+	}
+#else
+	Chara.m_sharedState.m_mogFur.m_cursorX += 10.0f * Pad.GetLeftStickX(0);
+	Chara.m_sharedState.m_mogFur.m_cursorY -= 10.0f * Pad.GetLeftStickY(0);
+#endif /* TARGET_PC */
+
+	const int cursorXv = Chara.m_sharedState.m_mogFur.m_cursorX;
+	int cursorXc;
+	if (cursorXv < 0) {
+		cursorXc = 0;
+	} else {
+		cursorXc = 0x280;
+		if (cursorXv <= 0x280) {
+			cursorXc = cursorXv;
+		}
+	}
+	Chara.m_sharedState.m_mogFur.m_cursorX = cursorXc;
+	const int cursorYv = Chara.m_sharedState.m_mogFur.m_cursorY;
+	int cursorYc;
+	if (cursorYv < 0) {
+		cursorYc = 0;
+	} else {
+		cursorYc = 0x1C0;
+		if (cursorYv <= 0x1C0) {
+			cursorYc = cursorYv;
+		}
+	}
+	Chara.m_sharedState.m_mogFur.m_cursorY = cursorYc;
+
+	Mtx cameraMtx;
+	PSMTXCopy(CameraPcs.m_cameraMatrix, cameraMtx);
+
+	if ((heldButtons & 0x100) != 0) {
+		if (Chara.m_sharedState.m_mogFur.m_trackedCommandIndex != Chara.m_sharedState.m_mogFur.m_commandIndex) {
+			Chara.m_sharedState.m_mogFur.m_trackedCommandIndex = Chara.m_sharedState.m_mogFur.m_commandIndex;
+			m_mogWork.m_pickTicks = 0;
+			Sound.StopSe(m_mogWork.m_loopSeHandle);
+			m_mogWork.m_loopSeHandle = 0;
+		}
+		int eraseMode = 0;
+		int doPaint = 1;
+		_GXColor brushColor;
+		switch (Chara.m_sharedState.m_mogFur.m_commandIndex) {
+		case 0: {
+			brushColor = CColor(0xF, 4, 4, 2);
+			break;
+		}
+		case 1: {
+			brushColor = CColor(4, 8, 0xF, 2);
+			break;
+		}
+		case 2: {
+			brushColor = CColor(4, 0xF, 4, 2);
+			break;
+		}
+		case 3: {
+			brushColor = CColor(0xF, 0xF, 0xF, 4);
+			doPaint = (static_cast<int>(System.GetCounter()) % 4) == 0;
+			break;
+		}
+		case 4:
+			{
+				brushColor = CColor(0, 0, 0, 2);
+			}
+			eraseMode = 1;
+			doPaint = (static_cast<int>(System.GetCounter()) % 4) == 0;
+			break;
+		}
+		_GXColor centerBefore;
+		_GXColor centerAfter;
+		Vec worldPos;
+
+		CopyFurTex(0);
+		centerAfter = CColor(0xF, 0xF, 0xF, 0);
+		centerBefore = centerAfter;
+		int pickResult = PickFur(cameraMtx, brushColor, doPaint, eraseMode, &centerBefore, &centerAfter, &worldPos);
+		CopyFurTex(1);
+		Chara.CalcMogScore();
+
+		if (pickResult >= 0) {
+			m_mogWork.m_pickTicks++;
+
+			for (int i = 0; i < 3; i++) {
+				if (m_mogWork.m_prevScore[i] + 5 <= Chara.m_sharedState.m_mogFur.m_score[i]) {
+					m_mogWork.m_prevScore[i] = Chara.m_sharedState.m_mogFur.m_score[i];
+					messageId = 1;
+				} else if (m_mogWork.m_prevScore[i] - 5 > Chara.m_sharedState.m_mogFur.m_score[i]) {
+					m_mogWork.m_prevScore[i] = Chara.m_sharedState.m_mogFur.m_score[i];
+					messageId = 6;
+				}
+			}
+
+			if (pickResult == 0) {
+				m_mogWork.m_idleTicks++;
+				if (m_mogWork.m_idleTicks == 0x3C) {
+					if (messageId == -1) {
+						messageId = 3;
+					}
+				} else if (m_mogWork.m_idleTicks == 0xF0) {
+					if (messageId == -1) {
+						messageId = 4;
+					}
+				}
+			} else {
+				m_mogWork.m_idleTicks = 0;
+			}
+
+			if (doPaint != 0) {
+				int emitParticle = ((static_cast<int>(System.GetCounter()) % 2) == 0);
+				int playGate = ((static_cast<int>(System.GetCounter()) % 4) == 0);
+				int particleNo = 0;
+				int seId = 0;
+				CColor particleColorObj(centerBefore);
+				_GXColor& particleColor = particleColorObj.color;
+				switch (Chara.m_sharedState.m_mogFur.m_commandIndex) {
+				case 0:
+					m_mogWork.m_offColorTicks = 0;
+					particleNo = 0x73;
+					m_mogWork.m_eraseTicks = 0;
+					particleColor = CColor(0xF, 4, 4, 2).color;
+					break;
+				case 1:
+					m_mogWork.m_offColorTicks = 0;
+					particleNo = 0x73;
+					m_mogWork.m_eraseTicks = 0;
+					particleColor = CColor(4, 8, 0xF, 2).color;
+					break;
+				case 2:
+					m_mogWork.m_offColorTicks = 0;
+					particleNo = 0x73;
+					m_mogWork.m_eraseTicks = 0;
+					particleColor = CColor(4, 0xF, 4, 2).color;
+					break;
+				case 3:
+					m_mogWork.m_eraseTicks = 0;
+					if ((((centerBefore.r < 0x0D) || (centerBefore.g < 0x0D)) || (centerBefore.b < 0x0D)) && (centerBefore.a != 0)) {
+						m_mogWork.m_offColorTicks++;
+					}
+					seId = 0x249f4;
+					particleNo = 0x74;
+					emitParticle = ((static_cast<int>(System.GetCounter()) % 8) == 0);
+					playGate = ((static_cast<int>(System.GetCounter()) % 16) == 0);
+					break;
+				case 4:
+					m_mogWork.m_offColorTicks = 0;
+					if ((doPaint != 0) && (centerBefore.a != 0) && (centerAfter.a == 0)) {
+						m_mogWork.m_eraseTicks++;
+					}
+					emitParticle = 1;
+					particleNo = 0x72;
+					if (doPaint == 0) {
+						particleColor.a = 0;
+					}
+					seId = 0x249f3;
+					playGate = ((static_cast<int>(System.GetCounter()) % 8) == 0);
+					break;
+				}
+
+				if (emitParticle != 0) {
+					CFlat.ResetParticleWork(particleNo | 0x100, 0);
+					CFlat.SetParticleWorkPos(worldPos, 0.0f);
+					const int particleIndex = CFlat.PutParticleWork();
+					pppFVECTOR4 color = {0.0f, 0.0f, 0.0f, 0.0f};
+					color.x = static_cast<float>(particleColor.r) / 15.0f;
+					color.y = static_cast<float>(particleColor.g) / 15.0f;
+					color.z = static_cast<float>(particleColor.b) / 15.0f;
+					color.w = static_cast<float>(particleColor.a) / 7.0f;
+					PartPcs.SetParColIdx(particleIndex, color);
+				}
+				if ((playGate != 0) && (seId != 0)) {
+					Sound.PlaySe(seId, 0x40, 0x7F, 0);
+				}
+
+				if (m_mogWork.m_offColorTicks == 10) {
+					if (messageId == -1) {
+						messageId = 2;
+					}
+					m_mogWork.m_offColorTicks++;
+				}
+				if (m_mogWork.m_eraseTicks == 10) {
+					if (messageId == -1) {
+						messageId = 5;
+					}
+					m_mogWork.m_eraseTicks++;
+				}
+				if (m_mogWork.m_eraseTicks == 0x32) {
+					if (messageId == -1) {
+						messageId = 6;
+					}
+					m_mogWork.m_eraseTicks++;
+				}
+
+				switch (Chara.m_sharedState.m_mogFur.m_commandIndex) {
+				case 0:
+				case 1:
+				case 2:
+					if (doPaint != 0 && m_mogWork.m_loopSeHandle == 0) {
+						m_mogWork.m_loopSeHandle = Sound.PlaySe(0x249f2, 0x40, 0x7F, 0);
+					}
+					break;
+				}
+			}
+		}
+	} else {
+		switch (Chara.m_sharedState.m_mogFur.m_commandIndex) {
+		case 0:
+		case 1:
+		case 2:
+			StopMogLoopSe(m_mogWork);
+			break;
+		}
+	}
+
+	if ((triggerButtons & 0x200) != 0) {
+		CFlatRuntime::CStack stack[4];
+		stack[0].m_word = 2;
+		stack[1].m_word = 0;
+		stack[2].m_word = 0;
+		CFlat.SystemCall(0, 1, 9, 3, stack, 0);
+	}
+
+#if TARGET_PC
+	port_mog_fur_seen(rotateButtons, m_mogWork.m_state, (messageId >= 0 && !MenuPcs.GetMesMenu(5)->IsUse()) ? messageId : -1);
+#endif /* TARGET_PC */
+	if (messageId >= 0 && !MenuPcs.GetMesMenu(5)->IsUse()) {
+		MenuPcs.GetMesMenu(5)->Open(Game.GetSysMes(messageId + 8), 0x160, 0x20, 0x220, 0, -1, -1);
+	}
+	m_mogWork.m_frameCount++;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800df7f8
+ * PAL Size: 2224b
+ * EN Address: 0x800DEFC4
+ * EN Size: 2224b
+ * JP Address: 0x800DCA3C
+ * JP Size: 2476b
+ */
+void CChara::CalcMogScore()
+{
+	unsigned short* texels = m_sharedState.m_mogFur.m_texels;
+
+	memset(m_sharedState.m_mogFur.m_score, 0, 0x40);
+
+	int bitCount = 0;
+	int circleCount = 0;
+	int lineCount = 0;
+
+	for (int y = 0; y < 0x40; y++) {
+		for (int x = 0; x < 0x40; x++) {
+			const int dx = x - 0x20;
+			const int dy = y - 0x20;
+			const int dist = static_cast<int>(std::sqrt(dx * dx + dy * dy));
+
+			if (dist >= 0x40) {
+				continue;
+			}
+
+			const int tileIndex = FurTexelIndex(x, y, 0x100);
+
+			const unsigned short packed = texels[tileIndex];
+			const int a = (packed >> 12) & 7;
+			const int r = (packed >> 8) & 0xF;
+			const int g = (packed >> 4) & 0xF;
+			const int b = packed & 0xF;
+			CColor srcColor(static_cast<unsigned char>(r), static_cast<unsigned char>(g), static_cast<unsigned char>(b),
+			                static_cast<unsigned char>(a));
+
+			int colorHit[3];
+			colorHit[0] = nearColor(srcColor, CColor(0xF, 4, 4, 2));
+			colorHit[1] = nearColor(srcColor, CColor(4, 0xF, 4, 2));
+			colorHit[2] = nearColor(srcColor, CColor(4, 8, 0xF, 2));
+			m_sharedState.m_mogFur.m_alphaScore += a;
+
+			const int ring = dist % 12;
+			const int angle = (static_cast<int>(MTXRadToDeg(std::atan2(dx, dy))) + 0x168) % 0x2D;
+
+			for (int i = 0; i < 3; i++) {
+				if (ring >= i * 4 && ring < (i + 1) * 4) {
+					circleCount++;
+					m_sharedState.m_mogFur.m_circleScore[i] += colorHit[i];
+				} else if (angle >= i * 0xF && angle < (i + 1) * 0xF) {
+					lineCount++;
+					m_sharedState.m_mogFur.m_lineScore[i] += colorHit[i];
+				} else {
+					bitCount++;
+					m_sharedState.m_mogFur.m_bitScore[i] += colorHit[i];
+				}
+			}
+		}
+	}
+
+	m_sharedState.m_mogFur.m_alphaScore = (m_sharedState.m_mogFur.m_alphaScore * 100) / 0x7000;
+
+	bitCount /= 3;
+	circleCount /= 3;
+	lineCount /= 3;
+	for (int i = 0; i < 3; i++) {
+		m_sharedState.m_mogFur.m_bitScore[i] = (m_sharedState.m_mogFur.m_bitScore[i] * 100) / bitCount;
+		m_sharedState.m_mogFur.m_circleScore[i] = (m_sharedState.m_mogFur.m_circleScore[i] * 100) / circleCount;
+		m_sharedState.m_mogFur.m_lineScore[i] = (m_sharedState.m_mogFur.m_lineScore[i] * 100) / lineCount;
+	}
+
+	for (int i = 0; i < 3; i++) {
+		int* scorePtr = &m_sharedState.m_mogFur.m_score[i];
+		const int bit = m_sharedState.m_mogFur.m_bitScore[i];
+		const int line = m_sharedState.m_mogFur.m_lineScore[i];
+		const int circle = m_sharedState.m_mogFur.m_circleScore[i];
+		int level;
+
+		*scorePtr = (line + circle * 2 - bit * 2) / 3;
+		*scorePtr = *scorePtr < 0 ? 0 : (*scorePtr > 100 ? 100 : *scorePtr);
+
+		m_sharedState.m_mogFur.m_radarLevel[i] = (100 - *scorePtr) / 5;
+		const int lv = m_sharedState.m_mogFur.m_radarLevel[i];
+		if (lv < 5) {
+			level = 5;
+		} else {
+			level = 0xF;
+			if (lv <= 0xF) level = lv;
+		}
+		m_sharedState.m_mogFur.m_radarLevel[i] = level;
+	}
+
+	{
+		if (m_sharedState.m_mogFur.m_score[0] >= 3
+		    && 1.5f * static_cast<float>(m_sharedState.m_mogFur.m_score[1] + m_sharedState.m_mogFur.m_score[2]) < static_cast<float>(m_sharedState.m_mogFur.m_score[0])) {
+			Game.m_gameWork.m_mogScoreRadarType = 1;
+		} else if (m_sharedState.m_mogFur.m_score[1] >= 3
+		           && 1.5f * static_cast<float>(m_sharedState.m_mogFur.m_score[0] + m_sharedState.m_mogFur.m_score[2])
+		                  < static_cast<float>(m_sharedState.m_mogFur.m_score[1])) {
+			Game.m_gameWork.m_mogScoreRadarType = 2;
+		} else if (m_sharedState.m_mogFur.m_score[2] >= 3
+		           && 1.5f * static_cast<float>(m_sharedState.m_mogFur.m_score[0] + m_sharedState.m_mogFur.m_score[1])
+		                  < static_cast<float>(m_sharedState.m_mogFur.m_score[2])) {
+			Game.m_gameWork.m_mogScoreRadarType = 3;
+		} else {
+			Game.m_gameWork.m_mogScoreRadarType = 0;
+		}
+	}
+
+	{
+		const char* radarLabel[4] = {"MAP", "MON", "SCO", "TRE"};
+		Graphic.Printf(
+		    5,
+		    0xB,
+		    "SCORE BIT=%d %d %d a=%d all=(%d,%d,%d) (%d,%d,%d)",
+		    m_sharedState.m_mogFur.m_radarLevel[0],
+		    m_sharedState.m_mogFur.m_radarLevel[1],
+		    m_sharedState.m_mogFur.m_radarLevel[2],
+		    m_sharedState.m_mogFur.m_alphaScore,
+		    m_sharedState.m_mogFur.m_score[0],
+		    m_sharedState.m_mogFur.m_score[1],
+		    m_sharedState.m_mogFur.m_score[2],
+		    m_sharedState.m_mogFur.m_bitScore[0],
+		    m_sharedState.m_mogFur.m_bitScore[1],
+		    m_sharedState.m_mogFur.m_bitScore[2]);
+
+		Graphic.Printf(
+		    5,
+		    0xC,
+		    "line=(%d,%d,%d) circle=(%d,%d,%d) map=%s",
+		    m_sharedState.m_mogFur.m_lineScore[0],
+		    m_sharedState.m_mogFur.m_lineScore[1],
+		    m_sharedState.m_mogFur.m_lineScore[2],
+		    m_sharedState.m_mogFur.m_circleScore[0],
+		    m_sharedState.m_mogFur.m_circleScore[1],
+		    m_sharedState.m_mogFur.m_circleScore[2],
+		    radarLabel[Game.m_gameWork.m_mogScoreRadarType]);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800df618
+ * PAL Size: 480b
+ * EN Address: 0x800DEDE4
+ * EN Size: 480b
+ * JP Address: 0x800DC85C
+ * JP Size: 480b
+ */
+void CChara::TimeMogFur()
+{
+	int y, x;
+	const int frameCounter = static_cast<int>(System.GetCounter());
+
+	if (m_sharedState.m_mogFur.m_timestamp + 0x1A5E0 < frameCounter) {
+		m_sharedState.m_mogFur.m_timestamp = frameCounter;
+		if (static_cast<unsigned int>(System.m_execParam) >= 3U) {
+			System.Printf("|\n");
+		}
+		if (static_cast<unsigned int>(System.m_execParam) >= 3U) {
+			System.Printf("|モグの毛が伸びます。\n");
+		}
+		if (static_cast<unsigned int>(System.m_execParam) >= 3U) {
+			System.Printf("|\n");
+		}
+	}
+
+	unsigned short* const texels = m_sharedState.m_mogFur.m_texels;
+	memset(m_sharedState.m_mogFur.m_score, 0, 0x40);
+
+	for (y = 0; y < 0x40; y++) {
+		for (x = 0; x < 0x40; x++) {
+			int tileIndex = FurTexelIndex(x, y, 0x100);
+			unsigned short packed = texels[tileIndex];
+			int r, b, g;
+			int a = (packed >> 12) & 7;
+			int baseLight = 7 - a;
+			r = (packed >> 8) & 0xF;
+			b = packed & 0xF;
+			g = (packed >> 4) & 0xF;
+			r += baseLight + 4;
+			g += baseLight + 4;
+			b += baseLight + 4;
+			r = r < 0xF ? r : 0xF;
+			g = g < 0xF ? g : 0xF;
+			b = b < 0xF ? b : 0xF;
+			a += 2;
+			a = a < 7 ? a : 7;
+			texels[tileIndex] = static_cast<unsigned short>((a << 12) | (r << 8) | (g << 4) | b);
+		}
+	}
+
+	CalcMogScore();
+}
+
+MogWorkState m_mogWork;
+

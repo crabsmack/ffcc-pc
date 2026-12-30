@@ -1,0 +1,143 @@
+ffcc-pc patch 0013: hold the last picture over frames that draw nothing (the window's flicker)
+
+Why: a constant flickering on the screen in play. Measured with
+patch 0012's present stream (tools/port/present_tests.py): the game waits two VI retraces per
+picture (CGraphic::Flip loops VIWaitForRetrace until two fields have passed, then GXCopyDisp), the
+port ends an Aurora frame at each wait, and without XFB emulation (emulateXfb false; GXCopyDisp is
+then a no-op) a present shows the EFB as it stands at aurora_end_frame. Each frame begins with the
+EFB cleared to the copy-clear colour, so every second present (the frame between the two waits,
+in which nothing is drawn) showed the clear colour: in the title, present N the logo picture and
+present N+1 solid (32, 0, 32), alternating at 59.94 Hz.
+
+What: aurora_set_present_hold(bool) (new header include/aurora/present_hold.h; off by default, so
+upstream behaviour unless the app turns it on). With it on and no XFB emulation, gfx::finish ends a
+frame that recorded a draw call or a GXCopyDisp (noted by GXFrameBuffer.cpp's copy_disp, emulated
+or not) with a copy of the whole EFB into the persistent XFB texture (gfx::copy_disp, no clears: the
+copy XFB emulation itself uses); xfb_present_source() then presents that XFB on every frame, so a
+frame with neither repeats the last picture, as the console's VI scans out the same XFB until the
+next copy. The EFB, its readbacks (GXAurora.h captures) and GX state are unchanged; the cost is one
+GPU texture copy of the EFB per drawn frame.
+
+
+
+diff --git a/include/aurora/present_hold.h b/include/aurora/present_hold.h
+new file mode 100644
+index 0000000..cdf3ec6
+--- /dev/null
++++ b/include/aurora/present_hold.h
+@@ -0,0 +1,30 @@
++#ifndef AURORA_PRESENT_HOLD_H
++#define AURORA_PRESENT_HOLD_H
++
++/*
++ * ffcc-pc patch 0013: hold the last picture over frames that draw nothing.
++ *
++ * Without XFB emulation (AuroraConfig.emulateXfb false) a present shows the EFB as it stands at
++ * aurora_end_frame, and each frame starts from a cleared EFB, so a frame in which the game drew
++ * nothing (a game that waits two retraces per picture and ends a frame at each) presents the
++ * clear colour: the picture alternates with it. With the hold on, a frame that recorded a draw or
++ * a GXCopyDisp ends with the whole EFB copied into the persistent XFB texture (the one XFB
++ * emulation uses), and every present shows the XFB; a frame with neither leaves it, so its present
++ * repeats the last picture, as the console's VI keeps scanning out the same XFB until the next
++ * copy. Off by default (upstream behaviour); ignored with emulateXfb.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#else
++#include <stdbool.h>
++#endif
++
++void aurora_set_present_hold(bool on);
++bool aurora_get_present_hold(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+index 85c29e7..d4249c4 100644
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -55,6 +55,7 @@ void copy_tex(const void* dest, GXBool clear) noexcept {
+ }
+ 
+ void copy_disp(GXBool clear) noexcept {
++  gfx::note_display_copy();   // ffcc-pc patch 0013
+   if (!g_config.emulateXfb) {
+     return;
+   }
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+index f318269..ba5ac39 100644
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -19,8 +19,11 @@
+ #include "../rmlui/pipeline.hpp"
+ #endif
+ #include "../window.hpp"
++#include "../internal.hpp"
++#include <aurora/present_hold.h>
+ 
+ #include <array>
++#include <atomic>
+ #include <cstring>
+ #include <new>
+ #include <optional>
+@@ -1490,12 +1493,35 @@ PipelineRef pipeline_ref(const rmlui::PipelineConfig& config) {
+ }
+ #endif
+ 
++// ffcc-pc patch 0013: the present hold (include/aurora/present_hold.h)
++static std::atomic_bool g_presentHold{false};
++static bool g_frameDisplayCopy = false;   // a GXCopyDisp in the frame being recorded
++
++void note_display_copy() noexcept { g_frameDisplayCopy = true; }
++
+ void finish() {
+   ZoneScoped;
+   if (!g_recorder.active()) {
+     return;
+   }
+   AURORA_ASSERT(!g_recorder.inOffscreen, "finish called while offscreen rendering is active");
++  // ffcc-pc patch 0013: with the hold on (and no XFB emulation), a frame that drew or asked for a
++  // display copy ends with the whole EFB copied into the persistent XFB, which every present shows
++  // (xfb_present_source); a frame with neither leaves the XFB as it was, so its present repeats the
++  // last picture instead of the EFB the frame start cleared
++  const bool content = g_recorder.drawCallCount > 0 || g_frameDisplayCopy;
++  g_frameDisplayCopy = false;
++  if (g_recorder.currentRenderPass != UINT32_MAX && content && !g_config.emulateXfb &&
++      g_presentHold.load(std::memory_order_relaxed)) {
++    const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
++    const auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
++    if (color.view && color.view.Get() == current_frame_packet().efb.color.view.Get() && color.size.width &&
++        color.size.height) {
++      copy_disp({.x = 0, .y = 0, .width = static_cast<int32_t>(color.size.width),
++                 .height = static_cast<int32_t>(color.size.height)},
++                false, false, false, {}, gx::clear_depth_value());
++    }
++  }
+   if (g_recorder.currentRenderPass != UINT32_MAX) {
+     auto& frame = current_frame_packet();
+     frame.uniforms.append_zeroes(gx::MaxUniformSize);
+@@ -1603,3 +1629,7 @@ void pop_debug_group() {
+   aurora::gfx::g_recorder.debugGroupStack.pop_back();
+ #endif
+ }
++
++// ffcc-pc patch 0013: C API (include/aurora/present_hold.h)
++void aurora_set_present_hold(bool on) { aurora::gfx::g_presentHold.store(on, std::memory_order_relaxed); }
++bool aurora_get_present_hold(void) { return aurora::gfx::g_presentHold.load(std::memory_order_relaxed); }
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+index 15f52cd..921c2a8 100644
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -120,6 +120,8 @@ void copy_disp(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
+                float clearDepthValue);
+ void clear_rect(ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth, Vec4<float> clearColorValue,
+                 float clearDepthValue);
++// ffcc-pc patch 0013: the game asked for a display copy (GXCopyDisp) in the frame being recorded
++void note_display_copy() noexcept;
+ uint32_t align_uniform(uint32_t value);
+ Vec2<uint32_t> get_render_target_size() noexcept;
+ void set_viewport(const Viewport& viewport) noexcept;

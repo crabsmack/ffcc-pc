@@ -1,0 +1,137 @@
+ffcc-pc patch 0020: the END marker carries what its seat has confirmed; the validation plant DROP_COMMITS_FROM
+
+Why (ffcc-pc, the soak 2026-12-11): a seat at the match's end (patch 0017) lingers, reading the
+peers' last commits and asking for a lost one (one tick per 250 ms), while its host waits for every peer's END
+marker and then a fixed linger. A lossy link leaves several of the last commits lost (two seats get past a lost
+commit in play only once it ages out of the ring, so the last ring's gaps all wait for a request): measured in
+ffcc-pc the 2p-60ms-5loss cell, seat 1 asked 7 times in its 1.5 s linger and ended "confirmed through 4138 of
+4196" while seat 0, at 4195, had already left. Nothing told a seat that another was still short. Now the marker
+says it: a host can stay until every seat has confirmed its own end, whatever the loss or the seat count (a hub's
+relay included: the markers reach every seat).
+
+What:
+- the END marker's spare field (c) is the sender's confirmed_through + 1 (0: unknown, as an older peer sends);
+  rnet_rb_driver_peer_end_confirmed(d, slot, &through): 1 and the tick seat `slot` has confirmed through, once its
+  marker carried it;
+- the validation plant DROP_COMMITS_FROM=T (FFCC_RB_DROP_COMMITS_FROM), DROP_COMMITS_PCT=P (default 100): P % of the live
+  FRAME_COMMITs for ticks >= T (the same ticks every run, by a hash of the tick)
+  is withheld (sent only when asked), as a burst of lost commits at the end would be. Never set in a match.
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -344,6 +344,10 @@
+ void rnet_rb_driver_pump_wire(RNetRbDriver *d);
+ int rnet_rb_driver_peer_ended(const RNetRbDriver *d, int slot, uint32_t *last);
+ int rnet_rb_driver_peer_committed(const RNetRbDriver *d, int slot, uint32_t *tick);
++/* ffcc-pc patch 0020: 1 and the tick seat `slot` has confirmed through, once its END marker carried it (each
++ * marker is re-sent every 50 ms while its seat lingers, so this follows the seat's last asks); 0 before, or
++ * from a peer that predates the field. A host may stay until every seat has confirmed its own end. */
++int rnet_rb_driver_peer_end_confirmed(const RNetRbDriver *d, int slot, uint32_t *through);
+ void rnet_rb_driver_end_stats(const RNetRbDriver *d, uint32_t *answered, uint32_t *asked, uint32_t *ignored);
+ 
+ /* Diagnostics. */
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -179,6 +179,8 @@
+      * all until asked), as one lost datagram would. */
+     int      boot_commit_request;
+     int      drop_commit_tick;
++    int      drop_commits_from;     /* patch 0020: the plant DROP_COMMITS_FROM=T (-1: off) ... */
++    int      drop_commits_pct;      /* ... withholding this share of the live commits from T on */
+     uint32_t boot_commit_since_ms;
+     uint32_t n_boot_commit_requests;
+ #define RB_BOOT_COMMIT_GRACE_MS 250u
+@@ -447,6 +449,7 @@
+     uint32_t end_request_ms;        /* last commit request sent at the end */
+     uint32_t end_peer_mask;         /* peers whose END marker is held */
+     uint32_t end_peer_last[RB_MAX_SLOTS];
++    uint32_t end_peer_confirmed[RB_MAX_SLOTS];   /* patch 0020: the marker's confirmed_through + 1 (0: unknown) */
+     uint32_t end_ignored;           /* other episode wire read at the end, dropped */
+     uint32_t end_answered;          /* commit requests answered at the end */
+     uint32_t end_asked;             /* commit requests we sent at the end */
+@@ -1901,6 +1904,11 @@
+     /* ffcc-pc patch 0015 (see rb_request_missing_frame_commits) */
+     d->boot_commit_request = rb_env_int(d, "BOOT_COMMIT_REQUEST", 1, 0, 1);
+     d->drop_commit_tick = rb_env_int(d, "DROP_COMMIT", -1, 0, 0x3fffffff);
++    d->drop_commits_from = rb_env_int(d, "DROP_COMMITS_FROM", -1, 0, 0x3fffffff);   /* patch 0020 */
++    d->drop_commits_pct = rb_env_int(d, "DROP_COMMITS_PCT", 100, 0, 100);
++    if (d->drop_commits_from >= 0)
++        rb_log_raw(d, "rbe: DROP_COMMITS_FROM -- %d%% of the FRAME_COMMITs from tick %d on sent only when "
++                      "asked (validation only)\n", d->drop_commits_pct, d->drop_commits_from);
+     if (d->drop_commit_tick >= 0)
+         rb_log_raw(d, "rbe: DROP_COMMIT -- tick %d's FRAME_COMMIT not sent unless asked "
+                       "(validation only)\n", d->drop_commit_tick);
+@@ -3529,7 +3537,7 @@
+     d->peer_commit_seen |= 1u << slot;
+ }
+ 
+-static void rb_note_peer_end(RNetRbDriver *d, int from, uint32_t last, uint32_t sim)
++static void rb_note_peer_end(RNetRbDriver *d, int from, uint32_t last, uint32_t sim, uint32_t confirmed1)
+ {
+     uint32_t bit = rb_from_bit(d, from);
+     int slot;
+@@ -3541,6 +3549,8 @@
+                (unsigned)last, (unsigned)sim, (unsigned)d->sim, d->ending ? "" : " -- we still play");
+     d->end_peer_mask |= bit;
+     d->end_peer_last[slot] = last;
++    if (confirmed1)   /* patch 0020: what the seat has confirmed (a later marker only ever says more) */
++        d->end_peer_confirmed[slot] = confirmed1;
+ }
+ 
+ static void rb_end_send(RNetRbDriver *d)
+@@ -3551,8 +3561,9 @@
+         return;
+     if (d->end_sent_ms && (uint32_t)(now - d->end_sent_ms) < RB_END_RESEND_MS)
+         return;
+-    rnet_session_send_rb_sync(s, 0u, d->end_last, d->sim, 0u, (rnet_u8)rb_local_slot(d),
+-                              RNET_RB_SYNC_OP_END, 0u);
++    /* patch 0020: c = what this seat has confirmed through, + 1 (0 = unknown, an older peer's) */
++    rnet_session_send_rb_sync(s, 0u, d->end_last, d->sim, rnet_rb_driver_confirmed_through(d) + 1u,
++                              (rnet_u8)rb_local_slot(d), RNET_RB_SYNC_OP_END, 0u);
+     d->end_sent_ms = now ? now : 1u;
+ }
+ 
+@@ -3909,7 +3920,7 @@
+             break;
+         }
+         case RNET_RB_SYNC_OP_END:   /* ffcc-pc patch 0017 */
+-            rb_note_peer_end(d, from, a, b);
++            rb_note_peer_end(d, from, a, b, c);
+             break;
+         default:
+             break;
+@@ -5036,6 +5047,9 @@
+     rb_live_note(d, d->sim, master);   /* ffcc-pc patch 0018: held while a row it ran on is predicted */
+     if (s && d->drop_commit_tick >= 0 && d->sim == (uint32_t)d->drop_commit_tick)
+         rb_log(d, "RB DROP_COMMIT: tick %u's commit not sent (validation)\n", (unsigned)d->sim);
++    else if (s && d->drop_commits_from >= 0 && d->sim >= (uint32_t)d->drop_commits_from &&
++             ((d->sim * 2654435761u) >> 16) % 100u < (uint32_t)d->drop_commits_pct)
++        ;   /* patch 0020: the plant: a lost commit, sent only when asked (the same ticks on every run) */
+     else if (s)
+         rnet_session_send_rb_frame_commit(s, d->sim, master);
+ 
+@@ -5121,7 +5135,7 @@
+         if (op == RNET_RB_SYNC_OP_FRAME_COMMIT_REQUEST)
+             rb_answer_commit_request(d, from, slot, a);
+         else if (op == RNET_RB_SYNC_OP_END)
+-            rb_note_peer_end(d, from, a, b);
++            rb_note_peer_end(d, from, a, b, c);
+         else
+             d->end_ignored++;
+     }
+@@ -5167,6 +5181,16 @@
+         return 0;
+     if (last)
+         *last = d->end_peer_last[slot];
++    return 1;
++}
++
++int rnet_rb_driver_peer_end_confirmed(const RNetRbDriver *d, int slot, uint32_t *through)
++{
++    if (!d || slot < 0 || slot >= RB_MAX_SLOTS || !(d->end_peer_mask & (1u << slot)) ||
++        !d->end_peer_confirmed[slot])
++        return 0;
++    if (through)
++        *through = d->end_peer_confirmed[slot] - 1u;
+     return 1;
+ }
+ 

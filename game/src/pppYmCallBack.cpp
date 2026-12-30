@@ -1,0 +1,54 @@
+#include "ffcc/pppYmCallBack.h"
+#include "ffcc/game.h"
+#include "ffcc/partMng.h"
+
+#include <dolphin/mtx.h>
+
+/*
+ * --INFO--
+ * PAL Address: 0x800A5FCC
+ * PAL Size: 192b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppFrameYmCallBack(pppYmCallBack* callbackObj, pppYmCallBackStep* step, pppYmCallBackCtrl*)
+{
+    _pppMngSt* mngSt;
+    Vec position;
+    s32 mngStIndex;
+
+    if (((s32)callbackObj->m_graphId / 0x1000) == (s32)step->m_graphId) {
+        mngSt = ppvMng;
+        position.x = mngSt->m_matrix.value[0][3];
+        position.y = mngSt->m_matrix.value[1][3];
+        position.z = mngSt->m_matrix.value[2][3];
+        PSMTXMultVec(ppvWorldMatrix, &position, &position);
+
+        mngStIndex = static_cast<s32>(mngSt - PartMng.m_pppMng);
+        Game.ParticleFrameCallback(
+            mngStIndex, (s32)mngSt->m_kind, (s32)mngSt->m_nodeIndex, (s32)step->m_initWOrk,
+            (s32)step->m_graphId, &position);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: 4b
+ */
+void pppDestructYmCallBack(pppYmCallBack*, pppYmCallBackCtrl*)
+{
+    return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800a6090
+ * PAL Size: 4b
+ */
+void pppConstructYmCallBack(pppYmCallBack*, pppYmCallBackCtrl*)
+{
+    return;
+}

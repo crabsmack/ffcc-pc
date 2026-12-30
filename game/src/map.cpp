@@ -1,0 +1,2617 @@
+#include "ffcc/map.h"
+#include "ffcc/chunkfile.h"
+#include "ffcc/math.h"
+#include "ffcc/memory.h"
+#include "ffcc/maphit.h"
+#include "ffcc/mapmesh.h"
+#include "ffcc/mapshadow.h"
+#include "ffcc/mapanim.h"
+#include "ffcc/maptexanim.h"
+#include "ffcc/materialman.h"
+#include "ffcc/textureman.h"
+#include "ffcc/graphic.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/p_chara.h"
+#include "ffcc/game.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/p_light.h"
+#include "ffcc/p_map.h"
+#include "ffcc/p_tina.h"
+#include "ffcc/file.h"
+#include "ffcc/system.h"
+
+#include <string.h>
+#include <PowerPC_EABI_Support/Runtime/NMWException.h>
+#include <PowerPC_EABI_Support/Runtime/New.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+
+#if TARGET_PC
+inline void* operator new(size_t, void* ptr)
+#else
+inline void* operator new(unsigned long, void* ptr)
+#endif
+{
+    return ptr;
+}
+
+CMapMng g_MapMng;
+char g_MapHitDrawMode;
+char g_MapHitFaceFlag;
+char g_StrTmp[0x400];
+
+
+static inline CMapMngAsyncLoadState& GetMapMngAsyncLoadState(CMapMng* mapMng)
+{
+    return mapMng->m_asyncLoadState;
+}
+static const _GXColor s_mapDbgLightColor = { 0xFF, 0xFF, 0xFF, 0xFF };
+static const _GXColor s_mapDbgMaterialColor = { 0xFF, 0xFF, 0xFF, 0xFF };
+static const _GXColor s_mapDbgAmbientColor = { 0x40, 0x40, 0x40, 0xFF };
+static const char s_mapNewLine[] = "\n";
+static const Vec kMapHitLightDir0 = { 1.0f, 1.0f, 1.0f };
+static const Vec kMapHitLightDir1 = { -1.0f, 1.0f, -1.0f };
+static const char s_set_bg_camera_semi_trans_missing_fmt[] =
+    "SET_BG_CAMERA_SEMI_TRANS  mesh_id=%d  "
+    "\x82\xaa\x94\xad\x8c\xa9\x82\xc5\x82\xab\x82\xc8\x82\xa2\x81\x42\n";
+static const char s_set_bg_transparent_missing_fmt[] =
+    "SET_BG_TRANSPARENT  mesh_id=%d  "
+    "\x82\xaa\x94\xad\x8c\xa9\x82\xc5\x82\xab\x82\xc8\x82\xa2\x81\x42\n";
+static const char s_check_hit_cylinder_near_small_vec_fmt[] =
+    "CheckHitCylinderNear "
+    "\x93\x96\x82\xe8\x82\xc5\x83\x78\x83\x4e\x83\x67\x83\x8b\x82\xaa\x8f\xac\x82\xb3\x82\xb7\x82\xac\x82\xe9 "
+    "vec=(%f,%f,%f)\n";
+static const char s_check_hit_cylinder_small_vec_fmt[] =
+    "CheckHitCylinder "
+    "\x93\x96\x82\xe8\x82\xc5\x83\x78\x83\x4e\x83\x67\x83\x8b\x82\xaa\x8f\xac\x82\xb3\x82\xb7\x82\xac\x82\xe9 "
+    "vec=(%f,%f,%f)\n";
+static const char s_read_mid_fmt[] = "ReadMid fn=%s\n";
+static const char s_mapReadErrorFmt[] = "CAN NOT READ %s !!!!!!\n";
+static const char s_read_mid_ground_error[] =
+    "Error CMapMng::ReadMid GROUND_A, GROUND_C "
+    "\x82\xaa\x94\xad\x8c\xa9\x82\xc5\x82\xab\x82\xc8\x82\xa2\x81\x49\x81\x49\x81\x49\n";
+static const char s_read_mid_hit_null_error[] = "Error CMapMng::ReadMid m_mapobj->m_hit = NULL\n";
+static const char s_read_mid_node_order_warning[] =
+    "  \x83\x7d\x83\x62\x83\x76\x94\xc7\x82\xc6\x81\x41\x8a\xe9\x89\xe6\x94\xc7\x82\xcc"
+    " .mb "
+    "\x83\x74\x83\x40\x83\x43\x83\x8b\x82\xcc\x83\x6d\x81\x5b\x83\x68\x94\x7a\x97\xf1\x82\xaa\x88\xe1\x82\xa4\x81\x41\n"
+    "  \x82\xdc\x82\xbd\x82\xcd\x81\x41\x83\x41\x83\x67\x83\x8a\x83\x72\x83\x85\x81\x5b\x83\x67"
+    "\x82\xcc\x90\xdd\x92\xe8\x82\xaa\x82\xa8\x82\xa9\x82\xb5\x82\xa2\x81\x41"
+#ifdef VERSION_GCCJGC
+    "\x89\xc2\x94\x5c\x90\xab\x82\xaa\x82\xa0\x82\xe8\x82\xdc\x82\xb7\n";
+#else
+    "\x89\xc2\x94\x90\xab\x82\xaa\x82\xa0\x82\xe8\x82\xdc\x82\xb7\n";
+#endif
+static const char s_read_mid_mesh_count_error[] =
+    "Error MID "
+    "\x82\xcc\x93\x96\x82\xbd\x82\xe8\x83\x81\x83\x62\x83\x56\x83\x85\x82\xaa"
+    " OTM "
+    "\x82\xc5\x8e\x77\x92\xe8\x82\xb5\x82\xc4\x82\xa2\x82\xe9\x82\xe6\x82\xe8\x8f\xad\x82\xc8\x82\xa2\x81\x49\x81\x49\x81\x49\n";
+static const char s_read_mid_ok[] = "ReadMid OK\n";
+static const char s_read_mid_error[] = "ReadMid Error\n";
+static const char s_read_otm_fmt[] = "ReadOtm fn=%s\n";
+static const char s_error_root_mapobj_not_found[] = "Error root mapobj not found\n";
+static const char s_mapMplPathFmt[] = "%s_%d.mpl";
+static const char s_mapReadOpenErrorFmt[] = "CAN NOT READ OPEN %s !!!!!!\n";
+static const char s_mapReadMplFmt[] = "ReadMpl fn=%s\n";
+static const char s_mapMtxPathFmt[] = "%s_%d.mtx";
+static const char s_mapReadMtxFmt[] = "ReadMtx fn=%s\n";
+static const char s_map_manager_label[] = "CMapMng.mapmng";
+extern const char s_CMapObjAtrName[] = "CMapObjAtr";
+
+/*
+ * --INFO--
+ * PAL Address: 0x80033c48
+ * PAL Size: 196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+float CMapKeyFrame::Get()
+{
+    switch (m_mode) {
+    case 0:
+        return Math.Line1D(static_cast<int>(m_keyCount) - 1, static_cast<float>(m_currentFrame), m_keyValue, m_keyFrame);
+    case 1:
+        return Math.Spline1D(
+            static_cast<int>(m_keyCount) - 1, static_cast<float>(m_currentFrame), m_keyValue, m_keyFrame, m_splineTable);
+    default:
+        return 0.0f;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80033a20
+ * PAL Size: 552b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapKeyFrame::Get(int& key0, int& key1, float& blend)
+{
+    switch (m_mode) {
+    case 0:
+        blend = Math.Line1D(
+            static_cast<int>(m_keyCount) - 1, static_cast<float>(m_currentFrame), m_keyValue, m_keyFrame);
+        break;
+    case 1:
+        blend = Math.Spline1D(
+            static_cast<int>(m_keyCount) - 1, static_cast<float>(m_currentFrame), m_keyValue, m_keyFrame, m_splineTable);
+        break;
+    default:
+        blend = 0.0f;
+        key0 = key1 = m_junTable[0];
+        return 0;
+    }
+
+    if (blend <= 0.0f) {
+        key0 = key1 = m_junTable[0];
+        blend = 0.0f;
+        return 0;
+    }
+
+    if (blend >= static_cast<float>(m_junCount - 1)) {
+        key0 = key1 = m_junTable[m_junCount - 1];
+        blend = 1.0f;
+        return 0;
+    }
+
+    key0 = static_cast<int>(blend);
+    key1 = static_cast<int>(0.9999f + blend);
+    blend = blend - static_cast<float>(key0);
+    key0 = m_junTable[key0];
+    if (0.0f == blend) {
+        key1 = key0;
+        return 0;
+    }
+    key1 = m_junTable[key1];
+    return 1;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapKeyFrame::Calc()
+{
+    m_currentFrame++;
+    if (m_currentFrame <= m_endFrame) {
+        return;
+    }
+    if (m_startFrame == m_endFrame) {
+        m_isRun = 0;
+        return;
+    }
+    if (m_loop != 0) {
+        m_currentFrame = m_startFrame;
+        return;
+    }
+
+    m_currentFrame = m_endFrame;
+    m_isRun = 0;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+int CMapKeyFrame::IsRun()
+{
+    return m_isRun;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapKeyFrame::ReadJun(CChunkFile& chunkFile, int count)
+{
+    m_junCount = static_cast<unsigned char>(count);
+    m_junTable = new (g_MapMng.m_stage, "map.cpp", 0xC1) unsigned char[m_junCount];
+
+    for (int i = 0; i < static_cast<int>(m_junCount); i++) {
+        m_junTable[i] = chunkFile.Get1();
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapKeyFrame::ReadFrame(CChunkFile& chunkFile, int)
+{
+    m_currentFrame = m_startFrame = chunkFile.Get4();
+    m_frameCount = m_endFrame = chunkFile.Get4();
+    m_mode = static_cast<unsigned char>(chunkFile.Get4());
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapKeyFrame::ReadKey(CChunkFile& chunkFile, int count)
+{
+    m_isRun = 1;
+    m_keyCount = static_cast<unsigned char>(count);
+    m_keyFrame = new (g_MapMng.m_stage, "map.cpp", 0xD5) float[m_keyCount];
+    m_keyValue = new (g_MapMng.m_stage, "map.cpp", 0xD6) float[m_keyCount];
+
+    for (int i = 0; i < static_cast<int>(m_keyCount); i++) {
+        m_keyFrame[i] = chunkFile.GetF4();
+        m_keyValue[i] = chunkFile.GetF4();
+    }
+
+    if (m_mode == 1) {
+        m_splineTable = new (g_MapMng.m_stage, "map.cpp", 0xDE) float[m_keyCount];
+        Math.MakeSpline1Dtable(static_cast<int>(m_keyCount) - 1, m_keyValue, m_keyFrame, m_splineTable);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8003368c
+ * PAL Size: 304b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::Create()
+{
+    m_calcCount = 0;
+    m_shadowKeyInfoCount = 0;
+    m_mapMeshCount = 0;
+    m_mapObjCount = 0;
+    m_octTreeCount = 0;
+    m_mapColor.a = m_mapColor.b = m_mapColor.g = m_mapColor.r = 0xFF;
+
+    if (Game.m_currentSceneId == 3) {
+        m_fogEnable = 0;
+    } else {
+        m_fogEnable = 1;
+    }
+
+    m_mapAnimFrame = 0;
+    m_rootMapObj = 0;
+
+    m_stage = Memory.CreateStage(0x540000, const_cast<char*>(s_map_manager_label), 0);
+
+    m_mapAnimRunArray.SetStage(m_stage);
+    m_mapAnimArray.SetStage(m_stage);
+    m_mapAnimKeyDtArray.SetStage(m_stage);
+    m_mapShadowArray.SetStage(m_stage);
+
+    for (int i = 0; i < 2; i++) {
+        m_mapLightHolderArrays[i].SetStage(m_stage);
+    }
+
+    g_MapHitFaceFlag = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 108b
+ * EN Address: 0x80039054
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyOctTree()
+{
+    for (int i = 0; i < m_octTreeCount; i++) {
+        m_octTreeArray[i].~COctTree();
+    }
+    m_octTreeCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 108b
+ * EN Address: 0x800390b8
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapHit()
+{
+    for (int i = 0; i < m_mapHitCount; i++) {
+        m_mapHitArray[i].~CMapHit();
+    }
+    m_mapHitCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 108b
+ * EN Address: 0x8003911c
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapObj()
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        m_mapObjArray[i].~CMapObj();
+    }
+    m_mapObjCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 112b
+ * EN Address: 0x80039180
+ * EN Size: 104b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapMesh()
+{
+    for (int i = 0; i < m_mapMeshCount; i++) {
+        m_mapMeshArray[i].~CMapMesh();
+    }
+    m_mapMeshCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 92b
+ * EN Address: 0x800391e8
+ * EN Size: 120b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyTextureSet()
+{
+    if (m_textureSet != 0) {
+        delete m_textureSet;
+        m_textureSet = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 92b
+ * EN Address: 0x80039260
+ * EN Size: 120b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMaterialSet()
+{
+    if (m_materialSet != 0) {
+        delete m_materialSet;
+        m_materialSet = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 92b
+ * EN Address: 0x800392d8
+ * EN Size: 120b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapTexAnimSet()
+{
+    if (m_mapTexAnimSet != 0) {
+        delete m_mapTexAnimSet;
+        m_mapTexAnimSet = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 320b
+ * EN Address: 0x80039350
+ * EN Size: 336b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyAnimation()
+{
+    for (int i = 0; i < m_mapAnimArray.GetSize(); i++) {
+        if (m_mapAnimArray[i] != 0) {
+            delete m_mapAnimArray[i];
+        }
+    }
+    m_mapAnimArray.RemoveAll();
+
+    for (int i = 0; i < m_mapAnimKeyDtArray.GetSize(); i++) {
+        if (m_mapAnimKeyDtArray[i] != 0) {
+            delete m_mapAnimKeyDtArray[i];
+        }
+    }
+    m_mapAnimKeyDtArray.RemoveAll();
+
+    for (int i = 0; i < m_mapAnimRunArray.GetSize(); i++) {
+        if (m_mapAnimRunArray[i] != 0) {
+            delete m_mapAnimRunArray[i];
+        }
+    }
+    m_mapAnimRunArray.RemoveAll();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 136b
+ * EN Address: 0x800394a0
+ * EN Size: 136b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapShadow()
+{
+    for (int i = 0; i < m_mapShadowArray.GetSize(); i++) {
+        if (m_mapShadowArray[i] != 0) {
+            delete m_mapShadowArray[i];
+        }
+    }
+    m_mapShadowArray.RemoveAll();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 168b
+ * EN Address: 0x80039528
+ * EN Size: 196b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::DestroyMapLightHolder()
+{
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < m_mapLightHolderArrays[i].GetSize(); j++) {
+            if (m_mapLightHolderArrays[i][j] != 0) {
+                delete m_mapLightHolderArrays[i][j];
+            }
+        }
+        m_mapLightHolderArrays[i].RemoveAll();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80033254
+ * PAL Size: 892b
+ * EN Address: 0x800395ec
+ * EN Size: 148b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::DestroyMap()
+{
+    DestroyOctTree();
+    DestroyMapHit();
+    DestroyMapObj();
+    DestroyMapMesh();
+    DestroyMaterialSet();
+    DestroyTextureSet();
+    DestroyMapTexAnimSet();
+    DestroyAnimation();
+    DestroyMapShadow();
+    DestroyMapLightHolder();
+
+    LightPcs.DestroyBumpLightAll(static_cast<CLightPcs::TARGET>(1));
+    m_rootMapObj = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80033218
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::Destroy()
+{
+    DestroyMap();
+    Memory.DestroyStage(m_stage);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 728b
+ * EN Address: 0x800396c0
+ * EN Size: 900b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void* CMapMng::MapFileRead(char* path, unsigned long& size)
+{
+    void* filePtr;
+
+    if (m_asyncLoadState.m_mapReadMode == 1) {
+        size = m_asyncLoadState.m_fileSizes[m_asyncLoadState.m_asyncReadIndex];
+        filePtr = File.m_readBuffer;
+
+        Memory.CopyFromAMemorySync(filePtr, m_asyncLoadState.m_mapLoadCursor, (size + 0x1F) & ~0x1F);
+        m_asyncLoadState.m_mapLoadCursor = reinterpret_cast<unsigned char*>(m_asyncLoadState.m_mapLoadCursor) + size;
+        CheckSum(filePtr, size);
+        m_asyncLoadState.m_asyncReadIndex += 1;
+    } else {
+        CFile::CHandle* handle = File.Open(path, 0, CFile::PRI_LOW);
+        if (handle != 0) {
+            size = handle->GetLength();
+            if (m_asyncLoadState.m_mapReadMode == 3) {
+                handle->ReadASync();
+                filePtr = reinterpret_cast<void*>(1);
+                m_asyncLoadState.m_asyncHandles[m_asyncLoadState.m_asyncOpenIndex] = handle;
+                m_asyncLoadState.m_asyncOpenIndex += 1;
+            } else {
+                handle->Read();
+                handle->SyncCompleted();
+                filePtr = File.GetBuffer();
+                handle->Close();
+                if (m_asyncLoadState.m_mapReadMode == 2) {
+                    Memory.CopyToAMemorySync(filePtr, m_asyncLoadState.m_mapLoadCursor, size);
+                    m_asyncLoadState.m_fileSizes[m_asyncLoadState.m_asyncReadIndex] = size;
+                    m_asyncLoadState.m_fileChecksums[m_asyncLoadState.m_asyncReadIndex] = CheckSum(filePtr, size);
+                    m_asyncLoadState.m_asyncReadIndex += 1;
+                    m_asyncLoadState.m_mapLoadCursor =
+                        reinterpret_cast<unsigned char*>(m_asyncLoadState.m_mapLoadCursor) + size;
+                }
+            }
+        } else {
+            filePtr = 0;
+        }
+    }
+
+    return filePtr;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 108b
+ * EN Address: 0x80039a44
+ * EN Size: 132b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline int CMapMng::MapCheckFileRead(char* path)
+{
+    if (m_asyncLoadState.m_mapReadMode == 1) {
+        return 1;
+    }
+
+    CFile::CHandle* handle = File.Open(path, 0, CFile::PRI_LOW);
+    if (handle != 0) {
+        handle->Close();
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8003311c
+ * PAL Size: 252b
+ * EN Address: 0x80039ac8
+ * EN Size: 444b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::LoadMapNoSyncCalc()
+{
+    for (int i = 0; i < 0x10; i++) {
+        if (m_asyncLoadState.m_asyncHandles[i] != 0) {
+            int completed = reinterpret_cast<CFile::CHandle*>(m_asyncLoadState.m_asyncHandles[i])->IsCompleted();
+            if (completed != 0) {
+                int len;
+                void* readBuffer = File.m_readBuffer;
+                len = reinterpret_cast<CFile::CHandle*>(m_asyncLoadState.m_asyncHandles[i])->GetLength();
+                void* amemCursor = m_asyncLoadState.m_mapLoadCursor;
+
+                Memory.CopyToAMemorySync(readBuffer, amemCursor, (len + 0x1F) & ~0x1F);
+                m_asyncLoadState.m_fileSizes[i] = len;
+                m_asyncLoadState.m_fileChecksums[i] = CheckSum(readBuffer, len);
+                m_asyncLoadState.m_asyncReadIndex++;
+                m_asyncLoadState.m_mapLoadCursor =
+                    reinterpret_cast<unsigned char*>(m_asyncLoadState.m_mapLoadCursor) + len;
+
+                reinterpret_cast<CFile::CHandle*>(m_asyncLoadState.m_asyncHandles[i])->Close();
+                m_asyncLoadState.m_asyncHandles[i] = 0;
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800330CC
+ * PAL Size: 80b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMapObj* CMapMng::SearchChildMapObj(CMapObj* searchStart, CMapObj* parentObj)
+{
+    CMapObj* mapObjEnd = m_mapObjArray + m_mapObjCount;
+
+    for (; searchStart < mapObjEnd; searchStart++) {
+        if (searchStart->m_parent == parentObj) {
+            return searchStart;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+CMapObj* CMapMng::SearchAtribMapObj(CMapObj* mapObj, CMapObjAtr::TYPE type)
+{
+    CMapObj* mapObjEnd = m_mapObjArray + m_mapObjCount;
+
+    for (; mapObj < mapObjEnd; mapObj++) {
+        if (mapObj->m_attribute != 0 && mapObj->m_attribute->m_type == type) {
+            return mapObj;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80032fd0
+ * PAL Size: 252b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::AttachMapHit(CMapHit* mapHit, char* mapHitName)
+{
+    CMapObj* mapObj = m_mapObjArray;
+
+    goto search;
+    while (true) {
+        CMapObjAtrMeshName* meshName = static_cast<CMapObjAtrMeshName*>(mapObj->m_attribute);
+        if (strcmp(mapHitName, meshName->m_name) == 0) {
+            mapObj->m_mapData = mapHit;
+
+            CMapObjAtr* mapObjAtr = mapObj->m_attribute;
+            if (mapObjAtr != 0) {
+                delete mapObjAtr;
+                mapObj->m_attribute = 0;
+            }
+        }
+
+        mapObj++;
+
+search:
+        mapObj = SearchAtribMapObj(mapObj, CMapObjAtr::MESH_NAME);
+        if (mapObj == 0) {
+            return;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80032f1c
+ * PAL Size: 180b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::GetDebugPlaySta(int playStaNo, Vec* vec)
+{
+    CMapObj* mapObj = m_mapObjArray;
+
+    goto search;
+    while (true) {
+        CMapObjAtrPlaySta* mapObjAtr = static_cast<CMapObjAtrPlaySta*>(mapObj->m_attribute);
+        if (mapObjAtr->m_playStaNo == playStaNo) {
+            vec->x = mapObj->m_worldMtx[0][3];
+            vec->y = mapObj->m_worldMtx[1][3];
+            vec->z = mapObj->m_worldMtx[2][3];
+            return 1;
+        }
+        mapObj++;
+
+search:
+        mapObj = SearchAtribMapObj(mapObj, CMapObjAtr::PLAY_STA);
+        if (mapObj == 0) {
+            vec->x = vec->y = vec->z = 0.0f;
+            return 0;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80032bf0
+ * PAL Size: 812b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetLightSource()
+{
+    CMapObjAtr* attr;
+    const short mapObjCount = m_mapObjCount;
+    CMapObj* mapObj = m_mapObjArray;
+    CMapObj* mapObjEnd = m_mapObjArray + mapObjCount;
+    int mapLightIndex = 0;
+
+    while (mapObj < mapObjEnd) {
+        attr = mapObj->m_attribute;
+        if (attr != 0) {
+            const int type = attr->m_type;
+
+            switch (type) {
+            case CMapObjAtr::POINT_LIGHT: {
+                CMapObjAtrPointLight* pointAttr = static_cast<CMapObjAtrPointLight*>(attr);
+                CLightPcs::CLight light;
+                light.m_type = 0;
+                light.m_position.x = mapObj->m_worldMtx[0][3];
+                light.m_position.y = mapObj->m_worldMtx[1][3];
+                light.m_position.z = mapObj->m_worldMtx[2][3];
+                light.m_direction.x = 0.0f;
+                light.m_direction.y = 0.0f;
+                light.m_direction.z = 1.0f;
+                light.m_attenRadius = pointAttr->m_radius;
+                light.m_spotScale = 0.78539816339744828f;
+                light.m_radius = pointAttr->m_intensity;
+                light.m_targetColor[0] = pointAttr->m_altColor;
+                light.m_targetColor[1] = pointAttr->m_color;
+                *(u32*)light.m_bumpShade = 0;
+                light.m_spotFn = pointAttr->m_colorMode;
+                light.m_unk4D = 4;
+                light.m_directionMode = pointAttr->m_unknown20;
+                light.m_partMask = 1 << mapLightIndex;
+                LightPcs.Add(&light);
+                mapLightIndex += 1;
+                break;
+            }
+            case CMapObjAtr::SPOT_LIGHT: {
+                CMapObjAtrSpotLight* spotAttr = static_cast<CMapObjAtrSpotLight*>(attr);
+                if (*reinterpret_cast<unsigned int*>(&spotAttr->m_baseColor) != 0) {
+                    CLightPcs::CLight* light = spotAttr->m_light;
+                    light->m_type = 1;
+                    light->m_targetColor[1] = spotAttr->m_color;
+                    light->m_position.x = mapObj->m_worldMtx[0][3];
+                    light->m_position.y = mapObj->m_worldMtx[1][3];
+                    light->m_position.z = mapObj->m_worldMtx[2][3];
+                    light->m_direction.x = 0.0f;
+                    light->m_direction.y = 0.0f;
+                    light->m_direction.z = 1.0f;
+
+                    light->m_targetPosition.x = spotAttr->m_target->m_worldMtx[0][3];
+                    light->m_targetPosition.y = spotAttr->m_target->m_worldMtx[1][3];
+                    light->m_targetPosition.z = spotAttr->m_target->m_worldMtx[2][3];
+                    PSVECSubtract(reinterpret_cast<Vec*>(&light->m_targetPosition),
+                                  reinterpret_cast<Vec*>(&light->m_position),
+                                  reinterpret_cast<Vec*>(&light->m_direction));
+                    PSVECNormalize(reinterpret_cast<Vec*>(&light->m_direction), reinterpret_cast<Vec*>(&light->m_direction));
+                } else {
+                    CLightPcs::CLight light;
+                    light.m_type = 1;
+                    light.m_position.x = mapObj->m_worldMtx[0][3];
+                    light.m_position.y = mapObj->m_worldMtx[1][3];
+                    light.m_position.z = mapObj->m_worldMtx[2][3];
+
+                    light.m_direction.x = 0.0f;
+                    light.m_direction.y = 0.0f;
+                    light.m_direction.z = 1.0f;
+
+                    CMapObj* targetObj = spotAttr->m_target;
+                    light.m_targetPosition.x = targetObj->m_worldMtx[0][3];
+                    light.m_targetPosition.y = targetObj->m_worldMtx[1][3];
+                    light.m_targetPosition.z = targetObj->m_worldMtx[2][3];
+
+                    PSVECSubtract(reinterpret_cast<Vec*>(&light.m_targetPosition),
+                                  reinterpret_cast<Vec*>(&light.m_position),
+                                  reinterpret_cast<Vec*>(&light.m_direction));
+                    PSVECNormalize(reinterpret_cast<Vec*>(&light.m_direction), reinterpret_cast<Vec*>(&light.m_direction));
+
+                    light.m_attenRadius = spotAttr->m_radius;
+                    light.m_spotScale = 0.017453292519943295f * spotAttr->m_nearRange;
+                    light.m_radius = spotAttr->m_farRange;
+
+                    light.m_targetColor[0] = spotAttr->m_altColor;
+                    light.m_targetColor[1] = spotAttr->m_color;
+                    *(u32*)light.m_bumpShade = 0;
+
+                    light.m_spotFn = spotAttr->m_colorMode;
+                    light.m_unk4D = spotAttr->m_useAltColor;
+                    if (spotAttr->m_useAltColor == 0) {
+                        light.m_unk4D = 4;
+                    } else {
+                        light.m_unk4D = 2;
+                    }
+                    light.m_directionMode = spotAttr->m_keyFrameCount;
+                    light.m_partMask = 1 << mapLightIndex;
+                    LightPcs.Add(&light);
+                }
+                mapLightIndex += 1;
+                break;
+            }
+            }
+        }
+
+        mapObj++;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x8003E224
+ * EN Size: 28b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void COctTree::SetOctTreeMapObj(int index)
+{
+    if (m_mapObject != 0) {
+        m_mapObject->m_octTreeIndex = index;
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline void CMapMng::SetBumpLightSource()
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        if (CMapObjAtrSpotLight* spotAttr = static_cast<CMapObjAtrSpotLight*>(m_mapObjArray[i].m_attribute)) {
+            switch (spotAttr->m_type) {
+            case CMapObjAtr::SPOT_LIGHT: {
+                if (*reinterpret_cast<unsigned int*>(&spotAttr->m_baseColor) != 0) {
+                    CLightPcs::CBumpLight light;
+                    light.m_type = 1;
+                    light.m_position.x = m_mapObjArray[i].m_worldMtx[0][3];
+                    light.m_position.y = m_mapObjArray[i].m_worldMtx[1][3];
+                    light.m_position.z = m_mapObjArray[i].m_worldMtx[2][3];
+                    light.m_targetPosition.x = spotAttr->m_target->m_worldMtx[0][3];
+                    light.m_targetPosition.y = spotAttr->m_target->m_worldMtx[1][3];
+                    light.m_targetPosition.z = spotAttr->m_target->m_worldMtx[2][3];
+                    PSVECSubtract(&light.m_targetPosition, &light.m_position, &light.m_direction);
+                    PSVECNormalize(&light.m_direction, &light.m_direction);
+                    *reinterpret_cast<unsigned int*>(light.m_bumpShade) = *reinterpret_cast<unsigned int*>(&spotAttr->m_baseColor);
+                    light.m_offsetX = spotAttr->m_intensity;
+                    light.m_offsetZ = spotAttr->m_falloff;
+                    light.m_specularScale = spotAttr->m_angle;
+                    light.m_targetColor[1] = spotAttr->m_color;
+                    spotAttr->m_light = LightPcs.AddBump(&light, static_cast<CLightPcs::TARGET>(1), m_stage, 1);
+                    for (int j = 0; j < m_mapObjCount; j++) {
+                        if (m_mapObjArray[j].m_bumpObjId == i) {
+                            m_mapObjArray[j].m_bumpLight = spotAttr->m_light;
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 100b
+ * EN Address: 0x8003A424
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CMapMng::InitMapShadow()
+{
+    for (int i = 0; i < m_mapShadowArray.GetSize(); i++) {
+        m_mapShadowArray[i]->Init();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80032784
+ * PAL Size: 1132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::ReadMtx(char* mapName)
+{
+    int append = 0;
+
+    g_MapMng.SetDraw(1);
+
+    if (m_asyncLoadState.m_mapReadMode != 2 && m_asyncLoadState.m_mapReadMode != 3) {
+        CMemory::CStage* stage = g_MapMng.m_stage;
+        CTextureSet* textureSet = new (stage, "map.cpp", 0x3A9) CTextureSet;
+        m_textureSet = textureSet;
+    }
+
+    char* strTmp = g_StrTmp;
+    for (int loadIndex = 0;; loadIndex++) {
+        sprintf(g_StrTmp, const_cast<char*>(s_mapMtxPathFmt), mapName, loadIndex);
+
+        if (!MapCheckFileRead(strTmp)) {
+            if (m_asyncLoadState.m_mapReadMode == 2) {
+                return 1;
+            }
+            if (m_asyncLoadState.m_mapReadMode == 3) {
+                return 1;
+            }
+            if (loadIndex == 0) {
+                if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                    System.Printf(const_cast<char*>(s_mapReadOpenErrorFmt), strTmp);
+                }
+                return 0;
+            }
+            return 1;
+        }
+
+        if (static_cast<unsigned int>(System.m_execParam) >= 3) {
+            System.Printf(const_cast<char*>(s_mapReadMtxFmt), strTmp);
+        }
+
+        unsigned long size;
+        void* filePtr = MapFileRead(strTmp, size);
+
+        if (filePtr == 0) {
+            if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                System.Printf(const_cast<char*>(s_mapReadErrorFmt), strTmp);
+            }
+            return 0;
+        }
+
+        if (m_asyncLoadState.m_mapReadMode != 3) {
+            CChunkFile chunkFile;
+            chunkFile.SetBuf(filePtr);
+            CChunkFile::CChunk chunk;
+
+            if (m_asyncLoadState.m_mapReadMode != 2) {
+                while (chunkFile.GetNextChunk(chunk)) {
+                    switch (chunk.m_id) {
+                    case 0x54534554:
+                        m_textureSet->Create(chunkFile, m_stage, append, 0, 0, 0);
+                        append = 1;
+                        if (chunk.m_arg0 == 1) {
+                            return 1;
+                        }
+                        break;
+                    }
+                }
+            } else {
+                while (chunkFile.GetNextChunk(chunk)) {
+                    switch (chunk.m_id) {
+                    case 0x54534554:
+                        if (chunk.m_arg0 == 1) {
+                            return 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+    }
+
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800322c4
+ * PAL Size: 1216b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::ReadMpl(char* mapName)
+{
+    g_MapMng.SetDraw(1);
+    char* strTmp = g_StrTmp;
+
+    for (int loadIndex = 0;; loadIndex++) {
+        sprintf(g_StrTmp, const_cast<char*>(s_mapMplPathFmt), mapName, loadIndex);
+
+        if (!MapCheckFileRead(strTmp)) {
+            if (m_asyncLoadState.m_mapReadMode == 3) {
+                return 1;
+            }
+            if (loadIndex == 0) {
+                if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                    System.Printf(const_cast<char*>(s_mapReadOpenErrorFmt), strTmp);
+                }
+                return 0;
+            }
+            return 1;
+        }
+
+        if (static_cast<unsigned int>(System.m_execParam) >= 3) {
+            System.Printf(const_cast<char*>(s_mapReadMplFmt), strTmp);
+        }
+
+        unsigned long size;
+        void* filePtr = MapFileRead(strTmp, size);
+
+        if (filePtr == 0) {
+            if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                System.Printf(const_cast<char*>(s_mapReadErrorFmt), strTmp);
+            }
+            return 0;
+        }
+
+        if (m_asyncLoadState.m_mapReadMode != 3) {
+            CChunkFile chunkFile;
+            chunkFile.SetBuf(filePtr);
+            CChunkFile::CChunk chunk;
+
+            if (m_asyncLoadState.m_mapReadMode != 2) {
+                while (chunkFile.GetNextChunk(chunk)) {
+                    switch (chunk.m_id) {
+                    case 0x4D455348:
+                        break;
+                    default:
+                        continue;
+                    }
+
+                    chunkFile.PushChunk();
+                    CChunkFile::CChunk meshChunk;
+                    while (chunkFile.GetNextChunk(meshChunk)) {
+                        switch (meshChunk.m_id) {
+                        case 0x56534554: {
+                            short& meshCount = m_mapMeshCount;
+                            if (meshCount >= 0xA0) {
+                                return 0;
+                            }
+                            m_mapMeshArray[meshCount].ReadOtmMesh(chunkFile, g_MapMng.m_stage, 1, 1);
+                            break;
+                        }
+                        case 0x44534554: {
+                            short& meshCount = m_mapMeshCount;
+                            m_mapMeshArray[meshCount].ReadOtmMesh(chunkFile, g_MapMng.m_stage, 1, 1);
+                            meshCount += 1;
+                            break;
+                        }
+                        }
+                    }
+                    chunkFile.PopChunk();
+
+                    if (chunk.m_arg0 == 1) {
+                        return 1;
+                    }
+                }
+            } else {
+                while (chunkFile.GetNextChunk(chunk)) {
+                    switch (chunk.m_id) {
+                    case 0x4D455348:
+                        break;
+                    default:
+                        continue;
+                    }
+                    if (chunk.m_arg0 == 1) {
+                        return 1;
+                    }
+                }
+            }
+        }
+
+    }
+}
+
+#if TARGET_PC
+// .otm: every chunk ReadOtm reads goes through Get1/Get2/Get4/GetF4 (SCEN/LITH here,
+// MSET CMaterialSet::Create, ASET CMapTexAnimSet::Create and CMapKeyFrame, MESH ReadOtmMesh, HIT
+// ReadOtmHit, NODE ReadOtmObj, OCTM ReadOtmOctTree) or is swapped where it is copied raw (ANIM
+// keys, mapanim.cpp); the display lists are GX data (Aurora reads them in GameCube byte order)
+extern "C" void port_dm_format_swapped(const char* ext);
+static struct OtmFormatSwapped {
+    OtmFormatSwapped() { port_dm_format_swapped(".otm"); }
+} s_otmFormatSwapped;
+#endif /* TARGET_PC */
+/*
+ * --INFO--
+ * PAL Address: 0x800319ec
+ * PAL Size: 2264b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::ReadOtm(char* mapName)
+{
+    unsigned long size;
+
+    g_MapMng.SetDraw(1);
+    char* strTmp = g_StrTmp;
+    void* filePtr;
+    sprintf(strTmp, "%s.otm", mapName);
+    if (static_cast<unsigned int>(System.m_execParam) >= 3) {
+        System.Printf(const_cast<char*>(s_read_otm_fmt), strTmp);
+    }
+    m_mapAnimFrame = 0;
+
+    filePtr = MapFileRead(strTmp, size);
+
+    if (filePtr == 0) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_mapReadErrorFmt), strTmp);
+        }
+        return 0;
+    }
+
+    if (m_asyncLoadState.m_mapReadMode == 2) {
+        return 1;
+    }
+    if (m_asyncLoadState.m_mapReadMode == 3) {
+        return 1;
+    }
+
+    CChunkFile chunkFile;
+    chunkFile.SetBuf(filePtr);
+
+    CChunkFile::CChunk chunk;
+    while (chunkFile.GetNextChunk(chunk)) {
+        switch (chunk.m_id) {
+        case 0x4F544D20:
+            break;
+        default:
+            continue;
+        }
+
+        chunkFile.PushChunk();
+        while (chunkFile.GetNextChunk(chunk)) {
+            switch (chunk.m_id) {
+            case 0x5343454E:
+                break;
+
+            case 0x4F43544D:
+                goto octmCase;
+
+            case 0x4C495448:
+                goto lithCase;
+
+            default:
+                goto otmDone;
+            }
+
+            chunkFile.PushChunk();
+            while (chunkFile.GetNextChunk(chunk)) {
+                switch (chunk.m_id) {
+                case 0x4D534554: {
+                    m_materialSet =
+                        new (g_MapMng.m_stage, "map.cpp", 0x482) CMaterialSet();
+                    m_materialSet->SetDefaultSize(0x180, 0);
+                    m_materialSet->Create(chunkFile, m_textureSet, static_cast<CMaterialMan::TEV_BIT>(0xFFF53060), 0);
+                    break;
+                }
+
+                case 0x41534554: {
+                    m_mapTexAnimSet =
+                        new (g_MapMng.m_stage, "map.cpp", 0x49A) CMapTexAnimSet();
+                    m_mapTexAnimSet->Create(chunkFile, m_materialSet, m_textureSet);
+                    break;
+                }
+
+                case 0x4D455348: {
+                    short& meshCount = m_mapMeshCount;
+                    if (meshCount >= 0xA0) {
+                        return 0;
+                    }
+                    m_mapMeshArray[meshCount].ReadOtmMesh(chunkFile, g_MapMng.m_stage, 0, 1);
+                    meshCount += 1;
+                    break;
+                }
+
+                case 0x48495420: {
+                    short& hitCount = m_mapHitCount;
+                    if (hitCount >= 0x20) {
+                        return 0;
+                    }
+                    m_mapHitArray[hitCount].ReadOtmHit(chunkFile);
+                    hitCount += 1;
+                    break;
+                }
+
+                case 0x4E4F4445: {
+                    short& mapObjCount = m_mapObjCount;
+                    if (mapObjCount >= 0x200) {
+                        return 0;
+                    }
+                    m_mapObjArray[mapObjCount].ReadOtmObj(chunkFile);
+                    mapObjCount += 1;
+                    break;
+                }
+
+                case 0x414E494D: {
+                    CMapAnim* mapAnim = new (g_MapMng.m_stage, "map.cpp", 0x4BF) CMapAnim();
+                    mapAnim->ReadOtmAnim(chunkFile);
+                    m_mapAnimArray.Add(mapAnim);
+                    break;
+                }
+                }
+            }
+            chunkFile.PopChunk();
+            continue;
+
+        octmCase: {
+            short& octTreeCount = m_octTreeCount;
+            if (octTreeCount >= 0x10) {
+                return 0;
+            }
+
+            m_octTreeArray[octTreeCount].ReadOtmOctTree(chunkFile);
+            octTreeCount += 1;
+            continue;
+        }
+
+        lithCase: {
+            CMapLightHolder* light = static_cast<CMapLightHolder*>(
+                operator new(0x10, g_MapMng.m_stage, "map.cpp", 0x4D3));
+            light->mColor.r = chunkFile.Get1();
+            light->mColor.g = chunkFile.Get1();
+            light->mColor.b = chunkFile.Get1();
+            light->mColor.a = chunkFile.Get1();
+            light->mVec.x = chunkFile.GetF4();
+            light->mVec.y = chunkFile.GetF4();
+            light->mVec.z = chunkFile.GetF4();
+
+            m_mapLightHolderArrays[chunk.m_arg0].Add(light);
+            continue;
+        }
+        }
+    otmDone:
+        chunkFile.PopChunk();
+    }
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        m_octTreeArray[i].SetOctTreeMapObj(i);
+    }
+
+    InitMapShadow();
+
+    m_rootMapObj = SearchChildMapObj(m_mapObjArray, 0);
+    if (m_rootMapObj == 0) {
+        System.Printf(const_cast<char*>(s_error_root_mapobj_not_found));
+        return 0;
+    }
+
+    m_rootMapObj->SetLink();
+
+    Mtx identity;
+    PSMTXIdentity(identity);
+    m_rootMapObj->CalcMtx(identity, 1);
+
+    SetBumpLightSource();
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80031410
+ * PAL Size: 1500b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::ReadMid(char* mapName)
+{
+    unsigned long size;
+    int ok;
+    char* strTmp = g_StrTmp;
+    sprintf(strTmp, "%s.mid", mapName);
+    ok = 1;
+
+    if (static_cast<unsigned int>(System.m_execParam) >= 3) {
+        System.Printf(const_cast<char*>(s_read_mid_fmt), strTmp);
+    }
+
+    void* filePtr = MapFileRead(strTmp, size);
+
+    if (filePtr == 0) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_mapReadErrorFmt), strTmp);
+        }
+        return 0;
+    }
+
+    if (m_asyncLoadState.m_mapReadMode == 2) {
+        return 1;
+    }
+    if (m_asyncLoadState.m_mapReadMode == 3) {
+        return 1;
+    }
+
+    CChunkFile chunkFile;
+    chunkFile.SetBuf(filePtr);
+
+    CMapObj* mapObjBase;
+    CMapObj* nextMapObj = m_mapObjArray;
+    mapObjBase = g_MapMng.m_mapObjArray;
+    CChunkFile::CChunk chunk;
+    while (chunkFile.GetNextChunk(chunk)) {
+        switch (chunk.m_id) {
+        case 0x4D494420:
+            break;
+        default:
+            continue;
+        }
+
+        chunkFile.PushChunk();
+        while (chunkFile.GetNextChunk(chunk)) {
+            switch (chunk.m_id) {
+            case 0x5343454E: {
+                chunkFile.PushChunk();
+                while (chunkFile.GetNextChunk(chunk)) {
+                    switch (chunk.m_id) {
+                    case 0x48495420:
+                        break;
+                    default:
+                        continue;
+                    }
+
+                    short& hitCount = m_mapHitCount;
+                    if (hitCount >= 0x20) {
+                        return 0;
+                    }
+                    m_mapHitArray[hitCount].ReadOtmHit(chunkFile);
+                    hitCount += 1;
+                }
+                chunkFile.PopChunk();
+                continue;
+            }
+            case 0x4F43544D:
+                break;
+            default:
+                goto midChunkDone;
+            }
+
+            do {
+                if (nextMapObj->m_meshType == 1) {
+                    goto octtreeFound;
+                }
+                if (nextMapObj->m_meshType == 2) {
+                    goto octtreeFound;
+                }
+                nextMapObj++;
+            } while (nextMapObj - mapObjBase < m_mapObjCount);
+            if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                System.Printf(const_cast<char*>(s_read_mid_ground_error));
+            }
+            goto octtreeError;
+
+        octtreeFound:
+            if (m_octTreeCount >= 0x10) {
+                return 0;
+            }
+            m_octTreeArray[m_octTreeCount].ReadOtmOctTree(chunkFile);
+            m_octTreeArray[m_octTreeCount].m_mapObject = nextMapObj;
+            nextMapObj++;
+            {
+                CMapObj* check = m_octTreeArray[m_octTreeCount].m_mapObject;
+                if (check->m_mapData != 0) {
+                    goto octtreeMeshCheck;
+                }
+                if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                    System.Printf(const_cast<char*>(s_read_mid_hit_null_error));
+                }
+        octtreeError:
+                if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                    System.Printf(const_cast<char*>(s_read_mid_node_order_warning));
+                }
+                ok = 0;
+                goto octtreeDone;
+
+        octtreeMeshCheck:
+                if (check->m_meshType == 1) {
+                    goto octtreeDone;
+                }
+                if (check->m_meshType == 2) {
+                    goto octtreeDone;
+                }
+                goto octtreeError;
+            }
+        octtreeDone:
+            m_octTreeCount += 1;
+        }
+    midChunkDone:
+        chunkFile.PopChunk();
+    }
+
+    CMapHit* mapHitArray = g_MapMng.m_mapHitArray;
+    for (int i = 0; i < m_mapObjCount; i++) {
+        unsigned char type = g_MapMng.m_mapObjArray[i].m_mapDataType;
+        if (type == 2 || type == 3) {
+            CMapHit* hit = static_cast<CMapHit*>(g_MapMng.m_mapObjArray[i].m_mapData);
+            int hitIndex = hit - mapHitArray;
+            if (hitIndex >= m_mapHitCount) {
+                if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+                    System.Printf(const_cast<char*>(s_read_mid_mesh_count_error));
+                }
+                g_MapMng.m_mapObjArray[i].m_mapData = 0;
+            }
+        }
+    }
+
+    if (ok) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 3) {
+            System.Printf(const_cast<char*>(s_read_mid_ok));
+        }
+    } else if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+        System.Printf(const_cast<char*>(s_read_mid_error));
+    }
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        m_octTreeArray[i].SetOctTreeMapObj(i);
+    }
+
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800311e8
+ * PAL Size: 552b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::Calc()
+{
+    m_calcCount += 1;
+
+    if (m_mapObjCount == 0) {
+        return;
+    }
+
+    const int mapAnimRunCount = m_mapAnimRunArray.GetSize();
+    for (unsigned int i = 0; static_cast<int>(i) < mapAnimRunCount; i++) {
+        CMapAnimRun* mapAnimRun = m_mapAnimRunArray[i];
+        mapAnimRun->Calc(m_mapAnimFrame);
+    }
+
+    Mtx identity;
+    PSMTXIdentity(identity);
+
+    if (m_rootMapObj != 0) {
+        m_rootMapObj->CalcMtx(identity, 0);
+    }
+
+    m_mapAnimFrame++;
+    if (++m_mapAnimFrame >= 2 ^ 30) {
+        m_mapAnimFrame = 2 ^ 30;
+    }
+
+    SetLightSource();
+
+    for (int i = 0; i < m_mapShadowArray.GetSize(); i++) {
+        m_mapShadowArray[i]->Calc();
+    }
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        g_MapMng.m_mapObjArray[i].Calc();
+    }
+
+    if (m_mapTexAnimSet != 0) {
+        m_mapTexAnimSet->Calc();
+    }
+
+    m_materialSet->Calc();
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        LightPcs.InsertOctTree(static_cast<CLightPcs::TARGET>(1), m_octTreeArray[i]);
+    }
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        CMapShadowInsertOctTree(static_cast<CMapShadow::TARGET>(1), m_octTreeArray[i]);
+    }
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        m_octTreeArray[i].SetDrawFlag();
+    }
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        g_MapMng.m_mapObjArray[i].SetDrawFlag();
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::DrawMapShadow()
+{
+    if (m_mapObjCount != 0) {
+        for (int i = 0; i < m_mapShadowArray.GetSize(); i++) {
+            m_mapShadowArray[i]->Draw();
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline void setDbgLight(int lightId, Vec& lightDir, _GXColor& lightColor)
+{
+
+    GXLightObj lightObj;
+    Vec v;
+    Mtx cameraMtx;
+    CameraPcs.GetViewMatrix(cameraMtx);
+
+    v.x = 100000.0f * -lightDir.x;
+    float dirZ;
+    float dirY = lightDir.y;
+    dirZ = lightDir.z;
+    v.y = 100000.0f * -dirY;
+    v.z = 100000.0f * -dirZ;
+
+    GXInitLightColor(&lightObj, lightColor);
+    PSMTXMultVec(cameraMtx, &v, &v);
+    GXInitLightPos(&lightObj, v.x, v.y, v.z);
+    v.x = lightDir.x;
+    v.y = dirY;
+    v.z = dirZ;
+    PSMTXMultVecSR(cameraMtx, &v, &v);
+    GXInitLightDir(&lightObj, v.x, v.y, v.z);
+    GXInitLightSpot(&lightObj, 360.0f, GX_SP_SHARP);
+    GXInitLightAttnK(&lightObj, 0.0f, 5.0e-6f, 0.0f);
+    GXLoadLightObjImm(&lightObj, static_cast<GXLightID>(lightId));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80031084
+ * PAL Size: 244b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::DrawBefore()
+{
+    if ((m_mapObjCount != 0) && (m_mapReadReady != 0)) {
+        GXSetColorUpdate(1);
+        GXSetAlphaUpdate(0);
+        GXSetCullMode(GX_CULL_FRONT);
+        GXSetZMode(1, GX_LEQUAL, 1);
+        LightPcs.SetNumDiffuse(0);
+
+        if ((g_MapHitDrawMode & 8) == 0) {
+            int i;
+            for (i = 0; i < m_mapObjCount; i++) {
+                g_MapMng.m_mapObjArray[i].Draw(0xFE);
+            }
+
+            for (i = 0; i < m_octTreeCount; i++) {
+                m_octTreeArray[i].Draw(0xFF);
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80030394
+ * PAL Size: 3312b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::Draw()
+{
+    int texMtx;
+    int i;
+    if (m_mapReadReady == 0) {
+        return;
+    }
+    if (m_mapObjCount == 0) {
+        return;
+    }
+
+    GXSetColorUpdate(1);
+    GXSetAlphaUpdate(0);
+    GXSetCullMode(GX_CULL_FRONT);
+    GXSetZMode(1, GX_LEQUAL, 1);
+    LightPcs.SetNumDiffuse(0);
+
+    Mtx44 projection;
+    CameraPcs.GetProjectionMatrix(projection);
+    GXSetProjection(projection, GX_PERSPECTIVE);
+    m_underWaterTexPending = 1;
+
+    if ((g_MapHitDrawMode & 8) == 0) {
+        for (int i = 0; i < m_octTreeCount; i++) {
+            m_octTreeArray[i].Draw(0);
+        }
+
+        for (int i = 0; i < m_mapObjCount; i++) {
+            g_MapMng.m_mapObjArray[i].Draw(0x40);
+        }
+
+        PartPcs.DrawShoki();
+
+        GXSetColorUpdate(1);
+        GXSetAlphaUpdate(0);
+        GXSetCullMode(GX_CULL_FRONT);
+        GXSetZMode(1, GX_LEQUAL, 1);
+        LightPcs.SetNumDiffuse(0);
+
+        for (int i = 0; i < m_mapObjCount; i++) {
+            g_MapMng.m_mapObjArray[i].Draw(0);
+        }
+
+        for (int i = 0; i < m_octTreeCount; i++) {
+            m_octTreeArray[i].Draw(1);
+        }
+
+        if (Game.m_currentSceneId == 4) {
+            CharaPcs.drawMakeTexShadow();
+            MaterialMan.InitVtxFmt(-1, GX_F32, 0, GX_S16, 0xE, GX_S16, 10);
+            MaterialMan.InitEnv();
+            Graphic.SetFog(g_MapMng.GetFogEnable(), 0);
+
+            GXSetColorUpdate(1);
+            GXSetAlphaUpdate(0);
+            GXSetCullMode(GX_CULL_FRONT);
+            GXSetZMode(1, GX_LEQUAL, 1);
+            _GXSetTevSwapModeTable(GX_TEV_SWAP0, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
+            _GXSetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
+            _GXSetTevSwapModeTable(GX_TEV_SWAP2, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
+            _GXSetTevSwapModeTable(GX_TEV_SWAP3, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
+            _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+            _GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+            _GXSetTevSwapMode(GX_TEVSTAGE2, GX_TEV_SWAP0, GX_TEV_SWAP0);
+            _GXSetTevSwapMode(GX_TEVSTAGE3, GX_TEV_SWAP0, GX_TEV_SWAP0);
+
+            GXSetColorUpdate(1);
+            GXSetAlphaUpdate(0);
+            GXSetCullMode(GX_CULL_FRONT);
+            GXSetZMode(1, GX_LEQUAL, 1);
+            LightPcs.SetNumDiffuse(0);
+
+            int shadowCount = CharaPcs.GetNumTexShadow();
+            if (shadowCount != 0) {
+                _GXTexObj texObjs[8];
+                Vec shadowPositions[8];
+                float shadowMatrices[8][3][4];
+
+                GXSetNumIndStages(0);
+                GXSetTevDirect(GX_TEVSTAGE0);
+                GXSetNumChans(1);
+                GXSetColorUpdate(1);
+                GXSetAlphaUpdate(0);
+                GXSetCullMode(GX_CULL_NONE);
+                GXSetZMode(1, GX_LEQUAL, 0);
+                _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+                GXSetChanCtrl(GX_COLOR0A0, 0, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+                GXSetChanMatColor(GX_COLOR0A0, CharaPcs.GetTexShadowColor());
+                _GXSetTevSwapModeTable(GX_TEV_SWAP0, GX_CH_RED, GX_CH_GREEN, GX_CH_BLUE, GX_CH_ALPHA);
+                _GXSetTevSwapModeTable(GX_TEV_SWAP1, GX_CH_RED, GX_CH_RED, GX_CH_RED, GX_CH_RED);
+                GXSetNumTevStages(1);
+                GXSetZCompLoc(0);
+                _GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+
+                int startIndex = 0;
+                do {
+                    int batchCount = (shadowCount > 8) ? 8 : shadowCount;
+
+                    CharaPcs.GetTexShadow(startIndex, batchCount, texObjs, shadowPositions, shadowMatrices);
+
+                    GXTevStageID stage = GX_TEVSTAGE0;
+                    texMtx = 0x1E;
+                    for (int i = 0; i < batchCount; i++) {
+                        GXLoadTexMtxImm(shadowMatrices[i], texMtx, GX_MTX3x4);
+                        GXLoadTexObj(&texObjs[i], static_cast<GXTexMapID>(i));
+                        GXSetTexCoordGen(
+                            static_cast<GXTexCoordID>(i), GX_TG_MTX3x4, GX_TG_POS,
+                            static_cast<GXTexMtx>(texMtx));
+                        GXSetTevDirect(stage);
+                        _GXSetTevOrder(
+                            stage, static_cast<GXTexCoordID>(i),
+                            static_cast<GXTexMapID>(i), GX_COLOR0A0);
+                        _GXSetTevSwapMode(stage, GX_TEV_SWAP0, GX_TEV_SWAP1);
+                        if (i == 0) {
+                            _GXSetTevColorIn(
+                                stage, GX_CC_ZERO, GX_CC_RASC, GX_CC_ONE,
+                                GX_CC_ZERO);
+                            _GXSetTevColorOp(
+                                stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1,
+                                GX_TEVPREV);
+                            _GXSetTevAlphaIn(
+                                stage, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA,
+                                GX_CA_ZERO);
+                            _GXSetTevAlphaOp(
+                                stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1,
+                                GX_TEVPREV);
+                        } else {
+                            _GXSetTevColorIn(
+                                stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO,
+                                GX_CC_CPREV);
+                            _GXSetTevColorOp(
+                                stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1,
+                                GX_TEVPREV);
+                            _GXSetTevAlphaIn(
+                                stage, GX_CA_ZERO, GX_CA_TEXA, GX_CA_RASA,
+                                GX_CA_APREV);
+                            _GXSetTevAlphaOp(
+                                stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1,
+                                GX_TEVPREV);
+                        }
+                        texMtx += 3;
+                        stage = static_cast<GXTevStageID>(stage + 1);
+                    }
+
+                    GXSetTevDirect(stage);
+                    _GXSetTevOrder(stage, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+                    _GXSetTevColorIn(
+                        stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+                    _GXSetTevColorOp(
+                        stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1, GX_TEVPREV);
+                    _GXSetTevAlphaIn(
+                        stage, GX_CA_ZERO, GX_CA_KONST, GX_CA_APREV, GX_CA_RASA);
+                    _GXSetTevAlphaOp(
+                        stage, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, 0, GX_TEVREG1);
+
+                    stage = static_cast<GXTevStageID>(stage + 1);
+                    GXSetTevDirect(stage);
+                    _GXSetTevOrder(
+                        stage, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+                    _GXSetTevColorIn(
+                        stage, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_CPREV);
+                    _GXSetTevColorOp(
+                        stage, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, 1,
+                        GX_TEVPREV);
+                    _GXSetTevAlphaIn(
+                        stage, GX_CA_A1, GX_CA_RASA, GX_CA_A1, GX_CA_APREV);
+                    _GXSetTevAlphaOp(
+                        stage, GX_TEV_COMP_A8_GT, GX_TB_ZERO, GX_CS_SCALE_1, 0,
+                        GX_TEVPREV);
+
+                    stage = static_cast<GXTevStageID>(stage + 1);
+                    GXSetNumTexGens(static_cast<unsigned char>(batchCount));
+                    GXSetNumTevStages(static_cast<unsigned char>(stage));
+
+                    shadowCount -= batchCount;
+                    startIndex += batchCount;
+
+                    for (int i = 0; i < m_octTreeCount; i++) {
+                        m_octTreeArray[i].DrawCharaShadow(0);
+                    }
+                } while (shadowCount != 0);
+            }
+        }
+    }
+
+    if ((g_MapHitDrawMode & 8) != 0) {
+        _GXColor clearColor;
+        clearColor.r = 0;
+        clearColor.g = 0;
+        clearColor.b = 0;
+        clearColor.a = 0xFF;
+        GXSetCopyClear(clearColor, 0x00FFFFFF);
+    }
+
+    if ((g_MapHitDrawMode & 1) != 0) {
+        _GXColor lightColor = s_mapDbgLightColor;
+        Vec lightDir0 = kMapHitLightDir0;
+        setDbgLight(GX_LIGHT0, lightDir0, lightColor);
+        Vec lightDir1 = kMapHitLightDir1;
+        setDbgLight(GX_LIGHT1, lightDir1, lightColor);
+
+        GXSetNumChans(1);
+        GXSetChanCtrl(GX_COLOR0, 1, GX_SRC_REG, GX_SRC_VTX, static_cast<GXLightID>(GX_LIGHT0 | GX_LIGHT1),
+                      GX_DF_CLAMP, GX_AF_SPOT);
+        GXSetChanCtrl(GX_ALPHA0, 0, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+
+        GXSetChanMatColor(GX_COLOR0A0, s_mapDbgMaterialColor);
+        GXSetChanAmbColor(GX_COLOR0A0, s_mapDbgAmbientColor);
+
+        if ((g_MapHitDrawMode & 2) != 0) {
+            _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_NOOP);
+            _GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0xFF);
+            GXSetZCompLoc(1);
+            GXSetZMode(0, GX_ALWAYS, 0);
+            GXSetCullMode(GX_CULL_FRONT);
+        } else {
+            _GXSetBlendMode(GX_BM_NONE, GX_BL_DSTALPHA, GX_BL_INVSRCALPHA, GX_LO_NOOP);
+            _GXSetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0xFF);
+            GXSetZCompLoc(1);
+            GXSetZMode(1, GX_LEQUAL, 1);
+            GXSetCullMode(GX_CULL_FRONT);
+        }
+
+        GXSetNumTexGens(1);
+        GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+        GXSetNumTevStages(1);
+        _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+        _GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+
+        for (i = 0; i < m_mapObjCount; i++) {
+            g_MapMng.m_mapObjArray[i].DrawHit();
+        }
+
+        CameraPcs.SetOffsetZBuff(0.0f);
+    }
+
+    if ((g_MapHitDrawMode & 4) != 0) {
+        _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_AND);
+        _GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+        GXSetZCompLoc(0);
+        GXSetZMode(1, GX_LEQUAL, 1);
+        GXSetCullMode(GX_CULL_FRONT);
+        GXSetNumTevStages(1);
+        _GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+        _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+        GXSetNumChans(1);
+        GXSetChanCtrl(GX_COLOR0, 0, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_SPOT);
+        GXSetChanCtrl(GX_ALPHA0, 0, GX_SRC_REG, GX_SRC_REG, GX_LIGHT_NULL, GX_DF_CLAMP, GX_AF_NONE);
+        _GXColor wireColor;
+        wireColor.r = 0xFF;
+        wireColor.g = 0xFF;
+        wireColor.b = 0xFF;
+        wireColor.a = 0x80;
+        GXSetChanMatColor(GX_COLOR0A0, wireColor);
+
+        CameraPcs.SetOffsetZBuff(-0.1f);
+
+        for (i = 0; i < m_mapObjCount; i++) {
+            g_MapMng.m_mapObjArray[i].DrawHitWire();
+        }
+
+        for (i = 0; i < m_mapObjCount; i++) {
+            g_MapMng.m_mapObjArray[i].DrawHitNormal();
+        }
+
+        CameraPcs.SetOffsetZBuff(0.0f);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80030280
+ * PAL Size: 276b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::DrawAfter()
+{
+    if ((m_mapObjCount != 0) && (m_mapReadReady != 0)) {
+        Mtx44 projection;
+        CameraPcs.GetProjectionMatrix(projection);
+        GXSetProjection(projection, GX_PERSPECTIVE);
+
+        GXSetColorUpdate(1);
+        GXSetAlphaUpdate(0);
+        GXSetCullMode(GX_CULL_FRONT);
+        GXSetZMode(1, GX_LEQUAL, 1);
+        LightPcs.SetNumDiffuse(0);
+
+        if (g_MapHitDrawMode == 0) {
+            for (int i = 0; i < m_octTreeCount; i++) {
+                m_octTreeArray[i].Draw(2);
+            }
+
+            for (int i = 0; i < m_mapObjCount; i++) {
+                g_MapMng.m_mapObjArray[i].Draw(2);
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8003007c
+ * PAL Size: 516b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::CheckHitCylinder(CMapCylinder* cylinder, Vec* move, unsigned long mask)
+{
+    g_hit_prof.Start();
+
+    if ((0.0f == move->x) && (0.0f == move->z) && (0.0f == move->y)) {
+        return 0;
+    }
+
+    if ((move->x <= 0.0001f) && (move->x >= -0.0001f) &&
+        (move->y <= 0.0001f) && (move->y >= -0.0001f) &&
+        (move->z <= 0.0001f) && (move->z >= -0.0001f)) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(const_cast<char*>(s_check_hit_cylinder_small_vec_fmt), static_cast<double>(move->x),
+                static_cast<double>(move->y), static_cast<double>(move->z));
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(g_MsgFlashy);
+        }
+    }
+
+    g_hit_t_min = 10.0f;
+    g_hit_edge_idx_min = -2;
+    PSVECAdd(&cylinder->m_bottom, move, &cylinder->m_top);
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        if (m_octTreeArray[i].CheckHitCylinder(cylinder, move, mask) != 0) {
+            m_hitMapObj = m_octTreeArray[i].m_mapObject;
+            g_hit_prof.Stop();
+            return 1;
+        }
+    }
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        m_hitMapObj = &m_mapObjArray[i];
+        if (m_hitMapObj->CheckHitCylinder(cylinder, move, mask) != 0) {
+            g_hit_prof.Stop();
+            return 1;
+        }
+    }
+
+    g_hit_prof.Stop();
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fe6c
+ * PAL Size: 528b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CMapMng::CheckHitCylinderNear(CMapCylinder* cylinder, Vec* move, unsigned long mask)
+{
+    g_hit_prof.Start();
+
+    if ((0.0f == move->x) && (0.0f == move->z) && (0.0f == move->y)) {
+        return 0;
+    }
+
+    if ((move->x <= 0.0001f) && (move->x >= -0.0001f) &&
+        (move->y <= 0.0001f) && (move->y >= -0.0001f) &&
+        (move->z <= 0.0001f) && (move->z >= -0.0001f)) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(const_cast<char*>(s_check_hit_cylinder_near_small_vec_fmt), static_cast<double>(move->x),
+                static_cast<double>(move->y), static_cast<double>(move->z));
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 2) {
+            System.Printf(g_MsgFlashy);
+        }
+    }
+
+    g_hit_t_min = 10.0f;
+    g_hit_edge_idx_min = -2;
+    int hit = 0;
+    PSVECAdd(&cylinder->m_bottom, move, &cylinder->m_top);
+
+    for (int i = 0; i < m_octTreeCount; i++) {
+        gMapHitFaceFlag = 0;
+        m_octTreeArray[i].CheckHitCylinderNear(cylinder, move, mask);
+        if (gMapHitFaceFlag != 0) {
+            hit = 1;
+            m_hitMapObj = m_octTreeArray[i].m_mapObject;
+        }
+    }
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        gMapHitFaceFlag = 0;
+        m_mapObjArray[i].CheckHitCylinderNear(cylinder, move, mask);
+        if (gMapHitFaceFlag != 0) {
+            hit = 1;
+            m_hitMapObj = &m_mapObjArray[i];
+        }
+    }
+
+    g_hit_prof.Stop();
+    return hit;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 260b
+ * EN Address: 0x8003ce38
+ * EN Size: 288b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CMapAnimRun* CMapMng::GetAnimRunMapObj(CMapObj* mapObj)
+{
+    int mapAnimRunCount = m_mapAnimRunArray.GetSize();
+    for (int i = 0; i < mapAnimRunCount; i++) {
+        CMapAnimRun* mapAnimRun = m_mapAnimRunArray[i];
+        CPtrArray<CMapAnimNode*>* mapAnimNodeArray =
+            &m_mapAnimArray[mapAnimRun->m_mapAnimIndex]->mapAnimNodes;
+        int mapAnimNodeCount = mapAnimNodeArray->GetSize();
+        for (int j = 0; j < mapAnimNodeCount; j++) {
+            CMapAnimNode* mapAnimNode = (*mapAnimNodeArray)[j];
+            if (mapAnimNode->GetMapObj() == mapObj) {
+                return mapAnimRun;
+            }
+        }
+    }
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 148b
+ * EN Address: 0x8003cf58
+ * EN Size: 188b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CMapAnimRun* CMapMng::GetAnimRunID(int animId)
+{
+    int mapAnimRunCount = m_mapAnimRunArray.GetSize();
+    for (int i = 0; i < mapAnimRunCount; i++) {
+        CMapAnimRun* mapAnimRun = m_mapAnimRunArray[i];
+        if (mapAnimRun->m_animId == static_cast<unsigned char>(animId)) {
+            return mapAnimRun;
+        }
+    }
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fdb0
+ * PAL Size: 188b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC
+extern "C" float port_p5_ws_cull_scale(void);   // port/p5/picture.cpp: 1 unless widescreen is on
+extern "C" float port_cam_cull_back(void);       // port/p5/camera.cpp: 0 unless the split camera is split
+#include "../../port/p5/drawonly.h"
+#endif /* TARGET_PC */
+void CMapMng::SetViewMtx(float (*viewMtx)[4], float (*projMtx)[4])
+{
+    PSMTXCopy(viewMtx, m_viewMtx);
+    float scaleX = projMtx[0][0];
+    float scaleY = projMtx[1][1];
+#if TARGET_PC
+    // the map's frustum cull (draw-only: the octree nodes' and m_showFlags & 4, read by the draw)
+    // covers the picture: widescreen widens it ((4/3)/aspect), the split camera pulls the frustum's apex
+    // back so it covers every seat's view (port/p5/camera.h). P-W1: the picture's matrices are
+    // kept outside the game's memory (port/p5/drawonly.h); g_MapMng holds the game's own, as with every
+    // picture option off, so peers with different picture settings keep the same state
+    {
+        const float wsScale = port_p5_ws_cull_scale();
+        const float camBack = port_cam_cull_back();
+        if (wsScale != 1.0f || camBack > 0.0f) {
+            const float wideX = scaleX * wsScale;
+            Mtx cullView;
+            Mtx primary;
+            Mtx secondary;
+            PSMTXCopy(m_viewMtx, cullView);
+            if (camBack > 0.0f) {
+                cullView[2][3] -= camBack;
+            }
+            PSMTXScaleApply(cullView, primary, 0.73898232f * wideX, 0.88677877f * scaleY, 1.0f);
+            PSMTXScaleApply(cullView, secondary, 0.84455127f * wideX, 0.88677877f * scaleY, 1.0f);
+            if (port_map_cull_plant()) {   // the control: the picture's cull in the game's memory
+                port_map_cull_set(0, 0);
+                PSMTXCopy(primary, m_scaledViewMtxPrimary);
+                PSMTXCopy(secondary, m_scaledViewMtxSecondary);
+                return;
+            }
+            port_map_cull_set(primary, secondary);
+        } else {
+            port_map_cull_set(0, 0);
+        }
+    }
+#endif /* TARGET_PC */
+    PSMTXScaleApply(m_viewMtx, m_scaledViewMtxPrimary, 0.73898232f * scaleX, 0.88677877f * scaleY, 1.0f);
+    PSMTXScaleApply(m_viewMtx, m_scaledViewMtxSecondary, 0.84455127f * scaleX, 0.88677877f * scaleY, 1.0f);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fd9c
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetIdGrpMask(int mapIdGrpIndex, unsigned long mask)
+{
+    m_mapIdGrpArray[mapIdGrpIndex].m_mask = mask;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fcb4
+ * PAL Size: 232b
+ * EN Address: 0x8003D170
+ * EN Size: 368b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetIdGrpColor(int mapIdGrpIndex, int channelIndex, _GXColor color)
+{
+    switch (channelIndex) {
+    case 0:
+        m_mapIdGrpArray[mapIdGrpIndex].m_primaryColor = color;
+        return;
+    case 1:
+        m_mapIdGrpArray[mapIdGrpIndex].m_secondaryColor = color;
+        return;
+    case 2:
+        m_mapIdGrpArray[mapIdGrpIndex].m_tertiaryColor = color;
+        return;
+    case 3:
+        m_mapIdGrpArray[mapIdGrpIndex].m_quaternaryColor = color;
+        return;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fb4c
+ * PAL Size: 360b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMeshCameraSemiTransRange(unsigned short id, float nearRange, float farRange, float minAlpha,
+                                          float maxAlpha, float fadeRange)
+{
+    int found = 0;
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        CMapObj* mapObj = &m_mapObjArray[i];
+        if (mapObj->m_meshId == id) {
+            mapObj->SetCameraSemiTrans(nearRange, farRange, minAlpha, maxAlpha, fadeRange);
+            found = 1;
+        }
+    }
+
+    if (!found) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_set_bg_transparent_missing_fmt), id);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_mapNewLine));
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002fa2c
+ * PAL Size: 288b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMeshCameraSemiTransAlpha(unsigned short id, int alpha, int frameCount)
+{
+    int found = 0;
+
+    for (int i = 0; i < m_mapObjCount; i++) {
+        CMapObj* mapObj = &m_mapObjArray[i];
+        if (mapObj->m_meshId == id) {
+            mapObj->SetCameraSemiTransAlpha(alpha, frameCount);
+            found = 1;
+        }
+    }
+
+    if (!found) {
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_set_bg_camera_semi_trans_missing_fmt), id);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(g_MsgFlashy);
+        }
+        if (static_cast<unsigned int>(System.m_execParam) >= 1) {
+            System.Printf(const_cast<char*>(s_mapNewLine));
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+int CMapMng::GetMapObjIdx(unsigned short id)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        if (m_mapObjArray[i].m_objId == id) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f950
+ * PAL Size: 156b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CMaterial* CMapMng::GetMaterialID(unsigned char materialId)
+{
+    return m_materialSet->GetMaterialID(materialId);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+int CMapMng::GetMapObjEffectIdx(unsigned short effectId)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        if (m_mapObjArray[i].m_effectId == effectId) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f8b4
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjLMtx(int mapObjIndex, float (*source)[4])
+{
+    PSMTXCopy(source, m_mapObjArray[mapObjIndex].m_localMtx);
+
+    m_mapObjArray[mapObjIndex].m_localMtxDirty = 1;
+    m_mapObjArray[mapObjIndex].m_calcMtxPending = 1;
+    m_mapObjArray[mapObjIndex].m_localMtxDirty = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f880
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::GetMapObjWMtx(int mapObjIndex, float (*destination)[4])
+{
+    PSMTXCopy(m_mapObjArray[mapObjIndex].m_worldMtx, destination);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f7a4
+ * PAL Size: 220b
+ * EN Address: 0x8003d8ac
+ * EN Size: 196b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjAnim(int mapObjIndex, int startFrame, int endFrame, int loop)
+{
+    CMapObj* mapObj = &m_mapObjArray[mapObjIndex];
+    CMapAnimRun* mapAnimRun = GetAnimRunMapObj(mapObj);
+    mapAnimRun->Start(startFrame, endFrame, loop);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f710
+ * PAL Size: 148b
+ * EN Address: 0x8003d970
+ * EN Size: 92b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapAnimID(int animId, int startFrame, int endFrame, int loop)
+{
+    CMapAnimRun* mapAnimRun = GetAnimRunID(animId);
+    mapAnimRun->Start(startFrame, endFrame, loop);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f6d4
+ * PAL Size: 60b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjMime(int mapObjIndex, int mode, int target, int type)
+{
+    CMapObj* mapObj = &m_mapObjArray[mapObjIndex];
+    mapObj->SetMime(mode, target, type);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::SetMapTexAnim(int materialId, int frameStart, int frameEnd, int wrapMode)
+{
+    m_mapTexAnimSet->SetMapTexAnim(materialId, frameStart, frameEnd, wrapMode);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::ShowMapObj(int index, int show)
+{
+    if (show != 0) {
+        m_mapObjArray[index].m_showFlags |= 1;
+    } else {
+        m_mapObjArray[index].m_showFlags &= 0xFE;
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::ShowMapObjID(int id, int show)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        CMapObj* mapObj = &m_mapObjArray[i];
+        if (mapObj->m_objId == id) {
+            if (show != 0) {
+                mapObj->m_showFlags = static_cast<unsigned char>(mapObj->m_showFlags | 1);
+            } else {
+                mapObj->m_showFlags = static_cast<unsigned char>(mapObj->m_showFlags & 0xFE);
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::ShowMapObjChild(int index, int show)
+{
+    if (show != 0) {
+        m_mapObjArray[index].m_showFlags |= 1;
+    } else {
+        m_mapObjArray[index].m_showFlags &= 0xFE;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f5f0
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::ShowMapObjChildID(int id, int show)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        if (m_mapObjArray[i].m_objId == id) {
+            m_mapObjArray[i].SetShow(show);
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CMapMng::ShowMapMeshID(int id, int show)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        CMapObj* mapObj = &m_mapObjArray[i];
+        if (mapObj->m_meshId == id) {
+            if (show != 0) {
+                mapObj->m_showFlags = static_cast<unsigned char>(mapObj->m_showFlags | 1);
+            } else {
+                mapObj->m_showFlags = static_cast<unsigned char>(mapObj->m_showFlags & 0xFE);
+            }
+        }
+    }
+}
+
+
+
+
+
+
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f564
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjPrioID(int id, unsigned char prio)
+{
+    for (int i = 0; i < m_mapObjCount; i++) {
+        CMapObj* mapObj = &m_mapObjArray[i];
+        if (static_cast<int>(mapObj->m_objId) == id) {
+            mapObj->m_drawPriority = prio;
+            mapObj->m_baseDrawPriority = prio;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f548
+ * PAL Size: 28b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjTransRate(int mapObjIndex, float x, float y, float z)
+{
+    CMapObj& mapObj = m_mapObjArray[mapObjIndex];
+    mapObj.m_transRateX = x;
+    mapObj.m_transRateY = y;
+    mapObj.m_transRateZ = z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 260b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjWorldMapLightIdx(int objIndex, _GXColor color, Vec position)
+{
+    CMapObj* mapObj = m_mapObjArray + objIndex;
+    CMapObjAtr* attr = mapObj->m_attribute;
+
+    switch (attr->m_type) {
+    case CMapObjAtr::SPOT_LIGHT:
+    {
+        CMapObjAtrSpotLight* spotAttr = static_cast<CMapObjAtrSpotLight*>(attr);
+        spotAttr->m_color = color;
+        mapObj->m_localRotation.x = position.x;
+        mapObj->m_localRotation.y = position.y;
+        mapObj->m_localRotation.z = position.z;
+        mapObj->m_localMtxDirty = 1;
+        mapObj->m_calcMtxPending = 1;
+        break;
+    }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f47c
+ * PAL Size: 204b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetMapObjWorldMapLightID(int id, _GXColor color, Vec position)
+{
+    int objIndex = GetMapObjIdx(static_cast<unsigned short>(id));
+    SetMapObjWorldMapLightIdx(objIndex, color, position);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f46c
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetDrawRangeOctTree(float drawRange)
+{
+    m_octTreeDrawMinDepth = -drawRange;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8002f45c
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CMapMng::SetDrawRangeMapObj(float drawRange)
+{
+    m_octTreeFrustumRange = -drawRange;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80034750
+ * PAL Size: 476b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CMapMng::~CMapMng()
+{
+}
+

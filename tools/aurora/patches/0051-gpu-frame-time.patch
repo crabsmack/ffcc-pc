@@ -1,0 +1,188 @@
+ffcc-pc patch 0051: GPU time per frame without Tracy (a measurement aid, off by default)
+
+Why: the GPU cost (per-pixel lighting, patch 0050) is a fraction of a millisecond, below what
+a CPU frame time shows. Upstream's GPU profiler (lib/webgpu/gpu_prof.cpp) exists only in Tracy
+builds (the non-Tracy branch is empty stubs, and the timestamp-query feature is requested only under
+TRACY_ENABLE), so the port's builds had none. From E5's experiment patch
+unchanged.
+
+What: AURORA_GPU_FRAME_LOG=1 in the environment (read at initialize) times each frame on the GPU:
+a timestamp at the start of the frame's redraw encoder and one in a command buffer submitted after
+the frame's presents, read back through a ring of 4 buffers, logged as a warning every 600 frames
+("gpu busy ms: frames N mean p50 p95 p99 max", cumulative). gpu.cpp then requests the
+timestamp-query feature. Unset: the stubs as before and no feature requested.
+
+
+
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+index 1bde3b2..6d0294c 100644
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -4,6 +4,7 @@
+ #include <atomic>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <map>
+ #include <cstdint>
+ #include <cstring>
+@@ -1306,6 +1307,11 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+       if (feature == wgpu::FeatureName::TimestampQuery) {
+         requiredFeatures.push_back(feature);
+       }
++#else
++      // ffcc-pc patch 0051: AURORA_GPU_FRAME_LOG=1 needs the GPU profiler's timestamps
++      if (feature == wgpu::FeatureName::TimestampQuery && std::getenv("AURORA_GPU_FRAME_LOG") != nullptr) {
++        requiredFeatures.push_back(feature);
++      }
+ #endif
+       // ffcc-pc patch 0008: the device is used from two threads (the game thread records draws and
+       // creates bind groups, textures and views; the render worker encodes passes and creates
+diff --git a/lib/webgpu/gpu_prof.cpp b/lib/webgpu/gpu_prof.cpp
+index d56193a..fa3cfba 100644
+--- a/lib/webgpu/gpu_prof.cpp
++++ b/lib/webgpu/gpu_prof.cpp
+@@ -469,12 +469,138 @@ Zone::~Zone() {
+ 
+ #else
+ 
++#include <algorithm>
++#include <atomic>
++#include <cstdlib>
++#include <vector>
++
++// ffcc-pc patch 0051: without Tracy, AURORA_GPU_FRAME_LOG=1 times each frame on the
++// GPU (a timestamp at the start of the frame's redraw encoder and one in a command buffer submitted
++// after the frame's presents) and logs the spread every 600 frames, cumulative. Off: the stubs.
+ namespace aurora::webgpu::gpu_prof {
+-void initialize() {}
+-void shutdown() {}
+-void frame_begin(const wgpu::CommandEncoder&) {}
+-void frame_end() {}
+-void after_submit() {}
++namespace {
++Module Log("aurora::webgpu::gpu_prof");
++constexpr uint32_t Ring = 4;
++constexpr uint64_t ResolveStride = 256; // ResolveQuerySet's destination offset alignment
++struct FrameSlot {
++  wgpu::Buffer readback;
++  std::atomic<int> state{0}; // 0 free, 1 in flight, 2 mapped, 3 failed
++};
++bool g_on = false;
++bool g_active = false;
++bool g_pending = false;
++uint32_t g_rec = 0;
++uint32_t g_emit = 0;
++wgpu::QuerySet g_querySet;
++wgpu::Buffer g_resolve;
++FrameSlot g_frameSlots[Ring];
++std::vector<double> g_frameMs;
++
++void record(double ms) {
++  g_frameMs.push_back(ms);
++  if (g_frameMs.size() % 600 != 0) {
++    return;
++  }
++  std::vector<double> v = g_frameMs;
++  std::sort(v.begin(), v.end());
++  double sum = 0;
++  for (double x : v) {
++    sum += x;
++  }
++  const auto pct = [&v](double p) { return v[std::min(v.size() - 1, size_t(p * double(v.size())))]; };
++  Log.warn("gpu busy ms: frames {} mean {:.3f} p50 {:.3f} p95 {:.3f} p99 {:.3f} max {:.3f}", v.size(),
++           sum / double(v.size()), pct(0.5), pct(0.95), pct(0.99), v.back());
++}
++} // namespace
++
++void initialize() {
++  const char* v = std::getenv("AURORA_GPU_FRAME_LOG");
++  g_on = v != nullptr && v[0] != '\0' && v[0] != '0' && g_device.HasFeature(wgpu::FeatureName::TimestampQuery);
++  if (!g_on) {
++    return;
++  }
++  const wgpu::QuerySetDescriptor qd{.label = "ffcc frame timestamps", .type = wgpu::QueryType::Timestamp,
++                                    .count = 2 * Ring};
++  g_querySet = g_device.CreateQuerySet(&qd);
++  const wgpu::BufferDescriptor rd{.label = "ffcc frame resolve",
++                                  .usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc,
++                                  .size = ResolveStride * Ring};
++  g_resolve = g_device.CreateBuffer(&rd);
++  const wgpu::BufferDescriptor bd{.label = "ffcc frame readback",
++                                  .usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst, .size = 16};
++  for (auto& s : g_frameSlots) {
++    s.readback = g_device.CreateBuffer(&bd);
++    s.state = 0;
++  }
++  Log.warn("frame GPU timing on (AURORA_GPU_FRAME_LOG)");
++}
++
++void shutdown() {
++  g_on = false;
++  g_querySet = {};
++  g_resolve = {};
++  for (auto& s : g_frameSlots) {
++    s.readback = {};
++  }
++}
++
++void frame_begin(const wgpu::CommandEncoder& encoder) {
++  if (!g_on) {
++    return;
++  }
++  g_active = g_frameSlots[g_rec].state.load(std::memory_order_acquire) == 0;
++  if (g_active) {
++    encoder.WriteTimestamp(g_querySet, g_rec * 2);
++  }
++}
++
++void frame_end() {
++  if (!g_on || !g_active) {
++    return;
++  }
++  g_active = false;
++  const wgpu::CommandEncoderDescriptor ed{.label = "ffcc frame timing"};
++  const auto encoder = g_device.CreateCommandEncoder(&ed);
++  encoder.WriteTimestamp(g_querySet, g_rec * 2 + 1);
++  encoder.ResolveQuerySet(g_querySet, g_rec * 2, 2, g_resolve, g_rec * ResolveStride);
++  encoder.CopyBufferToBuffer(g_resolve, g_rec * ResolveStride, g_frameSlots[g_rec].readback, 0, 16);
++  const auto buffer = encoder.Finish();
++  g_queue.Submit(1, &buffer);
++  g_pending = true;
++}
++
++void after_submit() {
++  if (!g_on) {
++    return;
++  }
++  if (g_pending) {
++    g_pending = false;
++    auto& slot = g_frameSlots[g_rec];
++    slot.state.store(1, std::memory_order_release);
++    slot.readback.MapAsync(wgpu::MapMode::Read, 0, 16, wgpu::CallbackMode::AllowSpontaneous,
++                           [&slot](wgpu::MapAsyncStatus status, wgpu::StringView) {
++                             slot.state.store(status == wgpu::MapAsyncStatus::Success ? 2 : 3,
++                                              std::memory_order_release);
++                           });
++    g_rec = (g_rec + 1) % Ring;
++  }
++  while (true) {
++    auto& slot = g_frameSlots[g_emit];
++    const int st = slot.state.load(std::memory_order_acquire);
++    if (st == 2) {
++      const auto* ts = static_cast<const uint64_t*>(slot.readback.GetConstMappedRange(0, 16));
++      if (ts != nullptr && ts[0] != 0 && ts[1] > ts[0]) {
++        record(double(ts[1] - ts[0]) * 1e-6);
++      }
++      slot.readback.Unmap();
++    } else if (st != 3) {
++      break;
++    }
++    slot.state.store(0, std::memory_order_release);
++    g_emit = (g_emit + 1) % Ring;
++  }
++}
++
+ const wgpu::PassTimestampWrites* pass_writes(std::string_view) { return nullptr; }
+ Zone::Zone(const wgpu::CommandEncoder&, std::string_view) {}
+ Zone::~Zone() = default;

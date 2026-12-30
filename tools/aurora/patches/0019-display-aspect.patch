@@ -1,0 +1,207 @@
+ffcc-pc patch 0019: the picture's display aspect (play showed the 4:3 picture stretched)
+
+Why: Aurora's EFB
+follows the window (lib/gfx/efb.cpp calculate_size: g_aspectFit starts false and only
+AuroraSetViewportPolicy changes it), so in a 1920x1080 window the game's 4:3 picture filled 16:9,
+1.33x too wide (the chalice's circle an ellipse). AURORA_VIEWPORT_FIT is no fix: it keeps the VI
+framebuffer's 640:448 = 1.43:1, 7% wider than the 4:3 picture the console's VI shows those pixels
+as (the game's own projections assume 4:3: p_camera.cpp's C_MTXPerspective(..., 1.3333334f, ...)
+and partMng.cpp's 0.93333334 = (4/3)/(640/448) pixel aspect).
+
+What: aurora_set_display_aspect(float) (new header include/aurora/display_aspect.h; 0 = off, the
+default, so upstream behaviour unless the app sets it). With a > 0, calculate_size makes the EFB
+the largest a:1 rectangle in the window's pixels (with a frame buffer scale: the scaled height,
+width = height * a); the present already centres the source in the surface by its own aspect
+(webgpu::calculate_present_viewport) and clears the rest to black, so the window pillarboxes or
+letterboxes. GX viewports and scissors keep mapping from the VI framebuffer to the EFB per axis
+(gx::map_logical_viewport), so the 640x448 picture fills the 4:3 EFB as on a television. The
+setter notifies a frame buffer change (as AuroraSetViewportPolicy does). Presentation only: the
+game reads no EFB size (GXPeekZ is a stub, GXCopyTex writes no RAM).
+
+
+
+diff --git a/include/aurora/display_aspect.h b/include/aurora/display_aspect.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/display_aspect.h
+@@ -0,0 +1,30 @@
++#ifndef AURORA_DISPLAY_ASPECT_H
++#define AURORA_DISPLAY_ASPECT_H
++
++/*
++ * ffcc-pc patch 0019: the picture's display aspect.
++ *
++ * Aurora sizes the EFB from the window: with the default (no aspect fit) it takes the window's
++ * whole pixel size, so a game's 4:3 picture is stretched to the window's shape; AURORA_VIEWPORT_FIT
++ * keeps the VI framebuffer's own shape (640x448 = 1.43:1), which is still not the console's
++ * picture: the VI shows those 640x448 pixels as a 4:3 television picture (non-square pixels).
++ * aurora_set_display_aspect(a), a > 0, fits the EFB to a:1 inside the window instead (the largest
++ * a:1 rectangle, centred; the present letterboxes or pillarboxes the rest in black), so the
++ * window shows the console's picture shape at any window size. GX viewports and scissors still
++ * map from the VI framebuffer to the EFB per axis (map_logical_viewport), as on the console.
++ * 0 (the default) restores Aurora's own sizing. Presentation only: no GX state the game can read
++ * changes.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void aurora_set_display_aspect(float aspect);
++float aurora_get_display_aspect(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/efb.hpp b/lib/gfx/efb.hpp
+--- a/lib/gfx/efb.hpp
++++ b/lib/gfx/efb.hpp
+@@ -28,9 +28,12 @@
+ AuroraWindowSize pending_size();
+ AuroraWindowSize resolve_size(AuroraWindowSize size);
+ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint32_t baseHeight,
+-                                float frameBufferScale, bool aspectFit) noexcept;
++                                float frameBufferScale, bool aspectFit, float displayAspect = 0.f) noexcept;
+ void set_display_size(uint32_t width, uint32_t height, float scale);
+ bool set_scale(float scale);
+ bool set_aspect_fit(bool fit);
++// ffcc-pc patch 0019 (include/aurora/display_aspect.h): fit the EFB to aspect:1 (0 = off)
++bool set_display_aspect(float aspect);
++float display_aspect();
+ 
+ } // namespace aurora::gfx::efb
+diff --git a/lib/gfx/efb.cpp b/lib/gfx/efb.cpp
+--- a/lib/gfx/efb.cpp
++++ b/lib/gfx/efb.cpp
+@@ -16,6 +16,7 @@
+ std::optional<State> g_applied;
+ float g_scale = 0.f;
+ bool g_aspectFit = false;
++float g_displayAspect = 0.f;   // ffcc-pc patch 0019: 0 = off
+ 
+ uint32_t extent(double value) {
+   return static_cast<uint32_t>(std::clamp(std::round(value), 1.0, static_cast<double>(UINT32_MAX)));
+@@ -35,7 +36,7 @@
+ } // namespace
+ 
+ AuroraWindowSize calculate_size(AuroraWindowSize size, uint32_t baseWidth, uint32_t baseHeight,
+-                                float frameBufferScale, bool aspectFit) noexcept {
++                                float frameBufferScale, bool aspectFit, float displayAspect) noexcept {
+   baseWidth = std::max(1u, baseWidth);
+   baseHeight = std::max(1u, baseHeight);
+   if (!std::isfinite(size.scale) || size.scale <= 0.f) {
+@@ -75,6 +76,21 @@
+     }
+   }
+ 
++  // ffcc-pc patch 0019: the display aspect wins over both: the EFB is the largest displayAspect:1
++  // rectangle in the window (or, with a frame buffer scale, keeps the scaled height)
++  if (std::isfinite(displayAspect) && displayAspect > 0.f) {
++    if (std::isfinite(frameBufferScale) && frameBufferScale > 0.f) {
++      size.fb_height = extent(baseHeight * static_cast<double>(frameBufferScale));
++      size.fb_width = extent(size.fb_height * static_cast<double>(displayAspect));
++    } else if (nativeAspect > displayAspect) {
++      size.fb_width = extent(nativeHeight * static_cast<double>(displayAspect));
++      size.fb_height = nativeHeight;
++    } else {
++      size.fb_width = nativeWidth;
++      size.fb_height = extent(nativeWidth / static_cast<double>(displayAspect));
++    }
++  }
++
+   return size;
+ }
+ 
+@@ -84,6 +100,7 @@
+   g_applied.reset();
+   g_scale = 0.f;
+   g_aspectFit = false;
++  g_displayAspect = 0.f;
+ }
+ 
+ void shutdown() {
+@@ -117,10 +134,26 @@
+   return true;
+ }
+ 
++bool set_display_aspect(float aspect) {
++  std::lock_guard lock{g_configMutex};
++  aspect = std::isfinite(aspect) && aspect > 0.f ? aspect : 0.f;
++  if (g_displayAspect == aspect) {
++    return false;
++  }
++
++  g_displayAspect = aspect;
++  return true;
++}
++
++float display_aspect() {
++  std::lock_guard lock{g_configMutex};
++  return g_displayAspect;
++}
++
+ AuroraWindowSize resolve_size(AuroraWindowSize size) {
+   const auto [baseWidth, baseHeight] = vi::configured_fb_size();
+   std::lock_guard lock{g_configMutex};
+-  return calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit);
++  return calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit, g_displayAspect);
+ }
+ 
+ AuroraWindowSize pending_size() {
+@@ -137,7 +170,7 @@
+     }
+   }
+ 
+-  return calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit);
++  return calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit, g_displayAspect);
+ }
+ 
+ AuroraWindowSize applied_size() {
+@@ -177,7 +210,7 @@
+         size.native_fb_height = baseHeight;
+       }
+     }
+-    size = calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit);
++    size = calculate_size(size, baseWidth, baseHeight, g_scale, g_aspectFit, g_displayAspect);
+   }
+ 
+   webgpu::resize_efb(size.fb_width, size.fb_height);
+diff --git a/lib/window.cpp b/lib/window.cpp
+--- a/lib/window.cpp
++++ b/lib/window.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include <aurora/aurora.h>
+ #include <aurora/event.h>
++#include <aurora/display_aspect.h>
+ #include <SDL3/SDL_error.h>
+ #include <SDL3/SDL_events.h>
+ #include <SDL3/SDL_properties.h>
+@@ -804,6 +805,25 @@
+ 
+ } // namespace aurora::window
+ 
++// ffcc-pc patch 0019: the picture's display aspect (include/aurora/display_aspect.h)
++extern "C" void aurora_set_display_aspect(float aspect) {
++#ifdef AURORA_ENABLE_GX
++  if (aurora::gfx::efb::set_display_aspect(aspect)) {
++    aurora::window::notify_frame_buffer_change();
++  }
++#else
++  (void)aspect;
++#endif
++}
++
++extern "C" float aurora_get_display_aspect(void) {
++#ifdef AURORA_ENABLE_GX
++  return aurora::gfx::efb::display_aspect();
++#else
++  return 0.f;
++#endif
++}
++
+ #if defined(SDL_PLATFORM_ANDROID)
+ extern "C" JNIEXPORT void JNICALL Java_dev_encounter_aurora_AuroraSurface_nativeSetSurfaceReady(JNIEnv*, jclass,
+                                                                                                 jboolean ready) {

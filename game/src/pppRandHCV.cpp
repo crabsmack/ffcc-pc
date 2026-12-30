@@ -1,0 +1,54 @@
+#include "ffcc/pppRandHCV.h"
+#include "global.h"
+#include "ffcc/partMng.h"
+#include "ffcc/math.h"
+#include "dolphin/types.h"
+#include "ffcc/pppColor.h"
+#include "ffcc/ppp_linkage.h"
+#include "ffcc/ppp_default_buffer.h"
+
+static inline short randshort(short value, float scale)
+{
+    return (short)((f32)value * scale - (f32)value);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 80061f88
+ * PAL Size: 524b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppRandHCV(_pppPObject* basePtr, RandHCVParams* in, _pppCtrlTable* ctrl)
+{
+    s16* target;
+    f32* randomValue;
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    if (in->targetId == basePtr->m_graphId) {
+        f32 value = Math.RandF();
+        if (in->useNormalDistribution != 0) {
+            value += Math.RandF();
+        } else {
+            value *= 2.0f;
+        }
+
+        randomValue = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+        *randomValue = value;
+    } else if (in->targetId != basePtr->m_graphId) {
+        return;
+    } else {
+        randomValue = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+    }
+
+    target = (in->sourceOffset == -1) ? (s16*)gPppDefaultValueBuffer : (s16*)(basePtr->m_workArea + in->sourceOffset);
+    target[0] += randshort(in->delta[0], *randomValue);
+    target[1] += randshort(in->delta[1], *randomValue);
+    target[2] += randshort(in->delta[2], *randomValue);
+    target[3] += randshort(in->delta[3], *randomValue);
+}

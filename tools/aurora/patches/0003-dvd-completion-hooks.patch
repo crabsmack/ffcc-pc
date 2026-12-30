@@ -1,0 +1,636 @@
+ffcc-pc patch 0003: DVD completion hooks (aurora/dvd.h aurora_dvd_set_hooks)
+
+Why: Aurora's DVD worker finishes a command on its own thread: it sets the command block's state
+and calls the game's callback there (lib/dolphin/dvd/dvd.cpp DvdWorker::process_command), and
+commands that complete inside the call do the same on the caller's thread. Under the port's
+cooperative fibers no game code may run on a host thread, and for the boot trace to equal
+Dolphin's under load-latency replay each completion must reach the game at a field
+boundary the port chooses, never when the host happens to finish: CFile::CheckQueue polls
+DVDGetCommandBlockStatus (FFCC-Decomp src/file.cpp:619), so the state flip is the completion.
+
+What: an extension point. With hooks installed (aurora_dvd_set_hooks), every asynchronous
+command (reads, seeks and the commands that complete inside the call) calls submit on the
+issuing thread in issue order (a ticket), reads DVD_STATE_BUSY from then on, and when finished
+(by the worker, a cancel that pulls it from the queue, or the call itself) is handed to the
+host's complete hook with a delivery closure; the host runs it on the game's thread, which sets
+the state and transferred size and calls the callback. The worker writes no state for hooked
+commands (no host-timed WAITING/BUSY flips). Synchronous calls (DVDReadPrio, DVDSeekPrio) stay
+unhooked; DVDCancel, DVDCancelAll and DVDClose finish their blocks' pending completions inside
+the call (in issue order), the later delivery doing nothing. DVDInquiry, synchronous, no longer
+goes through DVDInquiryAsync. With no hooks (the default) every path is upstream's.
+
+
+
+diff --git a/include/aurora/dvd.h b/include/aurora/dvd.h
+--- a/include/aurora/dvd.h
++++ b/include/aurora/dvd.h
+@@ -122,6 +122,40 @@
+  */
+ s32 aurora_dvd_base_entry_count();
+ 
++/**
++ * COMPLETION HOOKS (ffcc-pc patch 0003)
++ *
++ * By default the DVD worker thread finishes a command itself: it sets the command block's state
++ * and calls the game's callback on the worker thread, and commands that complete inside the call
++ * (DVDReadDiskID, DVDCancelAsync, ...) do the same on the caller's thread. With hooks installed,
++ * Aurora instead hands every asynchronous completion to the host, which delivers it on the game's
++ * thread when it chooses (e.g. at a VI field boundary, for deterministic runs):
++ *
++ * - submit is called on the issuing thread when a command is accepted, in issue order, and
++ *   returns a ticket. From then until delivery the command block reads DVD_STATE_BUSY.
++ * - complete is called once per submitted command, on any thread (the DVD worker, or the issuing
++ *   thread for commands that complete inside the call), with the ticket and a delivery closure.
++ *   The host must call deliver(arg) exactly once, on the game's thread: that sets the block's
++ *   final state and transferred size and calls the game's callback, in that order.
++ *
++ * Synchronous calls (DVDReadPrio, DVDSeekPrio) are not hooked: the caller waits for the worker.
++ * DVDCancel and DVDClose finish a pending completion of their block inside the call (its later
++ * delivery then does nothing), as the SDK's synchronous cancel does.
++ */
++typedef struct DVDCommandBlock DVDCommandBlock;
++typedef void (*AuroraDvdDeliverFn)(void* arg);
++typedef struct AuroraDvdHooks {
++  void* userData;
++  uint64_t (*submit)(void* userData, DVDCommandBlock* block);
++  void (*complete)(void* userData, uint64_t ticket, AuroraDvdDeliverFn deliver, void* arg);
++} AuroraDvdHooks;
++
++/**
++ * \brief Install (or, with NULL, remove) the completion hooks. Call before the first DVD command
++ * and never while a hooked command is outstanding.
++ */
++void aurora_dvd_set_hooks(const AuroraDvdHooks* hooks);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/dvd/dvd.cpp b/lib/dolphin/dvd/dvd.cpp
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -18,6 +18,7 @@
+ #include <mutex>
+ #include <string>
+ #include <thread>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -334,6 +335,157 @@
+   setCommandResult(block, stateForResult(result), transferred);
+ }
+ 
++// ---- completion hooks (aurora/dvd.h, ffcc-pc patch 0003) ------------------------------------
++// A hooked command carries a Pending record from submit to delivery. Whoever finishes the command
++// (the worker, a cancel that pulls it from the queue, or the call itself for an immediate one)
++// fills in the result and hands the record to the host's complete hook exactly once; the host
++// calls deliverPending on the game's thread, which applies the state and calls the callback and
++// frees the record. A synchronous DVDCancel/DVDClose voids its block's record and applies it
++// inside the call (claimPending); the later delivery then only frees it.
++struct Pending {
++  DVDCommandBlock* block;  // block whose state and transferred size change at delivery (or null)
++  DVDCommandBlock* cbBlock; // block passed to the callback
++  DVDCBCallback callback;
++  uint64_t ticket = 0;
++  s32 result = DVD_RESULT_CANCELED;
++  u32 transferred = 0;
++  bool completed = false;
++  bool voided = false;
++};
++
++std::mutex s_hookMutex;
++AuroraDvdHooks s_hooks{};
++bool s_hooked = false;
++std::unordered_map<DVDCommandBlock*, Pending*> s_pendingByBlock; // guarded by s_hookMutex
++
++// Set while a synchronous call (DVDReadPrio, DVDSeekPrio) issues its command: it waits for the
++// worker itself, so the command takes the upstream path.
++thread_local bool t_syncCall = false;
++struct SyncCall {
++  SyncCall() { t_syncCall = true; }
++  ~SyncCall() { t_syncCall = false; }
++};
++
++// On the issuing thread: null when no hooks are installed (the upstream path runs).
++Pending* hookSubmit(DVDCommandBlock* block, DVDCommandBlock* cbBlock, DVDCBCallback callback) {
++  if (t_syncCall) {
++    return nullptr;
++  }
++  AuroraDvdHooks hooks;
++  {
++    std::lock_guard lk{s_hookMutex};
++    if (!s_hooked) {
++      return nullptr;
++    }
++    hooks = s_hooks;
++  }
++  auto* p = new Pending{block, cbBlock, callback};
++  if (block != nullptr) {
++    atomic_store_release(block->state, DVD_STATE_BUSY);
++  }
++  p->ticket = hooks.submit(hooks.userData, cbBlock);
++  if (block != nullptr) {
++    std::lock_guard lk{s_hookMutex};
++    s_pendingByBlock[block] = p;
++  }
++  return p;
++}
++
++void deliverPending(void* arg) {
++  auto* p = static_cast<Pending*>(arg);
++  bool live;
++  {
++    std::lock_guard lk{s_hookMutex};
++    live = !p->voided;
++    if (live && p->block != nullptr) {
++      auto it = s_pendingByBlock.find(p->block);
++      if (it != s_pendingByBlock.end() && it->second == p) {
++        s_pendingByBlock.erase(it);
++      }
++    }
++  }
++  if (live) {
++    if (p->block != nullptr) {
++      finishCommand(p->block, p->result, p->transferred);
++    }
++    if (p->callback != nullptr) {
++      p->callback(p->result, p->cbBlock);
++    }
++  }
++  delete p;
++}
++
++// Any thread, once per record.
++void hookComplete(Pending* p, s32 result, u32 transferred) {
++  AuroraDvdHooks hooks;
++  {
++    std::lock_guard lk{s_hookMutex};
++    hooks = s_hooks;
++    p->result = result;
++    p->transferred = transferred;
++    p->completed = true;
++  }
++  hooks.complete(hooks.userData, p->ticket, deliverPending, p);
++}
++
++bool hasPending(DVDCommandBlock* block) {
++  std::lock_guard lk{s_hookMutex};
++  return s_pendingByBlock.count(block) != 0;
++}
++
++// Synchronous cancel/close: apply the block's pending completion now (after the worker is done
++// with the block). A record still in the queue was completed as canceled by the drain.
++void claimPending(DVDCommandBlock* block) {
++  Pending copy{nullptr, nullptr, nullptr};
++  {
++    std::lock_guard lk{s_hookMutex};
++    auto it = s_pendingByBlock.find(block);
++    if (it == s_pendingByBlock.end()) {
++      return;
++    }
++    it->second->voided = true;
++    copy = *it->second;
++    s_pendingByBlock.erase(it);
++  }
++  const s32 result = copy.completed ? copy.result : DVD_RESULT_CANCELED;
++  finishCommand(block, result, copy.completed ? copy.transferred : 0);
++  if (copy.callback != nullptr) {
++    copy.callback(result, copy.cbBlock);
++  }
++}
++
++// Synchronous DVDCancelAll: every pending block, in issue (ticket) order.
++void claimAllPending() {
++  std::vector<std::pair<uint64_t, DVDCommandBlock*>> blocks;
++  {
++    std::lock_guard lk{s_hookMutex};
++    for (const auto& [block, p] : s_pendingByBlock) {
++      blocks.emplace_back(p->ticket, block);
++    }
++  }
++  std::sort(blocks.begin(), blocks.end());
++  for (const auto& [ticket, block] : blocks) {
++    claimPending(block);
++  }
++}
++
++// A command that completes inside the call: upstream sets the state and calls back at once; with
++// hooks it is submitted and completed here and delivered like any other.
++void completeNow(DVDCommandBlock* block, s32 result, DVDCBCallback callback, bool setState = true) {
++  if (block != nullptr || callback != nullptr) {
++    if (Pending* p = hookSubmit(setState ? block : nullptr, block, callback)) {
++      hookComplete(p, result, 0);
++      return;
++    }
++  }
++  if (setState && block != nullptr) {
++    setCommandResult(block, stateForResult(result), 0);
++  }
++  if (callback != nullptr) {
++    callback(result, block);
++  }
++}
++
+ class DvdWorker {
+ public:
+   ~DvdWorker() { stop(); }
+@@ -348,8 +500,14 @@
+     m_running = true;
+   }
+ 
++  struct Command {
++    DVDCommandBlock* block;
++    CommandDataBase* handle;
++    Pending* pending; // hooked (patch 0003), or null
++  };
++
+   void stop() {
+-    std::vector<DVDCommandBlock*> canceledBlocks;
++    std::vector<Command> canceledBlocks;
+     bool stoppedFromWorker = false;
+     {
+       std::lock_guard lk{m_mutex};
+@@ -380,19 +538,22 @@
+     m_doneCv.notify_all();
+   }
+ 
+-  void enqueue(DVDCommandBlock* block, CommandDataBase* handle) {
++  void enqueue(DVDCommandBlock* block, CommandDataBase* handle, Pending* pending) {
+     bool executeNow = false;
+     {
+       std::lock_guard lk(m_mutex);
+       if (!m_running || m_shutdown) {
+         executeNow = true;
+       } else {
+-        atomic_store_release(block->state, DVD_STATE_WAITING);
+-        m_queue.push_back({block, handle});
++        // a hooked block reads BUSY from submit to delivery: no host-timed WAITING/BUSY flips
++        if (pending == nullptr) {
++          atomic_store_release(block->state, DVD_STATE_WAITING);
++        }
++        m_queue.push_back({block, handle, pending});
+       }
+     }
+     if (executeNow) {
+-      execute(block, handle);
++      execute(block, handle, pending);
+       return;
+     }
+     m_cv.notify_one();
+@@ -403,14 +564,13 @@
+       return;
+     }
+ 
+-    DVDCommandBlock* canceledBlock = nullptr;
+     std::unique_lock lk{m_mutex};
+     for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
+       if (it->block == block) {
++        const Command canceled = *it;
+         m_queue.erase(it);
+-        canceledBlock = block;
+         lk.unlock();
+-        complete_canceled_command(canceledBlock);
++        complete_canceled_command(canceled);
+         m_doneCv.notify_all();
+         return;
+       }
+@@ -419,6 +579,11 @@
+     if (m_activeBlock == block && std::this_thread::get_id() != m_thread.get_id()) {
+       m_cancelActiveBlock = block;
+       m_doneCv.wait(lk, [&] { return !m_running || m_activeBlock != block; });
++    } else if (hasPending(block)) {
++      // finished on the host, not yet delivered: the delivery sets its state (patch 0003)
++      lk.unlock();
++      m_doneCv.notify_all();
++      return;
+     } else {
+       atomic_store_release(block->state, DVD_STATE_CANCELED);
+       lk.unlock();
+@@ -428,7 +593,7 @@
+   }
+ 
+   void cancel_all() {
+-    std::vector<DVDCommandBlock*> canceledBlocks;
++    std::vector<Command> canceledBlocks;
+     bool waitForActive = false;
+     {
+       std::lock_guard lk{m_mutex};
+@@ -453,14 +618,13 @@
+       return;
+     }
+ 
+-    DVDCommandBlock* canceledBlock = nullptr;
+     std::unique_lock lk{m_mutex};
+     for (auto it = m_queue.begin(); it != m_queue.end(); ++it) {
+       if (it->block == block) {
++        const Command canceled = *it;
+         m_queue.erase(it);
+-        canceledBlock = block;
+         lk.unlock();
+-        complete_canceled_command(canceledBlock);
++        complete_canceled_command(canceled);
+         m_doneCv.notify_all();
+         return;
+       }
+@@ -495,12 +659,14 @@
+       if (m_shutdown) {
+         return;
+       }
+-      const auto [block, handle] = m_queue.front();
++      const auto [block, handle, pending] = m_queue.front();
+       m_queue.pop_front();
+       m_activeBlock = block;
+-      atomic_store_release(block->state, DVD_STATE_BUSY);
++      if (pending == nullptr) {
++        atomic_store_release(block->state, DVD_STATE_BUSY);
++      }
+       lk.unlock();
+-      process_command(block, handle);
++      process_command(block, handle, pending);
+       lk.lock();
+       m_activeBlock = nullptr;
+       if (m_cancelActiveBlock == block) {
+@@ -525,25 +691,32 @@
+     return {result, transferred};
+   }
+ 
+-  void process_command(DVDCommandBlock* block, CommandDataBase* handle) {
++  void process_command(DVDCommandBlock* block, CommandDataBase* handle, Pending* pending) {
+     auto [result, transferred] = perform_command(block, handle);
+     if (consume_active_cancel(block)) {
+       result = DVD_RESULT_CANCELED;
+       transferred = 0;
+     }
++    if (pending != nullptr) {
++      // the state change and the callback happen at delivery, on the game's thread
++      hookComplete(pending, result, transferred);
++      return;
++    }
+     finishCommand(block, result, transferred);
+     if (block->callback != nullptr) {
+       block->callback(result, block);
+     }
+   }
+ 
+-  void execute(DVDCommandBlock* block, CommandDataBase* handle) {
++  void execute(DVDCommandBlock* block, CommandDataBase* handle, Pending* pending) {
+     {
+       std::lock_guard lk{m_mutex};
+       m_activeBlock = block;
+-      atomic_store_release(block->state, DVD_STATE_BUSY);
+-    }
+-    process_command(block, handle);
++      if (pending == nullptr) {
++        atomic_store_release(block->state, DVD_STATE_BUSY);
++      }
++    }
++    process_command(block, handle, pending);
+     {
+       std::lock_guard lk{m_mutex};
+       m_activeBlock = nullptr;
+@@ -563,8 +736,13 @@
+     return true;
+   }
+ 
+-  static void complete_canceled_command(DVDCommandBlock* block) {
++  static void complete_canceled_command(const Command& command) {
++    DVDCommandBlock* block = command.block;
+     if (block == nullptr) {
++      return;
++    }
++    if (command.pending != nullptr) {
++      hookComplete(command.pending, DVD_RESULT_CANCELED, 0);
+       return;
+     }
+     finishCommand(block, DVD_RESULT_CANCELED, 0);
+@@ -573,30 +751,22 @@
+     }
+   }
+ 
+-  static void complete_canceled_commands(const std::vector<DVDCommandBlock*>& blocks) {
+-    for (auto* block : blocks) {
+-      complete_canceled_command(block);
+-    }
+-  }
+-
+-  std::vector<DVDCommandBlock*> discard_pending_commands_locked() {
+-    std::vector<DVDCommandBlock*> blocks;
+-    blocks.reserve(m_queue.size());
+-    for (const auto& command : m_queue) {
+-      blocks.push_back(command.block);
+-    }
++  static void complete_canceled_commands(const std::vector<Command>& commands) {
++    for (const auto& command : commands) {
++      complete_canceled_command(command);
++    }
++  }
++
++  std::vector<Command> discard_pending_commands_locked() {
++    std::vector<Command> commands(m_queue.begin(), m_queue.end());
+     m_queue.clear();
+-    return blocks;
++    return commands;
+   }
+ 
+   std::thread m_thread;
+   std::mutex m_mutex;
+   std::condition_variable m_cv;
+   std::condition_variable m_doneCv;
+-  struct Command {
+-    DVDCommandBlock* block;
+-    CommandDataBase* handle;
+-  };
+   std::deque<Command> m_queue;
+   DVDCommandBlock* m_activeBlock = nullptr;
+   DVDCommandBlock* m_cancelActiveBlock = nullptr;
+@@ -608,6 +778,10 @@
+ 
+ int completeImmediateCommand(DVDCommandBlock* block, u32 command, s32 result, u32 transferred, DVDCBCallback callback) {
+   beginCommand(block, command, nullptr, 0, 0, callback);
++  if (Pending* p = hookSubmit(block, block, callback)) {
++    hookComplete(p, result, transferred);
++    return TRUE;
++  }
+   finishCommand(block, result, transferred);
+   if (callback != nullptr) {
+     callback(result, block);
+@@ -710,6 +884,12 @@
+   clearState();
+ }
+ 
++void aurora_dvd_set_hooks(const AuroraDvdHooks* hooks) {
++  std::lock_guard lk{s_hookMutex};
++  s_hooked = hooks != nullptr && hooks->submit != nullptr && hooks->complete != nullptr;
++  s_hooks = s_hooked ? *hooks : AuroraDvdHooks{};
++}
++
+ void DVDInit(void) {}
+ 
+ const u8* DVDGetDOLLocation(s32* out_size) {
+@@ -739,7 +919,7 @@
+                 "DVDReadAbsAsync(): command block is used for processing previous request.");
+ 
+   beginCommand(block, command, addr, static_cast<u32>(length), static_cast<u32>(offset), callback);
+-  s_worker.enqueue(block, handle);
++  s_worker.enqueue(block, handle, hookSubmit(block, block, callback));
+   return TRUE;
+ }
+ 
+@@ -756,7 +936,7 @@
+                 "DVDSeekAbs(): command block is used for processing previous request.");
+ 
+   beginCommand(block, DVD_COMMAND_SEEK, nullptr, 0, static_cast<u32>(offset), callback);
+-  s_worker.enqueue(block, handle);
++  s_worker.enqueue(block, handle, hookSubmit(block, block, callback));
+   return TRUE;
+ }
+ 
+@@ -772,12 +952,7 @@
+   if (diskID != nullptr) {
+     *diskID = s_diskID;
+   }
+-  if (block != nullptr) {
+-    setCommandResult(block, DVD_STATE_END, 0);
+-  }
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_GOOD, block);
+-  }
++  completeNow(block, DVD_RESULT_GOOD, callback);
+   return TRUE;
+ }
+ 
+@@ -787,20 +962,12 @@
+     return FALSE;
+   }
+   beginCommand(block, DVD_COMMAND_INITSTREAM, nullptr, length, offset, callback);
+-  finishCommand(block, DVD_RESULT_IGNORED, 0);
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_IGNORED, block);
+-  }
++  completeNow(block, DVD_RESULT_IGNORED, callback);
+   return TRUE;
+ }
+ 
+ int DVDCancelStreamAsync(DVDCommandBlock* block, DVDCBCallback callback) {
+-  if (block != nullptr) {
+-    atomic_store_release(block->state, DVD_STATE_CANCELED);
+-  }
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_CANCELED, block);
+-  }
++  completeNow(block, DVD_RESULT_CANCELED, callback);
+   return TRUE;
+ }
+ 
+@@ -812,12 +979,7 @@
+ }
+ 
+ int DVDStopStreamAtEndAsync(DVDCommandBlock* block, DVDCBCallback callback) {
+-  if (block != nullptr) {
+-    setCommandResult(block, DVD_STATE_END, 0);
+-  }
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_GOOD, block);
+-  }
++  completeNow(block, DVD_RESULT_GOOD, callback);
+   return TRUE;
+ }
+ 
+@@ -898,12 +1060,7 @@
+ }
+ 
+ int DVDStopMotorAsync(DVDCommandBlock* block, DVDCBCallback callback) {
+-  if (block != nullptr) {
+-    setCommandResult(block, DVD_STATE_END, 0);
+-  }
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_GOOD, block);
+-  }
++  completeNow(block, DVD_RESULT_GOOD, callback);
+   return TRUE;
+ }
+ 
+@@ -916,17 +1073,18 @@
+   if (info != nullptr) {
+     std::memset(info, 0, sizeof(*info));
+   }
++  completeNow(block, DVD_RESULT_GOOD, callback);
++  return TRUE;
++}
++
++s32 DVDInquiry(DVDCommandBlock* block, DVDDriveInfo* info) {
++  // synchronous: done inside the call, never a hooked delivery
++  if (info != nullptr) {
++    std::memset(info, 0, sizeof(*info));
++  }
+   if (block != nullptr) {
+     setCommandResult(block, DVD_STATE_END, 0);
+   }
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_GOOD, block);
+-  }
+-  return TRUE;
+-}
+-
+-s32 DVDInquiry(DVDCommandBlock* block, DVDDriveInfo* info) {
+-  DVDInquiryAsync(block, info, nullptr);
+   return DVD_RESULT_GOOD;
+ }
+ 
+@@ -955,28 +1113,26 @@
+ 
+ int DVDCancelAsync(DVDCommandBlock* block, DVDCBCallback callback) {
+   s_worker.retire_command(block);
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_GOOD, block);
+-  }
++  completeNow(block, DVD_RESULT_GOOD, callback, false);
+   return TRUE;
+ }
+ 
+ s32 DVDCancel(volatile DVDCommandBlock* block) {
+   auto* mutableBlock = const_cast<DVDCommandBlock*>(block);
+   s_worker.retire_command(mutableBlock);
++  claimPending(mutableBlock);
+   return DVD_RESULT_GOOD;
+ }
+ 
+ int DVDCancelAllAsync(DVDCBCallback callback) {
+   s_worker.cancel_all();
+-  if (callback != nullptr) {
+-    callback(DVD_RESULT_CANCELED, nullptr);
+-  }
++  completeNow(nullptr, DVD_RESULT_CANCELED, callback, false);
+   return TRUE;
+ }
+ 
+ s32 DVDCancelAll(void) {
+   s_worker.cancel_all();
++  claimAllPending();
+   return DVD_RESULT_GOOD;
+ }
+ 
+@@ -1114,6 +1270,7 @@
+     return FALSE;
+   }
+   s_worker.drain_command(&fileInfo->cb);
++  claimPending(&fileInfo->cb); // a completion not yet delivered finishes inside the close (patch 0003)
+   delete static_cast<CommandDataBase*>(fileInfo->auroraHandle);
+   fileInfo->auroraHandle = nullptr;
+   atomic_store_release(fileInfo->cb.state, DVD_STATE_END);
+@@ -1165,6 +1322,7 @@
+ }
+ 
+ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 prio) {
++  SyncCall sync; // waits for the worker below: unhooked (patch 0003)
+   if (!DVDReadAsyncPrio(fileInfo, addr, length, offset, nullptr, prio)) {
+     return DVD_RESULT_FATAL_ERROR;
+   }
+@@ -1192,6 +1350,7 @@
+ }
+ 
+ s32 DVDSeekPrio(DVDFileInfo* fileInfo, s32 offset, s32 prio) {
++  SyncCall sync; // waits for the worker below: unhooked (patch 0003)
+   if (!DVDSeekAsyncPrio(fileInfo, offset, nullptr, prio)) {
+     return DVD_RESULT_FATAL_ERROR;
+   }

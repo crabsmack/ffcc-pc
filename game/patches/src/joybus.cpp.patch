@@ -1,0 +1,264 @@
+diff --git a/src/joybus.cpp b/src/joybus.cpp
+--- a/src/joybus.cpp
++++ b/src/joybus.cpp
+@@ -20,4 +20,22 @@
+ 
+ #include "string.h"
++#if TARGET_PC
++// port/sdk/port_sdk.h (the game does not include it): a busy-wait under cooperative fibers moves
++// virtual time to the next event (alarm or VI field), fires it and lets a thread it readied run.
++extern "C" void port_spin_wait(void);
++extern "C" u32 port_si_probe(s32 chan);   // port/runtime/runtime.cpp: the replay's SI ports, else Aurora's SIProbe
++// the wire in the console's byte order: a native word that
++// goes on the wire as its memory bytes is stored big-endian (be32_store), as the Gekko's store left
++// it; GCPtr keeps SendDataFile's two pointers in their 4-byte slots of m_perThreadTemp
++#include "../../port/dm/gc_ptr.h"
++#endif
++#if TARGET_PC
++// port/p7/seats_link.cpp: players 5-8's link is a second JoyBus (SDK channels 4-7)
++// with a second GbaQueue; a JoyBus member reaches its own partner (the first instance's is GbaQue)
++extern "C" GbaQueue* port_gbaque_partner(const JoyBus* jb);
++extern "C" JoyBus* port_joybus_of_param(const void* param);
++extern "C" int port_joybus_chan_seat(const JoyBus* jb, int channel);   // channel + 4 in the second
++#define GbaQue (*port_gbaque_partner(this))
++#endif /* TARGET_PC */
+ 
+ JoyBus Joybus;
+@@ -370,6 +388,16 @@ void JoyBus::Destroy()
+     m_threadInitFlag = 1;
+ 
++#if TARGET_PC
++    while (m_threadRunningMask)   // this instance's threads
++#else
+     while (Joybus.m_threadRunningMask)
++#endif /* TARGET_PC */
+     {
++#if TARGET_PC
++        // JoyBus::Destroy waits for its 4 JoyBus threads to see m_threadInitFlag and clear their
++        // bits of m_threadRunningMask: on the console they run when an interrupt reschedules
++        // mid-spin; a fiber spinning here never yields to them
++        port_spin_wait();
++#endif
+     }
+ 
+@@ -455,5 +483,10 @@ int JoyBus::LoadBin()
+     m_gbaBootImage[idx] = sum;
+ 
++#if TARGET_PC
++    // the boot tick at 0xC8 (the client's host id): the console's bytes, big-endian
++    be32_store(m_gbaBootImage + 200, OSGetTick());
++#else
+     *(unsigned int*)(m_gbaBootImage + 200) = OSGetTick();
++#endif /* TARGET_PC */
+     m_binLoaded = true;
+     return 0;
+@@ -636,5 +669,9 @@ loop_body:
+         }
+ 
++#if TARGET_PC
++        padType = port_si_probe(threadParam->m_portIndex);
++#else
+         padType = SIProbe(threadParam->m_portIndex);
++#endif /* TARGET_PC */
+ 
+         BlockSem(threadParam->m_portIndex);
+@@ -672,5 +709,9 @@ loop_body:
+         }
+ 
++#if TARGET_PC
++        CCaravanWork* gamePadState = PortFoodBase(port_joybus_chan_seat(this, statusIndex));
++#else
+         CCaravanWork* gamePadState = Game.m_scriptFoodBase[statusIndex];
++#endif /* TARGET_PC */
+ 
+         if (gamePadState == 0 && padType == 0x00040000)
+@@ -742,5 +783,9 @@ loop_body:
+             m_ctrlModeArr[threadParam->m_portIndex] = 0;
+ 
++#if TARGET_PC
++            if (PortFoodBase(port_joybus_chan_seat(this, statusIndex)) != 0 && threadParam->m_state == 2)
++#else
+             if (Game.m_scriptFoodBase[statusIndex] != 0 && threadParam->m_state == 2)
++#endif /* TARGET_PC */
+             {
+                 threadParam->m_state = 1;
+@@ -841,5 +886,10 @@ timeout_expiry:
+                 threadParam->m_subState = 0;
+ 
++#if TARGET_PC
++                // m_timestamp holds the host id in wire order (ReadHostId stores the GBA's bytes)
++                be32_store(&threadParam->m_timestamp, OSGetTick());
++#else
+                 threadParam->m_timestamp = OSGetTick();
++#endif /* TARGET_PC */
+ 
+                 ThreadSleep(OSMillisecondsToTicks(15));
+@@ -2810,5 +2860,9 @@ timeout_expiry:
+ void JoyBus::_ThreadMain(void* param)
+ {
++#if TARGET_PC
++    port_joybus_of_param(param)->ThreadMain(param);
++#else
+     Joybus.ThreadMain(param);
++#endif /* TARGET_PC */
+ }
+ 
+@@ -2915,5 +2969,10 @@ void JoyBus::SetPadData(ThreadParam* threadParam, unsigned char* data)
+     bytes[1] = data[1];
+     bytes[0] = data[2];
++#if TARGET_PC
++    // the console's halfword load of bytes[]: the GBA's keys, data[1] | data[2] << 8
++    unsigned short combined = be16(bytes);
++#else
+     unsigned short combined = *reinterpret_cast<unsigned short*>(bytes);
++#endif /* TARGET_PC */
+ 
+     if (combined & 0x0001) flags |= 0x0100;
+@@ -3052,5 +3111,11 @@ int JoyBus::RecvGBA(ThreadParam* threadParam, unsigned int* recvBuffer)
+         {
+             BlockSem(threadParam->m_portIndex);
++#if TARGET_PC
++            // m_secCmdCount is a u32 DecRecvQueue can take below 0 (0xFFFFFFFF); the console's
++            // 32-bit address arithmetic makes such an index -1 (gc_idx; on x64 it wrote ~16 GB away)
++            m_recvQueueEntriesArr[threadParam->m_portIndex][ gc_idx(m_secCmdCount[threadParam->m_portIndex]) ] = data;
++#else
+             m_recvQueueEntriesArr[threadParam->m_portIndex][ m_secCmdCount[threadParam->m_portIndex] ] = data;
++#endif
+             m_secCmdCount[threadParam->m_portIndex]++;
+             ReleaseSem(threadParam->m_portIndex);
+@@ -3062,5 +3127,9 @@ int JoyBus::RecvGBA(ThreadParam* threadParam, unsigned int* recvBuffer)
+ 
+     BlockSem(threadParam->m_portIndex);
++#if TARGET_PC
++    m_recvQueueEntriesArr[threadParam->m_portIndex][ gc_idx(m_secCmdCount[threadParam->m_portIndex]) ] = data;   // as above
++#else
+     m_recvQueueEntriesArr[threadParam->m_portIndex][ m_secCmdCount[threadParam->m_portIndex] ] = data;
++#endif
+     m_secCmdCount[threadParam->m_portIndex]++;
+     ReleaseSem(threadParam->m_portIndex);
+@@ -3288,5 +3357,9 @@ int JoyBus::GBARecvSend(ThreadParam* threadParam, unsigned int* cmdOut)
+             OSWaitSemaphore(&m_accessSemaphores[threadParam->m_portIndex]);
+ 
++#if TARGET_PC
++            prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][gc_idx(m_secCmdCount[threadParam->m_portIndex] - 1)];   // u32 count (RecvGBA)
++#else
+             prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][m_secCmdCount[threadParam->m_portIndex] - 1];
++#endif
+             m_secCmdCount[threadParam->m_portIndex]--;
+ 
+@@ -3302,5 +3375,9 @@ int JoyBus::GBARecvSend(ThreadParam* threadParam, unsigned int* cmdOut)
+             OSWaitSemaphore(&m_accessSemaphores[threadParam->m_portIndex]);
+ 
++#if TARGET_PC
++            prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][gc_idx(m_secCmdCount[threadParam->m_portIndex] - 1)];   // u32 count (RecvGBA)
++#else
+             prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][m_secCmdCount[threadParam->m_portIndex] - 1];
++#endif
+             m_secCmdCount[threadParam->m_portIndex]--;
+ 
+@@ -3368,5 +3445,9 @@ int JoyBus::GBARecvSend(ThreadParam* threadParam, unsigned int* cmdOut)
+             OSWaitSemaphore(&m_accessSemaphores[threadParam->m_portIndex]);
+ 
++#if TARGET_PC
++            prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][gc_idx(m_secCmdCount[threadParam->m_portIndex] - 1)];   // u32 count (RecvGBA)
++#else
+             prevCmd = m_recvQueueEntriesArr[threadParam->m_portIndex][m_secCmdCount[threadParam->m_portIndex] - 1];
++#endif
+             m_secCmdCount[threadParam->m_portIndex]--;
+ 
+@@ -3481,5 +3562,9 @@ int JoyBus::SetSendQueue(ThreadParam* threadParam, unsigned int command)
+     }
+ 
++#if TARGET_PC
++    m_cmdQueueData[threadParam->m_portIndex][gc_idx(m_cmdCount[threadParam->m_portIndex])] = command;   // u32 count (RecvGBA)
++#else
+     m_cmdQueueData[threadParam->m_portIndex][m_cmdCount[threadParam->m_portIndex]] = command;
++#endif
+     m_cmdCount[threadParam->m_portIndex]++;
+     ReleaseSem(threadParam->m_portIndex);
+@@ -3663,5 +3748,10 @@ inline int JoyBus::WriteHostId(ThreadParam* threadParam)
+         (threadParam->m_gbaBootFlag == 0 && threadParam->m_timestamp == 0))
+     {
++#if TARGET_PC
++        // sent below as its memory bytes: the tick big-endian, as the console sends it
++        be32_store(&threadParam->m_timestamp, OSGetTick());
++#else
+         threadParam->m_timestamp = OSGetTick();
++#endif /* TARGET_PC */
+     }
+ 
+@@ -4007,6 +4097,13 @@ int JoyBus::SendDataFile(ThreadParam* threadParam)
+     unsigned char& phase = temp[1];
+     unsigned short& crc = *reinterpret_cast<unsigned short*>(temp + 0x02);
++#if TARGET_PC
++    // 4-byte slots as on the console: 8-byte pointers at +4 and +8 overlapped each other and
++    // blockCount/blockIndex/step at 0x0C-0x0F
++    GCPtr<unsigned char>& dataPtr = *reinterpret_cast<GCPtr<unsigned char>*>(temp + 0x04);
++    GCPtr<unsigned char>& dataBase = *reinterpret_cast<GCPtr<unsigned char>*>(temp + 0x08);
++#else
+     unsigned char*& dataPtr = *reinterpret_cast<unsigned char**>(temp + 0x04);
+     unsigned char*& dataBase = *reinterpret_cast<unsigned char**>(temp + 0x08);
++#endif /* TARGET_PC */
+     unsigned char& blockCount = temp[0x0C];
+     unsigned char& blockIndex = temp[0x0D];
+@@ -4356,4 +4453,14 @@ int JoyBus::SendPpos(ThreadParam* threadParam)
+     int cnt;
+     int result;
++#if TARGET_PC
++    // Returned unset when nothing is queued (no enemy in case 2, no treasure in case 4, a loop that
++    // runs no word). The USA DOL keeps `result` in r27, callee-saved, and returns it as found:
++    // ThreadMain's r27, which holds &GbaQue from 0x800ADCE0 on (its only write; the call is at
++    // 0x800AED78), so the console returns 0x802F397C, negative, and ThreadMain takes sleep_retry
++    // (15 ms) twice a position cycle where there are no enemies and no treasures. x64's garbage
++    // never slept: the port's link ran ~30% more commands a field than the oracle's and moved
++    // GBA input a frame (mp2_town_talk row 3,239; N-W1, the class).
++    result = (int)0x802F397Cu;
++#endif
+     unsigned char& state = threadParam->m_pposCounter;
+ 
+@@ -4980,4 +5087,8 @@ int JoyBus::SendMapObjDrawFlg(ThreadParam* threadParam)
+ 
+     GbaQue.GetMapObjDrawFlg(&flg);
++#if TARGET_PC
++    // the loop below reverses flg's memory bytes; the console's are big-endian (data[] = flg LE)
++    be32_store(&flg, flg);
++#endif /* TARGET_PC */
+ 
+     unsigned char* flgBytes = reinterpret_cast<unsigned char*>(&flg);
+@@ -5837,5 +5948,10 @@ void JoyBus::DecRecvQueue(int portIndex)
+     BlockSem(portIndex);
+ 
++#if TARGET_PC
++    // the decrement below runs at 0 too (the console then holds 0xFFFFFFFF: index -1, gc_idx)
++    m_recvQueueEntriesArr[portIndex][ gc_idx(m_secCmdCount[portIndex]) ] = 0;
++#else
+     m_recvQueueEntriesArr[portIndex][ m_secCmdCount[portIndex] ] = 0;
++#endif
+     m_secCmdCount[portIndex]--;
+ 
+@@ -6429,2 +6545,25 @@ extern const unsigned int JOY_CODE_MASK = 0x10;
+ 
+ extern const unsigned int kJoyBusCmdOpMask = 0x0000003F;
++#if TARGET_PC
++// JoyBus::JoyBus() (inline above) on zeroed static storage, for the second instance
++extern "C" JoyBus* port_joybus_build(void* raw)
++{
++    JoyBus* jb = static_cast<JoyBus*>(raw);
++    jb->m_threadRunningMask = 0;
++    jb->m_binLoaded = false;
++    jb->m_fileBaseA_dup = 0;
++    jb->m_fileBaseB_dup = 0;
++    jb->m_gbaBootImage = 0;
++    jb->m_fileBaseA = 0;
++    jb->m_fileBaseB = 0;
++    for (int i = 0; i < 4; i++)
++    {
++        jb->m_letterBuffer[i] = 0;
++        jb->m_letterSizeArr[i] = 0;
++    }
++    strcpy(jb->m_pathBuf, JoyBusConst::DVD_DIR);
++    strcat(jb->m_pathBuf, JoyBusConst::CLIENT_FILE);
++    jb->Init();
++    return jb;
++}
++#endif /* TARGET_PC */

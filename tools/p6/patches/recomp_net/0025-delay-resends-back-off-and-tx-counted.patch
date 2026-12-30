@@ -1,0 +1,221 @@
+ffcc-pc patch 0025: the delay pipeline's re-sends back off while nothing new is said; the socket's sends counted
+
+Why (ffcc-pc; 2026-12-16): a delay-sync seat (lockstep, FFCC_NET_MODE=delay) re-sends
+every confirm of its trailing window (16+ wires) every 4 ms and its input tip every 8 ms for as long as it waits,
+and a hub host relays each to every other seat: the 4p-60ms-2loss cell measured ~4,100 datagrams a second
+received by one seat. Delay mode stays only as a safety net and a
+test tool, its re-sends backing off while a peer only waits.
+
+What:
+- rnet_session_set_resend_backoff(s, cap_ms): 0 (the default) keeps upstream's spacing. Else each re-send of one
+  wire's confirm, and of one input tip, waits twice as long as the one before: 4, 8, 16 ... ms for a confirm, 8, 16
+  ... ms for a tip, up to cap_ms (never below 4 / 8). A newly published wire's confirm and a new tip go out at once,
+  as before; a lost datagram's first re-send is as early as before (4 / 8 ms).
+- rnet_session_tx_stats: every datagram the session's LAN socket sent and their bytes (a hub host's relays included).
+diff --git a/include/recomp_net/session.h b/include/recomp_net/session.h
+index 28f4b07..2148624 100644
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -604,6 +604,13 @@ int rnet_session_serve_end(RNetSession *s);
+ void rnet_session_set_confirm_hold(RNetSession *s, rnet_u32 from_wire);
+ rnet_u32 rnet_session_confirm_held(const RNetSession *s);
+ rnet_u32 rnet_session_end_served(const RNetSession *s);
++/* ffcc-pc patch 0025: the delay pipeline's re-sends back off while nothing new is said. cap_ms 0 (the default):
++ * upstream's spacing, a wire's confirm every 4 ms and the same input tip every 8 ms for as long as the seat waits.
++ * Else each re-send of one wire's confirm, or of one input tip, waits twice as long as the one before, from 4 / 8 ms
++ * up to cap_ms (never below 4 / 8); a new tip and a newly published wire still go out at once. */
++void rnet_session_set_resend_backoff(RNetSession *s, rnet_u32 cap_ms);
++/* ... and every datagram the session's socket sent (LAN modes; on a hub host also what it relayed), with bytes */
++void rnet_session_tx_stats(const RNetSession *s, rnet_u64 *datagrams, rnet_u64 *bytes);
+ /* The admission's last stall reason (rnet_admit_stall_name names it). */
+ RNetAdmitStall rnet_session_last_stall(const RNetSession *s);
+ 
+diff --git a/src/session/rnet_session.c b/src/session/rnet_session.c
+index 73761ae..cac6245 100644
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -137,6 +137,14 @@ struct RNetSession
+     rnet_u32 peer_history_hash[RNET_HISTORY_LENGTH][RNET_MAX_SLOTS];
+     rnet_u8 peer_history_valid[RNET_HISTORY_LENGTH][RNET_MAX_SLOTS];
+     rnet_u64 confirm_last_sent_ms[RNET_HISTORY_LENGTH];
++    /* ffcc-pc patch 0025: the delay pipeline's re-sends back off while nothing new is said. resend_cap_ms 0: off
++     * (upstream's fixed 4 ms confirms / 8 ms same-tip inputs); else each re-send of one wire's confirm, and of one
++     * input tip, waits twice as long as the last, from 4 / 8 ms up to the cap. confirm_resends counts the sends of
++     * the wire confirm_resend_wire holds at that index; input_resends the sends of last_input_tip. */
++    rnet_u32 resend_cap_ms;
++    rnet_u8 confirm_resends[RNET_HISTORY_LENGTH];
++    rnet_u32 confirm_resend_wire[RNET_HISTORY_LENGTH];
++    rnet_u32 input_resends;
+     int input_desync;
+     rnet_u32 desync_tick;
+     rnet_u32 desync_local_hash;
+@@ -614,6 +622,43 @@ static void send_input_confirm_tick(RNetSession *s, rnet_u32 tick,
+     send_raw(s, buf, len);
+     now = session_now(s);
+     s->confirm_last_sent_ms[tick % RNET_HISTORY_LENGTH] = now;
++    /* patch 0025: the sends of this wire's confirm so far (a new wire at this index starts again) */
++    {
++        rnet_u32 index = tick % RNET_HISTORY_LENGTH;
++        if (s->confirm_resend_wire[index] != tick)
++        {
++            s->confirm_resend_wire[index] = tick;
++            s->confirm_resends[index] = 0;
++        }
++        else if (s->confirm_resends[index] < 255u)
++            s->confirm_resends[index]++;
++    }
++}
++
++/* ffcc-pc patch 0025: how long a re-send of the same thing waits. base: upstream's spacing (4 ms confirms, 8 ms
++ * inputs); sends: how many times it has gone out already. Off (resend_cap_ms 0): base. On: base after the first
++ * send, doubled after each later one, up to the cap, never below base. */
++static rnet_u64 resend_spacing(const RNetSession *s, rnet_u64 base, unsigned sends)
++{
++    rnet_u64 every = base;
++    if (s == NULL || s->resend_cap_ms == 0u)
++        return base;
++    while (sends > 1u && every < (rnet_u64)s->resend_cap_ms)
++    {
++        every <<= 1;
++        --sends;
++    }
++    if (every > (rnet_u64)s->resend_cap_ms)
++        every = (rnet_u64)s->resend_cap_ms;
++    return every < base ? base : every;
++}
++
++/* patch 0025: the spacing for wire `w`'s confirm at its history index */
++static rnet_u64 confirm_spacing(const RNetSession *s, rnet_u32 w)
++{
++    rnet_u32 index = w % RNET_HISTORY_LENGTH;
++    unsigned sends = s->confirm_resend_wire[index] == w ? (unsigned)s->confirm_resends[index] + 1u : 0u;
++    return resend_spacing(s, 4ULL, sends);
+ }
+ 
+ static void handle_decoded(RNetSession *s, const RNetDecodedPacket *pkt)
+@@ -2233,8 +2278,9 @@ static void send_input_bundle(RNetSession *s)
+     tip = rnet_wire_tick_from_sim(s->sim_tick, s->delay);
+     /* A new future tip is latency-sensitive and sends immediately. Repeated
+      * pumps for the same tip are reliability retransmits, not new data. */
++    /* ffcc-pc patch 0025: with the backoff on, each re-send of one tip waits twice as long as the last (to the cap) */
+     if (s->last_input_tip_valid && s->last_input_tip == tip &&
+-        now - s->last_input_ms < 8ULL)
++        now - s->last_input_ms < resend_spacing(s, 8ULL, s->input_resends + 1u))
+     {
+         return;
+     }
+@@ -2341,6 +2387,11 @@ static void send_input_bundle(RNetSession *s)
+     {
+         return;
+     }
++    /* patch 0025: the re-sends of this tip so far (a new tip starts again) */
++    if (s->last_input_tip_valid && s->last_input_tip == tip)
++        s->input_resends++;
++    else
++        s->input_resends = 0;
+     s->last_input_ms = now;
+     s->last_input_tip = tip;
+     s->last_input_tip_valid = 1;
+@@ -2448,7 +2499,7 @@ static int prepare_wire_confirm(RNetSession *s, rnet_u32 wire, int force_send)
+ 
+     now = session_now(s);
+     if (force_send || s->confirm_last_sent_ms[index] == 0 ||
+-        now - s->confirm_last_sent_ms[index] >= 4ULL)
++        now - s->confirm_last_sent_ms[index] >= confirm_spacing(s, wire))   /* patch 0025 (4 ms when off) */
+         send_input_confirm_tick(s, wire, hash);
+     return 1;
+ }
+@@ -2502,7 +2553,7 @@ static void refresh_confirm_window(RNetSession *s, rnet_u32 play_wire, rnet_u32
+         if (s->published_valid[index] && s->published_tick[index] == w)
+         {
+             if (s->confirm_last_sent_ms[index] == 0 ||
+-                now - s->confirm_last_sent_ms[index] >= 4ULL)
++                now - s->confirm_last_sent_ms[index] >= confirm_spacing(s, w))   /* patch 0025 (4 ms when off) */
+                 send_input_confirm_tick(s, w, s->published_hash[index]);
+         }
+         else
+@@ -2564,6 +2615,7 @@ RNetSession *rnet_session_create(const RNetConfig *cfg, const RNetHostVTable *ho
+      * lowers it, the control that reproduces an old size (32: before 0019; 512: before 0024) */
+     s->rb_ctrl_cap = RNET_RB_CTRL_QUEUE;
+     s->confirm_hold_from = 0xffffffffu;   /* patch 0022: the plant off */
++    memset(s->confirm_resend_wire, 0xff, sizeof(s->confirm_resend_wire));   /* patch 0025: no wire sent yet */
+     {
+         const char *cap = getenv("RNET_RB_CTRL_QUEUE_CAP");
+         if (cap != NULL && atoi(cap) >= 1 && atoi(cap) <= RNET_RB_CTRL_QUEUE)
+@@ -3379,6 +3431,20 @@ void rnet_session_set_confirm_hold(RNetSession *s, rnet_u32 from_wire)
+         s->confirm_hold_from = from_wire;
+ }
+ 
++void rnet_session_set_resend_backoff(RNetSession *s, rnet_u32 cap_ms)
++{
++    if (s != NULL)
++        s->resend_cap_ms = cap_ms;
++}
++
++void rnet_session_tx_stats(const RNetSession *s, rnet_u64 *datagrams, rnet_u64 *bytes)
++{
++    if (datagrams)
++        *datagrams = s != NULL ? s->transport.tx_datagrams : 0u;
++    if (bytes)
++        *bytes = s != NULL ? s->transport.tx_bytes : 0u;
++}
++
+ rnet_u32 rnet_session_confirm_held(const RNetSession *s)
+ {
+     return s != NULL ? s->confirm_held : 0u;
+@@ -4343,6 +4409,9 @@ void rnet_session_hard_resync(RNetSession *s)
+     memset(s->published_valid, 0, sizeof(s->published_valid));
+     memset(s->peer_history_valid, 0, sizeof(s->peer_history_valid));
+     memset(s->confirm_last_sent_ms, 0, sizeof(s->confirm_last_sent_ms));
++    memset(s->confirm_resends, 0, sizeof(s->confirm_resends));          /* patch 0025 */
++    memset(s->confirm_resend_wire, 0xff, sizeof(s->confirm_resend_wire));   /* no wire sent at any index */
++    s->input_resends = 0;
+     s->input_desync = 0;
+     s->desync_tick = 0;
+     s->desync_local_hash = 0;
+diff --git a/src/transport/rnet_transport.c b/src/transport/rnet_transport.c
+index 2a78e9c..03dbff2 100644
+--- a/src/transport/rnet_transport.c
++++ b/src/transport/rnet_transport.c
+@@ -318,6 +318,8 @@ static void hub_learn_and_forward(RNetTransport *t, const rnet_u8 *buf, int n, c
+             continue;
+         }
+         (void)rnet_os_sendto(t->sock, buf, (size_t)n, &t->hub_slot_addr[i]);
++        t->tx_datagrams++;   /* ffcc-pc 0025 */
++        t->tx_bytes += (rnet_u64)n;
+     }
+ }
+ 
+@@ -352,6 +354,8 @@ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len)
+                     continue;
+                 }
+                 r = rnet_os_sendto(t->sock, buf, len, &t->hub_slot_addr[i]);
++                t->tx_datagrams++;   /* ffcc-pc 0025 */
++                t->tx_bytes += (rnet_u64)len;
+                 if (r >= 0)
+                 {
+                     sent = r;
+@@ -364,6 +368,8 @@ int rnet_transport_send(RNetTransport *t, const rnet_u8 *buf, size_t len)
+         {
+             return -1;
+         }
++        t->tx_datagrams++;   /* ffcc-pc 0025 */
++        t->tx_bytes += (rnet_u64)len;
+         return rnet_os_sendto(t->sock, buf, len, &t->peer);
+     }
+     if (t->mode == RNET_TRANSPORT_ICE_HUB)
+diff --git a/src/transport/rnet_transport.h b/src/transport/rnet_transport.h
+index e3dc299..10d21d9 100644
+--- a/src/transport/rnet_transport.h
++++ b/src/transport/rnet_transport.h
+@@ -45,6 +45,10 @@ struct RNetTransport
+      * last (LAN modes), for the session's receive diagnostics */
+     struct sockaddr_in last_src;
+     int last_src_known;
++    /* ffcc-pc 0025: every datagram this socket sent (LAN modes: the session's own and, on a hub, what it relayed),
++     * and their bytes */
++    rnet_u64 tx_datagrams;
++    rnet_u64 tx_bytes;
+ };
+ 
+ /* ffcc-pc 0010: one diagnostic line about `src` of kind `kind` (told once per

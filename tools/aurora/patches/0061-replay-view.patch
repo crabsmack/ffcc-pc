@@ -1,0 +1,149 @@
+ffcc-pc patch 0061: photo mode's view
+
+Why: photo mode (the G7, the resume run of
+2026-12-05) pauses the game and replays its last frame (patch 0026) through a free camera. The camera
+must move the whole scene the way the game's own view would, lights and texture generation included,
+and leave off-screen renders and the 2D alone: done per draw, where the uniform's projection is built.
+
+What (include/aurora/replay_view.h; nothing changes unless the app sets a view):
+- aurora_set_replay_view(v): while a replay runs (patch 0026's g_inReplay), a draw with a perspective
+  projection whose logical viewport is v's rectangle gets proj' = pre x proj x post in fill_uniform
+  (before patch 0017's pixel centre). NULL turns it off. Live frames are never touched.
+- aurora_replay_view_draws(): uniforms built with the view (the port's check counts them).
+
+
+
+diff --git a/include/aurora/replay_view.h b/include/aurora/replay_view.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/replay_view.h
+@@ -0,0 +1,45 @@
++#ifndef AURORA_REPLAY_VIEW_H
++#define AURORA_REPLAY_VIEW_H
++
++/*
++ * ffcc-pc patch 0061: photo mode's view.
++ *
++ * Photo mode pauses the game and replays its last frame's recorded FIFO stream (patch 0026's
++ * aurora_replay) through a free camera. The camera is a change of the main view folded into the
++ * projection: while a replay runs, every draw with a perspective projection whose logical viewport is
++ * the view's rectangle (within 1 unit) gets
++ *
++ *     proj' = pre x proj x post        (row-major 4x4 each; clip = proj' x view-space position)
++ *
++ * so geometry, lights and texture generation keep the view space the game built them in (the scene is
++ * seen again from elsewhere, nothing re-lit); `post` is the camera move (a rigid transform of the old
++ * view space), `pre` a clip-space change (the field of view's zoom). Off-screen renders (shadow maps,
++ * fur, light maps: viewports of their own) and orthographic 2D keep their projections. Draws outside a
++ * replay are never touched, so a live frame is drawn as without the patch.
++ *
++ * aurora_set_replay_view(v): the view for the next replays (copied); NULL = off (the default).
++ * aurora_replay_view_draws(): uniforms built with the view so far (a draw the view reached).
++ */
++
++#ifdef __cplusplus
++#include <cstdint>
++
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++typedef struct AuroraReplayView {
++  float pre[16];
++  float post[16];
++  float vp_left, vp_top, vp_width, vp_height;   /* the logical viewport a draw must have (GXSetViewport's) */
++} AuroraReplayView;
++
++void aurora_set_replay_view(const AuroraReplayView* view);
++uint64_t aurora_replay_view_draws(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gx/shader_info.cpp b/lib/gx/shader_info.cpp
+--- a/lib/gx/shader_info.cpp
++++ b/lib/gx/shader_info.cpp
+@@ -1,8 +1,10 @@
+ #include "shader_info.hpp"
+ 
+ #include "../gfx/recording.hpp"
++#include "fifo.hpp"
+ 
+ #include <aurora/gx_plant.h>
++#include <aurora/replay_view.h>
+ #include <algorithm>
+ 
+ #include <atomic>
+@@ -17,6 +19,45 @@ extern "C" void aurora_set_tev_color_write_noload(bool on) {
+   g_tevColorWriteNoLoad.store(on, std::memory_order_relaxed);
+ }
+ 
++// ffcc-pc patch 0061: photo mode's view (include/aurora/replay_view.h). Set and read on the thread that
++// runs aurora_replay (patch 0026), between replays.
++static AuroraReplayView g_replayView{};
++static bool g_replayViewOn = false;
++static uint64_t g_replayViewDraws = 0;
++
++// proj = pre x proj x post for a perspective draw in a replay whose logical viewport is the view's
++static void apply_replay_view(Mat4x4<float>& proj) noexcept {
++  if (!g_replayViewOn || !fifo::g_inReplay || g_gxState.projType != GX_PERSPECTIVE) {
++    return;
++  }
++  const auto& vp = g_gxState.logicalViewport;
++  const auto& v = g_replayView;
++  if (std::abs(vp.left - v.vp_left) > 1.f || std::abs(vp.top - v.vp_top) > 1.f ||
++      std::abs(vp.width - v.vp_width) > 1.f || std::abs(vp.height - v.vp_height) > 1.f) {
++    return;
++  }
++  float a[4][4];
++  for (int r = 0; r < 4; ++r) {
++    for (int c = 0; c < 4; ++c) {
++      float s = 0.f;
++      for (int k = 0; k < 4; ++k) {
++        s += proj[r][k] * v.post[k * 4 + c];
++      }
++      a[r][c] = s;
++    }
++  }
++  for (int r = 0; r < 4; ++r) {
++    for (int c = 0; c < 4; ++c) {
++      float s = 0.f;
++      for (int k = 0; k < 4; ++k) {
++        s += v.pre[r * 4 + k] * a[k][c];
++      }
++      proj[r][c] = s;
++    }
++  }
++  ++g_replayViewDraws;
++}
++
+ namespace {
+ constexpr Module Log{"aurora::gx"};
+ 
+@@ -510,6 +551,7 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+     }
+   }
+   auto proj = g_gxState.proj;
++  apply_replay_view(proj);   // ffcc-pc patch 0061: photo mode's view, before the pixel centre below
+   // ffcc-pc patch 0017: the console samples a pixel at 7/12 of it, not 1/2 (unless antialiasing):
+   // move the geometry 1/12 render pixel left and up, as Dolphin's VertexShaderGen does
+   // ("o.pos.xy -= o.pos.w * pixelcentercorrection", VertexShaderManager: (7/12 - 1/2) pixel).
+@@ -641,3 +683,15 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+   return gfx::push_uniform(buf.data(), buf.size());
+ }
+ } // namespace aurora::gx
++
++// ffcc-pc patch 0061: C API (include/aurora/replay_view.h)
++void aurora_set_replay_view(const AuroraReplayView* view) {
++  using namespace aurora::gx;
++  g_replayViewOn = view != nullptr;
++  if (view != nullptr) {
++    g_replayView = *view;
++  }
++  g_gxState.dirty |= DirtyUniform;   // the next draw builds its uniform with (or without) it
++}
++
++uint64_t aurora_replay_view_draws(void) { return aurora::gx::g_replayViewDraws; }

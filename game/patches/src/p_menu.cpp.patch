@@ -1,0 +1,269 @@
+diff --git a/src/p_menu.cpp b/src/p_menu.cpp
+--- a/src/p_menu.cpp
++++ b/src/p_menu.cpp
+@@ -25,4 +25,10 @@
+ #include <string.h>
+ #include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
++#if TARGET_PC
++#include "../../port/dm/gc_ptr.h"  // gc_color32: a colour word as the console loads it
++// widescreen's 2D policy (port/p5/picture.h: 1 span, 3 left edge, 4 right edge; returns the mode
++// to set back)
++extern "C" int port_p5_ws_2d(int mode);
++#endif /* TARGET_PC */
+ 
+ CMenuPcs MenuPcs ATTRIBUTE_ALIGN(32);
+@@ -128,5 +134,9 @@ void CMenuPcs::Init()
+     memset(m_textureSets, 0, sizeof(m_textureSets));
+     memset(m_textures, 0, sizeof(m_textures));
++#if TARGET_PC
++    memset(&m_wmArea, 0, reinterpret_cast<u8*>(&m_wmBubbleY) + sizeof(m_wmBubbleY) - reinterpret_cast<u8*>(&m_wmArea));   // GC bytes 4..0x20: m_wmArea..m_wmBubbleY
++#else
+     memset(reinterpret_cast<u8*>(this) + 0x04, 0, 0x1C);
++#endif /* TARGET_PC */
+ 
+     m_singleMenuStageActive = 0;
+@@ -415,5 +425,13 @@ void CMenuPcs::loadFont(int type, char* path, int slot, int tlutMode)
+ 
+         for (int colorIndex = 0; colorIndex < 0x10; colorIndex++) {
++#if AVOID_UB
++            // loadFont(2, .., -1) (the battle fonts) reads the 28 entries before pal[]: whatever the
++            // image holds there (other statics in the Windows exe and in the Linux ELF: a MEM1
++            // difference between the builds). A zero palette in both
++            static MenuFontTlutPalette s_palBefore[0x1C];
++            MenuFontTlutPalette* palette = tlutMode < 0 ? s_palBefore : &pal[tlutMode * 0x1C];
++#else
+             MenuFontTlutPalette* palette = &pal[tlutMode * 0x1C];
++#endif /* AVOID_UB */
+ 
+             for (int tlutIndex = 0; tlutIndex < 0x1C; tlutIndex++) {
+@@ -811,4 +829,12 @@ void CMenuPcs::onScriptChanging(char* script)
+             menu->ScriptChanging(script);
+         }
++#if TARGET_PC
++        // players 5-8's message menus 12-15 (port/p7/seats_link.cpp), when made
++        for (int i = 12; i < 16; i++) {
++            if (CMesMenu* side = port_mes_menu_peek(i)) {
++                reinterpret_cast<CMenu*>(side)->ScriptChanging(script);
++            }
++        }
++#endif /* TARGET_PC */
+         break;
+     }
+@@ -948,4 +974,9 @@ void CMenuPcs::DrawRect(unsigned long attr, float x, float y, float w, float h,
+         y1 = y0 + scaledH;
+ 
++#if TARGET_PC
++        // widescreen (port/p5/picture.cpp): a rectangle over the whole 640x448 screen (a menu's
++        // backdrop) spans the widened picture as it covers the 4:3 one; -1 = nothing changed
++        const int p5Was = (x0 <= 0.0f && y0 <= 0.0f && x1 >= 640.0f && y1 >= 448.0f) ? port_p5_ws_2d(1) : -1;
++#endif /* TARGET_PC */
+         GXBegin(GX_TRIANGLESTRIP, GX_VTXFMT0, 4);
+         if (0.0f != angle) {
+@@ -956,15 +987,44 @@ void CMenuPcs::DrawRect(unsigned long attr, float x, float y, float w, float h,
+             x1 -= x;
+             y1 -= y;
++#if TARGET_PC
++            // the DOL fuses x + x0 * c (fmadds) and rounds each y product once, shared by two corners, then
++            // subtracts or adds it (fmuls; fsubs, fadds): one statement each so clang fuses only what it does
++
++            const float cx0 = x + x0 * c;
++            const float sx0 = y + x0 * s;
++            const float cx1 = x + x1 * c;
++            const float sx1 = y + x1 * s;
++            const float sy0 = y0 * s;
++            const float cy0 = y0 * c;
++            const float sy1 = y1 * s;
++            const float cy1 = y1 * c;
++#endif
+ 
++#if TARGET_PC
++            GXPosition3f32(cx0 - sy0, sx0 + cy0, z);
++#else
+             GXPosition3f32(x + x0 * c - y0 * s, y + x0 * s + y0 * c, z);
++#endif
+             GXTexCoord2f32(u, v);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx1 - sy0, sx1 + cy0, z);
++#else
+             GXPosition3f32(x + x1 * c - y0 * s, y + x1 * s + y0 * c, z);
++#endif
+             GXTexCoord2f32(u1, v);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx0 - sy1, sx0 + cy1, z);
++#else
+             GXPosition3f32(x + x0 * c - y1 * s, y + x0 * s + y1 * c, z);
++#endif
+             GXTexCoord2f32(u, v1);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx1 - sy1, sx1 + cy1, z);
++#else
+             GXPosition3f32(x + x1 * c - y1 * s, y + x1 * s + y1 * c, z);
++#endif
+             GXTexCoord2f32(u1, v1);
+         } else {
+@@ -981,4 +1041,7 @@ void CMenuPcs::DrawRect(unsigned long attr, float x, float y, float w, float h,
+             GXTexCoord2f32(u1, v1);
+         }
++#if TARGET_PC
++        if (p5Was >= 0) port_p5_ws_2d(p5Was);
++#endif /* TARGET_PC */
+     }
+ }
+@@ -1050,35 +1113,96 @@ void CMenuPcs::DrawRect(unsigned long attr, float x, float y, float w, float h,
+             x1 -= x;
+             y1 -= y;
++#if TARGET_PC
++            // the DOL fuses x + x0 * c (fmadds) and rounds each y product once, shared by two corners, then
++            // subtracts or adds it (fmuls; fsubs, fadds): one statement each so clang fuses only what it does
++
++            const float cx0 = x + x0 * c;
++            const float sx0 = y + x0 * s;
++            const float cx1 = x + x1 * c;
++            const float sx1 = y + x1 * s;
++            const float sy0 = y0 * s;
++            const float cy0 = y0 * c;
++            const float sy1 = y1 * s;
++            const float cy1 = y1 * c;
++#endif
+ 
++#if TARGET_PC
++            GXPosition3f32(cx0 - sy0, sx0 + cy0, z);
++#else
+             GXPosition3f32(x + x0 * c - y0 * s, y + x0 * s + y0 * c, z);
++#endif
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[0]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[0]));
++#endif
+             GXTexCoord2f32(u, v);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx1 - sy0, sx1 + cy0, z);
++#else
+             GXPosition3f32(x + x1 * c - y0 * s, y + x1 * s + y0 * c, z);
++#endif
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[1]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[1]));
++#endif
+             GXTexCoord2f32(u1, v);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx0 - sy1, sx0 + cy1, z);
++#else
+             GXPosition3f32(x + x0 * c - y1 * s, y + x0 * s + y1 * c, z);
++#endif
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[2]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[2]));
++#endif
+             GXTexCoord2f32(u, v1);
+ 
++#if TARGET_PC
++            GXPosition3f32(cx1 - sy1, sx1 + cy1, z);
++#else
+             GXPosition3f32(x + x1 * c - y1 * s, y + x1 * s + y1 * c, z);
++#endif
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[3]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[3]));
++#endif
+             GXTexCoord2f32(u1, v1);
+         } else {
+             GXPosition3f32(x, y, z);
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[0]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[0]));
++#endif
+             GXTexCoord2f32(u, v);
+ 
+             GXPosition3f32(x1, y, z);
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[1]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[1]));
++#endif
+             GXTexCoord2f32(u1, v);
+ 
+             GXPosition3f32(x, y1, z);
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[2]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[2]));
++#endif
+             GXTexCoord2f32(u, v1);
+ 
+             GXPosition3f32(x1, y1, z);
++#if TARGET_PC
++            GXColor1u32(gc_color32(&colors[3]));
++#else
+             GXColor1u32(*reinterpret_cast<u32*>(&colors[3]));
++#endif
+             GXTexCoord2f32(u1, v1);
+         }
+@@ -1366,4 +1490,7 @@ inline void CMenuPcs::destroyBattle()
+         }
+     }
++#if TARGET_PC
++    port_mes_menus_release();   // players 5-8's message menus go with the battle menu's
++#endif /* TARGET_PC */
+ 
+     destroySingleMenu();
+@@ -1388,4 +1515,13 @@ inline void CMenuPcs::calcBattle()
+         reinterpret_cast<CMenu*>(m_battleMesMenus[i])->Calc();
+     }
++#if TARGET_PC
++    // players 5-8's corner blocks and messages, menus 12-15, made here on first
++    // use while seats 4-7 are linked (port/p7/seats_link.cpp port_mes_menu_seat); none otherwise
++    for (int i = 12; i < 16; i++) {
++        if (CMesMenu* side = port_mes_menu_seat(i)) {
++            reinterpret_cast<CMenu*>(side)->Calc();
++        }
++    }
++#endif /* TARGET_PC */
+ 
+     int value;
+@@ -1477,9 +1613,35 @@ void CMenuPcs::drawBattle()
+ 
+     for (int i = 0; i < 4; i++) {
++#if TARGET_PC
++        // widescreen: each player's ring (portrait, hearts, commands; CRingMenu::onDraw puts odd
++        // players on the right) anchored to its edge of the widened picture
++        const int p5Was = port_p5_ws_2d((i & 1) != 0 ? 4 : 3);
+         m_battleRingMenus[i]->Draw();
++        port_p5_ws_2d(p5Was);
++#else
++        m_battleRingMenus[i]->Draw();
++#endif /* TARGET_PC */
+     }
+     for (int i = 0; i < 12; i++) {
++#if TARGET_PC
++        // the first four are the players' corner blocks (portrait, name, hearts, their messages:
++        // CMesMenu::onDraw), anchored as the rings; the others stay in the centred 4:3
++        const int p5Was = i < 4 ? port_p5_ws_2d((i & 1) != 0 ? 4 : 3) : -1;
++        reinterpret_cast<CMenu*>(m_battleMesMenus[i])->Draw();
++        if (p5Was >= 0) port_p5_ws_2d(p5Was);
++#else
+         reinterpret_cast<CMenu*>(m_battleMesMenus[i])->Draw();
++#endif /* TARGET_PC */
++    }
++#if TARGET_PC
++    // players 5-8's corner blocks (menus 12-15, next to players 1-4's), anchored as theirs
++    for (int i = 12; i < 16; i++) {
++        if (CMesMenu* side = port_mes_menu_peek(i)) {
++            const int p5Was = port_p5_ws_2d((i & 1) != 0 ? 4 : 3);
++            reinterpret_cast<CMenu*>(side)->Draw();
++            port_p5_ws_2d(p5Was);
++        }
+     }
++#endif /* TARGET_PC */
+     for (int i = 0; i < 4; i++) {
+         m_battleRingMenus[i]->DrawIcon();

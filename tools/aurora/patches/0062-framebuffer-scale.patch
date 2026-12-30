@@ -1,0 +1,261 @@
+ffcc-pc patch 0062: the game's offscreen framebuffers at N times their size (shadow_resolution)
+
+Why: at 4K the shadows look low-resolution. The game's
+full-screen shadow (CCameraPcs::drawShadowBegin/End, game/src/p_camera.cpp) draws the map and the
+characters' depth from the light into a 480x480 square and copies it as a GX_TF_Z8 texture, sampled
+GX_NEAR over the whole shadowed area. The port draws that square in Aurora's offscreen framebuffer
+(GXCreateFrameBuffer(480, 480), R1: the console's 640x528 EFB holds it, Aurora's 640x448 one does not),
+and an offscreen pass's target was exactly the size asked for: its logical size was its target size
+(gx::logical_fb_size), so unlike the EFB's copies the shadow map never scaled with the internal
+resolution (480x480 at resolution 1x and 4x alike).
+
+What: aurora_set_framebuffer_scale(n) (new header include/aurora/framebuffer_scale.h; 1 by default,
+upstream's behaviour; 0 = auto, the EFB's scale rounded up; at most 8). begin_offscreen gains `scaled`
+(true only for the FIFO's GX_AURORA_BEGIN_OFFSCREEN, the game's GXCreateFrameBuffer; Aurora's own
+create_pass stays as asked): the pass's target is (w n, h n) and its logical size, which
+gx::logical_fb_size now returns inside an offscreen pass, stays (w, h). The game's viewport, scissor,
+copy rectangle and copy destination are mapped from it to the target by the existing EFB code
+(map_logical_viewport, map_logical_scissor, scale_copy_dst), so the Z8 copy is n times larger on each
+axis and the game's texture matrix samples it with the same normalised coordinates. Nothing reaches
+main memory (copies are host textures; the copy readback packs to the logical size as before).
+aurora_get_framebuffer_stats(): passes opened, passes scaled, copies made inside an offscreen pass,
+the last pass's scale and logical / target sizes, the last copy's logical and host sizes.
+
+
+
+diff --git a/include/aurora/framebuffer_scale.h b/include/aurora/framebuffer_scale.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/framebuffer_scale.h
+@@ -0,0 +1,55 @@
++#ifndef AURORA_FRAMEBUFFER_SCALE_H
++#define AURORA_FRAMEBUFFER_SCALE_H
++
++/*
++ * ffcc-pc patch 0062: the game's own offscreen framebuffers (GXCreateFrameBuffer) rendered at N times
++ * their size, and their counters.
++ *
++ * aurora_set_framebuffer_scale(n): from now on, a pass the game opens with GXCreateFrameBuffer(w, h)
++ * renders into a target of (w n, h n). Its logical size stays (w, h): viewports, scissors, copy
++ * rectangles and copy destinations are given in it by the game and mapped to the target as the EFB's
++ * are (gx::logical_fb_size), so a texture copy out of the pass is n times larger on each axis and the
++ * game samples it with the same normalised coordinates. 1 (the default) is upstream's behaviour. 0 is
++ * "auto": the EFB's own scale when the pass opens (its height over the configured framebuffer's,
++ * rounded up), so the pass keeps pace with the internal resolution. At most
++ * AURORA_FRAMEBUFFER_SCALE_MAX. Aurora's create_pass (an offscreen pass of the host's) is never scaled.
++ * Nothing the game reads changes: nothing rendered goes back to main memory but by a readback.
++ *
++ * aurora_get_framebuffer_stats(): counts since start. passes = GXCreateFrameBuffer passes opened;
++ * passes_scaled = of those, rendered at a scale above 1; copies = texture copies made inside an
++ * offscreen pass; last_* = the last pass's scale, logical and target sizes, the last copy's logical
++ * size (the game's GXSetTexCopyDst) and its host texture's size.
++ */
++#ifdef __cplusplus
++#include <cstdint>
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++#define AURORA_FRAMEBUFFER_SCALE_MAX 8u
++
++typedef struct AuroraFramebufferStats {
++  uint64_t passes;
++  uint64_t passes_scaled;
++  uint64_t copies;
++  uint32_t last_scale;
++  uint32_t last_logical_width;
++  uint32_t last_logical_height;
++  uint32_t last_target_width;
++  uint32_t last_target_height;
++  uint32_t last_copy_width;
++  uint32_t last_copy_height;
++  uint32_t last_copy_host_width;
++  uint32_t last_copy_host_height;
++} AuroraFramebufferStats;
++
++void aurora_set_framebuffer_scale(uint32_t scale);   /* 0 = auto, 1 = as asked (default), N */
++uint32_t aurora_get_framebuffer_scale(void);
++void aurora_get_framebuffer_stats(AuroraFramebufferStats* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/recording.hpp b/lib/gfx/recording.hpp
+--- a/lib/gfx/recording.hpp
++++ b/lib/gfx/recording.hpp
+@@ -71,8 +71,14 @@
+ void begin_color_pass(const ColorPassDescriptor& desc);
+ void end_color_pass();
+ void queue_texture_copy(wgpu::TexelCopyTextureInfo src, wgpu::TexelCopyTextureInfo dst, wgpu::Extent3D size);
+-void begin_offscreen(uint32_t width, uint32_t height);
++// ffcc-pc patch 0062: `scaled` (the game's GXCreateFrameBuffer) renders the pass at the framebuffer
++// scale (aurora/framebuffer_scale.h) times (width, height), its logical size staying (width, height)
++void begin_offscreen(uint32_t width, uint32_t height, bool scaled = false);
+ void end_offscreen();
++// ffcc-pc patch 0062: the open offscreen pass's logical size (what the game asked for), {0, 0} outside one
++Vec2<uint32_t> offscreen_logical_size() noexcept;
++// ffcc-pc patch 0062: a texture copy made inside a GXCreateFrameBuffer pass (its logical and host sizes)
++void note_framebuffer_copy(uint32_t width, uint32_t height, uint32_t hostWidth, uint32_t hostHeight) noexcept;
+ bool has_normal_attachment() noexcept;
+ RenderTargetLayout get_render_target_layout() noexcept;
+ namespace tex_palette_conv {
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -22,8 +22,12 @@
+ #include "../internal.hpp"
+ #include <aurora/present_hold.h>
+ #include <aurora/frame_replay.h>
+-
++#include <aurora/framebuffer_scale.h>   // ffcc-pc patch 0062
++#include "../dolphin/vi/vi_internal.hpp"   // ffcc-pc patch 0062: auto's EFB scale
++
++#include <algorithm>
+ #include <array>
++#include <cmath>
+ #include <atomic>
+ #include <cstring>
+ #include <new>
+@@ -1214,7 +1218,31 @@
+   return true;
+ }
+ 
+-void begin_offscreen(uint32_t width, uint32_t height) {
++// ffcc-pc patch 0062 (aurora/framebuffer_scale.h): the scale of the game's GXCreateFrameBuffer passes
++namespace {
++std::atomic<uint32_t> g_fbScaleSetting{1};   // 0 = auto (the EFB's own scale, rounded up), else N
++uint32_t g_efbScaleSeen = 1;                 // auto: the EFB's scale when the last pass suspended it
++Vec2<uint32_t> g_offscreenLogical{0, 0};     // the open pass's logical size (what the game asked for)
++std::atomic<uint64_t> g_fbPasses{0}, g_fbPassesScaled{0}, g_fbCopies{0};
++std::atomic<uint32_t> g_fbLastScale{0}, g_fbLastLogicalW{0}, g_fbLastLogicalH{0}, g_fbLastTargetW{0},
++    g_fbLastTargetH{0}, g_fbLastCopyW{0}, g_fbLastCopyH{0}, g_fbLastCopyHostW{0}, g_fbLastCopyHostH{0};
++
++uint32_t efb_scale_now() noexcept {
++  const auto [baseWidth, baseHeight] = vi::configured_fb_size();
++  const auto [targetWidth, targetHeight] = get_render_target_size();
++  if (baseHeight == 0 || targetHeight == 0) {
++    return 1;
++  }
++  const float s = static_cast<float>(targetHeight) / static_cast<float>(baseHeight);
++  return std::clamp(static_cast<uint32_t>(std::ceil(s - 0.001f)), 1u, AURORA_FRAMEBUFFER_SCALE_MAX);
++}
++} // namespace
++
++Vec2<uint32_t> offscreen_logical_size() noexcept {
++  return g_recorder.inOffscreen ? g_offscreenLogical : Vec2<uint32_t>{0, 0};
++}
++
++void begin_offscreen(uint32_t width, uint32_t height, bool scaled) {
+   ZoneScoped;
+   AURORA_ASSERT(width != 0 && height != 0, "begin_offscreen requires nonzero dimensions ({}x{})", width, height);
+   AURORA_ASSERT(g_recorder.active() && g_recorder.currentRenderPass != UINT32_MAX,
+@@ -1223,10 +1251,65 @@
+   if (g_recorder.inOffscreen) {
+     finish_current_offscreen();
+   } else {
++    g_efbScaleSeen = efb_scale_now();   // the EFB pass is still current
+     suspend_efb();
+   }
+-  start_offscreen(width, height);
+-}
++  uint32_t scale = 1;
++  if (scaled) {
++    const uint32_t setting = g_fbScaleSetting.load(std::memory_order_relaxed);
++    scale = setting == 0 ? g_efbScaleSeen : std::clamp(setting, 1u, AURORA_FRAMEBUFFER_SCALE_MAX);
++    g_fbPasses.fetch_add(1, std::memory_order_relaxed);
++    if (scale > 1) {
++      g_fbPassesScaled.fetch_add(1, std::memory_order_relaxed);
++    }
++    g_fbLastScale.store(scale, std::memory_order_relaxed);
++    g_fbLastLogicalW.store(width, std::memory_order_relaxed);
++    g_fbLastLogicalH.store(height, std::memory_order_relaxed);
++    g_fbLastTargetW.store(width * scale, std::memory_order_relaxed);
++    g_fbLastTargetH.store(height * scale, std::memory_order_relaxed);
++  }
++  start_offscreen(width * scale, height * scale);
++  g_offscreenLogical = {width, height};
++}
++
++void note_framebuffer_copy(uint32_t width, uint32_t height, uint32_t hostWidth, uint32_t hostHeight) noexcept {
++  g_fbCopies.fetch_add(1, std::memory_order_relaxed);
++  g_fbLastCopyW.store(width, std::memory_order_relaxed);
++  g_fbLastCopyH.store(height, std::memory_order_relaxed);
++  g_fbLastCopyHostW.store(hostWidth, std::memory_order_relaxed);
++  g_fbLastCopyHostH.store(hostHeight, std::memory_order_relaxed);
++}
++} // namespace aurora::gfx
++
++extern "C" {
++void aurora_set_framebuffer_scale(uint32_t scale) {
++  aurora::gfx::g_fbScaleSetting.store(std::min(scale, AURORA_FRAMEBUFFER_SCALE_MAX), std::memory_order_relaxed);
++}
++uint32_t aurora_get_framebuffer_scale(void) {
++  return aurora::gfx::g_fbScaleSetting.load(std::memory_order_relaxed);
++}
++void aurora_get_framebuffer_stats(AuroraFramebufferStats* out) {
++  using namespace aurora::gfx;
++  if (out == nullptr) {
++    return;
++  }
++  const auto r = std::memory_order_relaxed;
++  out->passes = g_fbPasses.load(r);
++  out->passes_scaled = g_fbPassesScaled.load(r);
++  out->copies = g_fbCopies.load(r);
++  out->last_scale = g_fbLastScale.load(r);
++  out->last_logical_width = g_fbLastLogicalW.load(r);
++  out->last_logical_height = g_fbLastLogicalH.load(r);
++  out->last_target_width = g_fbLastTargetW.load(r);
++  out->last_target_height = g_fbLastTargetH.load(r);
++  out->last_copy_width = g_fbLastCopyW.load(r);
++  out->last_copy_height = g_fbLastCopyH.load(r);
++  out->last_copy_host_width = g_fbLastCopyHostW.load(r);
++  out->last_copy_host_height = g_fbLastCopyHostH.load(r);
++}
++} // extern "C"
++
++namespace aurora::gfx {
+ 
+ void end_offscreen() {
+   ZoneScoped;
+diff --git a/lib/gx/gx.cpp b/lib/gx/gx.cpp
+--- a/lib/gx/gx.cpp
++++ b/lib/gx/gx.cpp
+@@ -232,7 +232,9 @@
+ }
+ 
+ Vec2<uint32_t> logical_fb_size() noexcept {
+-  return gfx::is_offscreen() ? gfx::get_render_target_size() : vi::configured_fb_size();
++  // ffcc-pc patch 0062: an offscreen pass's logical size is what the game asked for, its target that
++  // times the framebuffer scale, so viewports, scissors, copy rectangles and copy sizes scale with it
++  return gfx::is_offscreen() ? gfx::offscreen_logical_size() : vi::configured_fb_size();
+ }
+ 
+ gfx::Viewport map_logical_viewport(const gfx::Viewport& logicalViewport) noexcept {
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -800,7 +800,7 @@
+   } else if (subCmd == GX_AURORA_BEGIN_OFFSCREEN) {
+     const u32 width = reader.read<u32>();
+     const u32 height = reader.read<u32>();
+-    gfx::begin_offscreen(width, height);
++    gfx::begin_offscreen(width, height, true);   // ffcc-pc patch 0062: at the framebuffer scale
+   } else if (subCmd == GX_AURORA_END_OFFSCREEN) {
+     gfx::end_offscreen();
+   } else if (subCmd == GX_AURORA_DESTROY_TEXOBJ) {
+diff --git a/lib/dolphin/gx/GXFrameBuffer.cpp b/lib/dolphin/gx/GXFrameBuffer.cpp
+--- a/lib/dolphin/gx/GXFrameBuffer.cpp
++++ b/lib/dolphin/gx/GXFrameBuffer.cpp
+@@ -52,6 +52,9 @@
+       .height = dstHeight,
+       .format = texCopyFmt,
+   });
++  if (gfx::is_offscreen()) {   // ffcc-pc patch 0062: a copy out of an offscreen pass, its host size
++    gfx::note_framebuffer_copy(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight, dstWidth, dstHeight);
++  }
+   auto& current = g_gxState.copyTextures[dest];
+   current.width = g_gxState.texCopyDstWidth;
+   current.height = g_gxState.texCopyDstHeight;

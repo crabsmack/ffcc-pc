@@ -1,0 +1,100 @@
+ffcc-pc patch 0022: stable DVD file handles (a rollback-safe auroraHandle), off by default
+
+Why: the rollback. DVDFastOpen stores a host object
+(new CommandDataNod: a nod file handle) in the game's DVDFileInfo.auroraHandle, which lives in MEM1,
+and DVDClose deletes it. A GameCube-side snapshot restores MEM1, so a file closed inside a rollback
+window comes back holding a freed pointer: the probe measured the double free (DVDClose access
+violation, dungeon row 1,012, both probe modes).
+
+What: aurora_dvd_set_stable_handles(bool) (include/aurora/dvd.h). With it on, a disc file's handle
+comes from a per-entry table that lives until shutdown (one CommandDataNod per FST entry, opened on
+first use), so DVDFastOpen stores the same pointer every time and DVDClose never frees one of
+them. Reads stay on the one DVD worker (seek + read per command), so two open infos of one file
+share a handle safely. Overlay files keep upstream's per-open object. Off by default (upstream).
+
+
+
+diff --git a/include/aurora/dvd.h b/include/aurora/dvd.h
+--- a/include/aurora/dvd.h
++++ b/include/aurora/dvd.h
+@@ -156,6 +156,13 @@
+  */
+ void aurora_dvd_set_hooks(const AuroraDvdHooks* hooks);
+ 
++/**
++ * \brief ffcc-pc patch 0022: stable file handles (off by default, upstream behaviour). On: a disc
++ * file's DVDFileInfo.auroraHandle comes from a table that lives until shutdown (one per FST entry)
++ * and DVDClose never frees it, so a snapshot of game memory that holds one stays valid (rollback).
++ */
++void aurora_dvd_set_stable_handles(bool on);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/dolphin/dvd/dvd.cpp b/lib/dolphin/dvd/dvd.cpp
+--- a/lib/dolphin/dvd/dvd.cpp
++++ b/lib/dolphin/dvd/dvd.cpp
+@@ -1,3 +1,4 @@
++#include <unordered_set>
+ #include <aurora/dvd.h>
+ #include <dolphin/dvd.h>
+ 
+@@ -92,6 +93,11 @@
+ };
+ 
+ CommandDataNod* s_disc;
++
++// ffcc-pc patch 0022: stable handles (aurora_dvd_set_stable_handles), guarded by s_fstLock
++bool s_stableHandles = false;
++std::unordered_map<s32, CommandDataNod*> s_stableByEntry;
++std::unordered_set<const void*> s_stableSet;
+ 
+ void clearState() {
+   if (s_partition != nullptr) {
+@@ -1245,6 +1251,21 @@
+ 
+     fileInfo->auroraHandle = new CommandDataOverlay(handle);
+   } else {
++    if (s_stableHandles) {
++      CommandDataNod*& stable = s_stableByEntry[entry.origEntryNum];
++      if (stable == nullptr) {
++        NodHandle* handle = nullptr;
++        NodResult result = nod_partition_open_file(s_partition, entry.origEntryNum, &handle);
++        if (result != NOD_RESULT_OK || handle == nullptr) {
++          s_stableByEntry.erase(entry.origEntryNum);
++          return FALSE;
++        }
++        stable = new CommandDataNod(handle);
++        s_stableSet.insert(stable);
++      }
++      fileInfo->auroraHandle = stable;
++      return TRUE;
++    }
+     NodHandle* handle = nullptr;
+     NodResult result = nod_partition_open_file(s_partition, entry.origEntryNum, &handle);
+     if (result != NOD_RESULT_OK || handle == nullptr) {
+@@ -1271,7 +1292,14 @@
+   }
+   s_worker.drain_command(&fileInfo->cb);
+   claimPending(&fileInfo->cb); // a completion not yet delivered finishes inside the close (patch 0003)
+-  delete static_cast<CommandDataBase*>(fileInfo->auroraHandle);
++  bool stable;
++  {
++    std::lock_guard lock(s_fstLock);
++    stable = s_stableSet.count(fileInfo->auroraHandle) != 0;
++  }
++  if (!stable) {
++    delete static_cast<CommandDataBase*>(fileInfo->auroraHandle);
++  }
+   fileInfo->auroraHandle = nullptr;
+   atomic_store_release(fileInfo->cb.state, DVD_STATE_END);
+   return TRUE;
+@@ -1632,3 +1660,8 @@
+ void DVDDumpWaitingQueue(void) {}
+ 
+ } // extern "C"
++
++void aurora_dvd_set_stable_handles(bool on) {
++  std::lock_guard lock(s_fstLock);
++  s_stableHandles = on;
++}

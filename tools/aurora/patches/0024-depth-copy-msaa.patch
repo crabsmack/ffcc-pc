@@ -1,0 +1,147 @@
+ffcc-pc patch 0024: depth texture copies from a multisampled EFB
+
+Why: (the msaa option). With msaa 4 Aurora aborted at the
+first GXCopyTex of a depth format ("Depth tex copies from multisampled EFB targets are not
+supported", lib/gfx/encoding.cpp): the game's full-screen shadow copies the EFB's depth as Z8
+every gameplay frame, so with --option msaa=4x the
+dungeon, boss and new_game picture runs died at rows 4,623, 2,585 and 2,952; only the menus lived.
+
+What: tex_copy_conv gains a second set of the depth conversion pipelines (Z4, Z8, Z8M, Z8L, Z16,
+Z16L, Z24X8) whose source is texture_depth_multisampled_2d, built only when msaaSamples > 1, with
+their own bind group layout; ConvRequest.srcSamples (1 unless the depth source is multisampled)
+picks them in run() and execute(). The copy reads sample 0 of each pixel, as the depth snapshot
+(snapshot_depth's MS shader) already does: the GameCube has no multisampling, and the Z bytes of
+a mean depth are no depth the scene had. encoding.cpp passes the pass's sample count for depth
+copies instead of aborting (it still aborts for a depth format with no conversion pipeline, which
+none is). Without MSAA nothing changes.
+
+
+
+diff --git a/lib/gfx/tex_copy_conv.hpp b/lib/gfx/tex_copy_conv.hpp
+--- a/lib/gfx/tex_copy_conv.hpp
++++ b/lib/gfx/tex_copy_conv.hpp
+@@ -28,6 +28,7 @@
+   Range uniformRange;        // Uniforms
+   TextureHandle dst;         // Destination texture
+   SampleFilter sampleFilter = SampleFilter::Nearest;
++  uint32_t srcSamples = 1;   // ffcc-pc patch 0024: a depth srcView's sample count (MSAA: sample 0 is read)
+ };
+ 
+ bool needs_conversion(GXTexFmt fmt);
+diff --git a/lib/gfx/tex_copy_conv.cpp b/lib/gfx/tex_copy_conv.cpp
+--- a/lib/gfx/tex_copy_conv.cpp
++++ b/lib/gfx/tex_copy_conv.cpp
+@@ -114,6 +114,17 @@
+ )"sv;
+ 
+ static const std::string DepthShaderPreamble = std::string{efb_wgsl::z24()} + std::string{DepthShaderPreambleBody};
++
++// ffcc-pc patch 0024: the same conversions from a multisampled depth EFB (MSAA). The GameCube has
++// no multisampling: a depth copy takes sample 0 (as the depth snapshot below does), never a mean of
++// the samples (the Z bytes of an average depth are no depth the scene had).
++static std::string depth_preamble_ms() {
++  std::string body{DepthShaderPreambleBody};
++  const std::string_view from = "texture_depth_2d";
++  body.replace(body.find(from), from.size(), "texture_depth_multisampled_2d");
++  return std::string{efb_wgsl::z24()} + body;
++}
++static const std::string DepthShaderPreambleMS = depth_preamble_ms();
+ 
+ // Passthrough blit (for scaling)
+ static constexpr std::string_view FragPassthrough = R"(
+@@ -376,6 +387,8 @@
+ static wgpu::Sampler g_nearestSampler;
+ static wgpu::Sampler g_linearSampler;
+ static absl::flat_hash_map<GXTexFmt, wgpu::RenderPipeline> g_pipelines;
++static absl::flat_hash_map<GXTexFmt, wgpu::RenderPipeline> g_depthPipelinesMS;   // ffcc-pc patch 0024
++static wgpu::BindGroupLayout g_depthBindGroupLayoutMS;                             // ffcc-pc patch 0024
+ static wgpu::RenderPipeline g_blitPipeline;
+ static wgpu::BindGroupLayout g_depthSnapshotBindGroupLayout;
+ static wgpu::BindGroupLayout g_depthSnapshotBindGroupLayoutMS;
+@@ -575,6 +588,31 @@
+         Log.fatal("Output format mismatch for {}", conv.fmt);
+       }
+     }
++    // ffcc-pc patch 0024: the multisampled-source variants (the MSAA EFB's depth)
++    if (webgpu::g_graphicsConfig.msaaSamples > 1) {
++      const std::array depthMsEntries{
++          wgpu::BindGroupLayoutEntry{
++              .binding = 0,
++              .visibility = wgpu::ShaderStage::Fragment,
++              .texture =
++                  wgpu::TextureBindingLayout{
++                      .sampleType = wgpu::TextureSampleType::Depth,
++                      .viewDimension = wgpu::TextureViewDimension::e2D,
++                      .multisampled = true,
++                  },
++          },
++          depthBindGroupLayoutEntries[1],
++      };
++      const wgpu::BindGroupLayoutDescriptor depthMsDescriptor{
++          .label = "TexCopyConv Depth MS Bind Group Layout",
++          .entryCount = depthMsEntries.size(),
++          .entries = depthMsEntries.data(),
++      };
++      g_depthBindGroupLayoutMS = g_device.CreateBindGroupLayout(&depthMsDescriptor);
++      for (const auto& conv : DepthConvPipelines) {
++        g_depthPipelinesMS[conv.fmt] = create_pipeline(conv, DepthShaderPreambleMS, g_depthBindGroupLayoutMS);
++      }
++    }
+     g_depthSnapshotBindGroupLayout = create_depth_snapshot_layout(false, "Depth Snapshot Bind Group Layout");
+     g_depthSnapshotBindGroupLayoutMS = create_depth_snapshot_layout(true, "Depth Snapshot MS Bind Group Layout");
+     g_depthSnapshotPipeline =
+@@ -600,6 +638,8 @@
+ 
+ void shutdown() {
+   g_pipelines.clear();
++  g_depthPipelinesMS.clear();       // ffcc-pc patch 0024
++  g_depthBindGroupLayoutMS = {};    // ffcc-pc patch 0024
+   g_blitPipeline = {};
+   g_bindGroupLayout = {};
+   g_depthBindGroupLayout = {};
+@@ -634,7 +674,7 @@
+         },
+     };
+     const wgpu::BindGroupDescriptor bindGroupDescriptor{
+-        .layout = g_depthBindGroupLayout,
++        .layout = req.srcSamples > 1 ? g_depthBindGroupLayoutMS : g_depthBindGroupLayout,   // ffcc-pc patch 0024
+         .entryCount = bindGroupEntries.size(),
+         .entries = bindGroupEntries.data(),
+     };
+@@ -687,8 +727,10 @@
+ }
+ 
+ void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
+-  const auto it = g_pipelines.find(req.fmt);
+-  if (it == g_pipelines.end()) {
++  // ffcc-pc patch 0024: a multisampled depth source takes the MS variant
++  const auto& pipelines = req.srcSamples > 1 && gx::is_depth_format(req.fmt) ? g_depthPipelinesMS : g_pipelines;
++  const auto it = pipelines.find(req.fmt);
++  if (it == pipelines.end()) {
+     Log.fatal("No copy conversion pipeline for format {}", static_cast<int>(req.fmt));
+   }
+   execute(cmd, req, it->second);
+diff --git a/lib/gfx/encoding.cpp b/lib/gfx/encoding.cpp
+--- a/lib/gfx/encoding.cpp
++++ b/lib/gfx/encoding.cpp
+@@ -255,8 +255,10 @@
+     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
+                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
+     const bool isDepth = gx::is_depth_format(passInfo.resolveFormat);
+-    if (isDepth && passInfo.msaaSamples > 1) {
+-      Log.fatal("Depth tex copies from multisampled EFB targets are not supported");
++    // ffcc-pc patch 0024: a depth copy from a multisampled EFB reads its sample 0 (tex_copy_conv's MS
++    // variants) instead of aborting
++    if (isDepth && passInfo.msaaSamples > 1 && !needsConversion) {
++      Log.fatal("Depth tex copies from multisampled EFB targets need a conversion pipeline");
+     }
+     const tex_copy_conv::ConvRequest convReq{
+         .fmt = passInfo.resolveFormat,
+@@ -265,6 +267,7 @@
+         .uniformRange = passInfo.resolveUniformRange,
+         .dst = passInfo.resolveTarget,
+         .sampleFilter = needsScaling ? tex_copy_conv::SampleFilter::Linear : tex_copy_conv::SampleFilter::Nearest,
++        .srcSamples = isDepth ? passInfo.msaaSamples : 1u,
+     };
+     const bool needsOpaqueAlpha = !isDepth && !gx::efb_has_alpha(convReq.srcFmt);
+     const bool sameFormat =

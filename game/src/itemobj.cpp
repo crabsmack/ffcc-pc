@@ -1,0 +1,1210 @@
+#include "ffcc/ptrarray.h"
+#if TARGET_PC
+#include "../../port/p7/mog_game.h"   // Mog in multiplayer
+#include "../../port/p5/camera.h"     // the split camera's 2D from the local view
+#endif /* TARGET_PC */
+#include "ffcc/itemobj.h"
+#include "ffcc/color.h"
+#include "ffcc/linkage.h"
+#include "ffcc/map.h"
+#include "ffcc/maphit.h"
+#include "ffcc/math.h"
+#include "ffcc/monobj_boss.h"
+#include "ffcc/partMng.h"
+#include "ffcc/partyobj.h"
+#include "ffcc/prgobj.h"
+#include "ffcc/cflat_runtime2.h"
+#include "ffcc/game.h"
+#include "ffcc/vector.h"
+#include "ffcc/joybusconst.h"
+#include "ffcc/cardconst.h"
+
+#include <math.h>
+#include <string.h>
+#include "ffcc/fontman.h"
+#ifdef VERSION_GCCP01
+static const int kItemObjExpandFrames = 8;
+static const int kItemObjReleaseLifetime = 4500;
+static const int kItemObjFadeStartFrame = 4;
+static const int kItemObjDeleteFrame = 12;
+static const int kItemObjHomeStartFrame = 7;
+static const int kItemObjParticleEndFrame = 125;
+static const int kItemObjCapsuleUseFrame = 13;
+#else
+static const int kItemObjExpandFrames = 10;
+static const int kItemObjReleaseLifetime = 5400;
+static const int kItemObjFadeStartFrame = 5;
+static const int kItemObjDeleteFrame = 15;
+static const int kItemObjHomeStartFrame = 9;
+static const int kItemObjParticleEndFrame = 150;
+static const int kItemObjCapsuleUseFrame = 16;
+#endif
+
+u32 g_tempFlag;
+extern char SoundBuffer[];
+
+STATIC_ASSERT(offsetof(LastBossWork, m_capsules) == 0x08);
+STATIC_ASSERT(offsetof(LastBossWork, m_targetPosition) == 0x18);
+STATIC_ASSERT(offsetof(LastBossWork, m_phaseTimer) == 0x24);
+STATIC_ASSERT(offsetof(CGObject, m_lifeTimer) == 0x94);
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126f94
+ * PAL Size: 116b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onCreate()
+{
+	CGPrgObj::onCreate();
+	m_flagBits.bits.unk0 = 0;
+	m_owner = 0;
+	m_scriptArg = 0;
+	m_createFlags = 0;
+	unk_0x562 = 0;
+	m_pendingModelHandle = 0;
+	m_itemJumpCountdown = 0;
+	memset(&m_memoryCapsuleNameIndex, 0,
+	       sizeof(m_memoryCapsuleNameIndex) + sizeof(m_pendingAnimFlags) + sizeof(m_pendingAnimName));
+	m_particleSlot = CFlat.GetFreeParticleSlot();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126f3c
+ * PAL Size: 88b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onDestroy()
+{
+	if (m_pendingModelHandle != 0) {
+		delete m_pendingModelHandle;
+	}
+
+	CFlat.DeleteParticleSlot(m_particleSlot, 0);
+	CGPrgObj::onDestroy();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126f38
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onFramePreCalc()
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126f08
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onFramePostCalc()
+{
+	if (m_stateFlags0Bits.unk4 != 0 &&
+	    m_owner == 0) {
+		m_lifeTimer = m_lifeTimer - 1;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126ee0
+ * PAL Size: 40b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onChangeStat(int state)
+{
+	if (state < 0x28 && state >= 0x26) {
+		m_bgColMask &= 0xfff7fffe;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126EB4
+ * PAL Size: 44b
+ * EN Address: 0x801261E4
+ * EN Size: 44b
+ * JP Address: 0x80122D98
+ * JP Size: 44b
+ */
+void CGItemObj::onCancelStat(int)
+{
+	if (m_lastStateId == 0x1b) {
+		m_bgColMask |= 2;
+		m_rotationX = m_rotationY = m_rotationZ = 1.0f;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80126d08
+ * PAL Size: 428b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onFrame()
+{
+	CCharaPcs::CHandle* handle = m_pendingModelHandle;
+
+	if (handle != 0 && handle->IsLoadModelASyncCompleted()) {
+		if ((unsigned int)System.m_execParam >= 3U) {
+			System.Printf("\x8Ev\x82\xA2\x8Fo\x83J\x83v\x83Z\x83\x8B\x94\xF1\x93\xAF\x8A\xFA\x8FI\x97\xB9\n");
+		}
+
+		m_charaModelHandle = m_pendingModelHandle;
+		m_pendingModelHandle = 0;
+
+		if (m_worldParamA == 0xCB) {
+			LoadAnim(m_pendingAnimName, 0, 0, 2, m_pendingAnimFlags);
+			SetAnimSlot(0, 0);
+			PlayAnim(0, 1, 0, -1, -1, 0);
+
+			CCaravanWork* ownerData = reinterpret_cast<CCaravanWork*>(m_owner->m_scriptHandle);
+			CCharaPcs::CHandle* bossHandle = reinterpret_cast<LastBossWork*>(CGMonObj::m_boss)->m_boss->m_charaModelHandle;
+			int pdtNo;
+			if (bossHandle->m_pdtLoadRef != 0) {
+				pdtNo = bossHandle->m_pdtLoadRef->m_pdtSlot;
+			} else {
+				pdtNo = -1;
+			}
+
+			SItemFlatRow* itemRows = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+			float particleScale = 0.01f * static_cast<float>(static_cast<unsigned int>(itemRows[m_worldParamB].m_fineValue)) + 1.0e-7f;
+			putParticle((pdtNo << 8) | ownerData->m_joybusCaravanId, m_particleSlot, this, particleScale, 0x12909);
+
+			SetDamageCol(0, const_cast<char*>("hip"), 20.0f, 20.0f,
+			             CVector(0.0f, 0.0f, 0.0f));
+			m_damageColliders[0].m_hitMask = 8;
+			addSubStat();
+		}
+	}
+
+	CGPrgObj::onFrame();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80125fb0
+ * PAL Size: 3416b
+ * EN Address: 0x801252E0
+ * EN Size: 3416b
+ * JP Address: 0x80121E60
+ * JP Size: 3468b
+ */
+void CGItemObj::onFrameStat()
+{
+	int stateId = m_lastStateId;
+	float zero = 0.0f;
+
+	switch (stateId) {
+	case 0x1b:
+		if (m_stateFrame <= kItemObjExpandFrames) {
+			float wobble = 1.5707964f * (float)m_stateFrame;
+			wobble /= kItemObjExpandFrames;
+			wobble = (float)sin((double)wobble);
+
+			m_rotationZ = wobble;
+			m_rotationY = wobble;
+			m_rotationX = wobble;
+
+			if (m_stateFrame == kItemObjExpandFrames) {
+				changeStat(0, 0, 0);
+			}
+		}
+		break;
+	case 0: {
+		if (m_owner == 0 &&
+		    m_stateFlags0Bits.unk4 != 0) {
+			float distance = 0.0f;
+
+			if (Game.m_chaliceObject != 0) {
+				distance = PSVECDistance(&m_worldPosition, &Game.m_chaliceObject->m_worldPosition);
+			} else {
+				if (CFlat.m_centerState == 1) {
+					Vec partyCenter;
+
+					Game.m_partyBound.GetCenter(&partyCenter);
+					distance = PSVECDistance(&m_worldPosition, &partyCenter);
+				}
+			}
+
+			if (m_lifeTimer <= 0 || distance > 300.0) {
+				System.Printf("\x8E\x9E\x8A\xD4\x82\xA9\x8B\x97\x97\xA3\x82\xC5\x83" "A\x83" "C\x83" "e\x83\x80\x82\xAA\x8F\xC1\x82\xA6\x82\xDC\x82\xB7\x81" "B\n");
+				m_alphaStep = 0.1f;
+				m_alphaTarget = zero;
+				m_bgColMask = 1;
+				CFlat.EndParticle(m_charaModelHandle);
+				changeStat(9, 0, 0);
+			}
+		}
+		break;
+	}
+	case 0xB:
+		if (m_stateFrame == m_carryFrame) {
+			Vec* attachOffsetPtr = CVector(0.0f, 0.0f, 0.0f);
+#if TARGET_PC
+			bool useBossAttachName = PortIsMog(m_owner);
+#else
+			bool useBossAttachName = Game.m_gameWork.m_menuStageMode != 0 && (((Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_bossArtifactStageIndex < 0xF) && m_owner->IsKindOf(0x6D)) && ((CCaravanWork*)m_owner->m_scriptHandle)->m_joybusCaravanId != 0);
+#endif /* TARGET_PC */
+			Attach(m_owner, const_cast<char*>(useBossAttachName ? "c_item3" : "l_item"), attachOffsetPtr);
+			changeStat(0, 0, 0);
+			m_bodyEllipsoidRadius = 0.0f;
+		}
+		break;
+	case 0xC:
+	case 0xD:
+		if (m_stateFrame == m_carryFrame) {
+			float launchSpeed;
+
+#if TARGET_PC
+			if (PortIsMog(m_owner)) {
+#else
+			if (Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_menuStageMode != 0 &&
+			    Game.m_gameWork.m_bossArtifactStageIndex < 0xF &&
+			    (static_cast<unsigned short>(m_owner->GetCID()) & 0x6D) == 0x6D &&
+			    reinterpret_cast<CCaravanWork*>(m_owner->m_scriptHandle)->m_joybusCaravanId != 0) {
+#endif /* TARGET_PC */
+				launchSpeed = 1.0f;
+			} else if (CFlat.m_centerState == 1) {
+				int carryCid = static_cast<unsigned short>(m_owner->GetCID());
+				if ((carryCid & 0x6D) == 0x6D &&
+				    2 <= reinterpret_cast<CCaravanWork*>(m_owner->m_scriptHandle)->m_tribeId) {
+					launchSpeed = 1.0f;
+				} else {
+					launchSpeed = 2.0f;
+				}
+			} else {
+				launchSpeed = 3.0f;
+			}
+
+			safeDetach(1, launchSpeed);
+			m_itemJumpCountdown = kItemObjExpandFrames;
+			m_bodyEllipsoidRadius = 0.0f;
+		}
+
+		if (m_carryFrame <= m_stateFrame) {
+			int worldParamA = m_worldParamA;
+
+			if (worldParamA == 0xD || worldParamA == 0xE) {
+				if (m_stateFlags0Bits.unk0 != 0) {
+					changeStat(0x1F, 0, 0);
+				}
+			} else if (m_stateFlags0Bits.unk0 != 0) {
+				changeStat(0, 0, 0);
+			}
+		}
+		break;
+	case 0xE:
+		if (m_stateFrame == 0) {
+			m_bgColMask = 0;
+			m_weaponNodeFlagBits.m_unk10 = 0;
+			m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = zero;
+		} else if (m_stateFrame == kItemObjFadeStartFrame) {
+#ifdef VERSION_GCCP01
+			m_alphaStep = 0.125f;
+#else
+			m_alphaStep = 0.1f;
+#endif
+			m_alphaTarget = zero;
+			CFlat.EndParticle(m_charaModelHandle);
+		} else if (m_stateFrame == kItemObjDeleteFrame) {
+			CFlatRuntime::CObject::m_flagBits.m_deleteFlag = 1;
+		}
+
+		if (kItemObjHomeStartFrame < m_stateFrame) {
+			m_rotTargetY += 0.1f;
+			m_worldPosition.x += 0.1f * (m_owner->m_worldPosition.x - m_worldPosition.x);
+			m_worldPosition.y += 0.1f * (0.5f * m_owner->unk_0x188 + m_owner->m_worldPosition.y - m_worldPosition.y);
+			m_worldPosition.z += 0.1f * (m_owner->m_worldPosition.z - m_worldPosition.z);
+			m_rotationX *= 0.75f;
+			m_rotationY *= 0.75f;
+			m_rotationZ *= 0.75f;
+		}
+		break;
+	case 9:
+		if (m_stateFrame == kItemObjExpandFrames) {
+			CFlatRuntime::CObject::m_flagBits.m_deleteFlag = 1;
+		}
+		break;
+	case 0x1F:
+		statPot();
+		break;
+	case 0x23:
+		if (m_subState != 0 && m_subState == 1) {
+			CCharaPcs::CHandle* handle = m_charaModelHandle;
+			if (handle != 0 && handle->m_model != 0) {
+				handle->m_model->m_flags10CBits.m_flag10C_80 = 1;
+			}
+
+			if (m_subFrame <= kItemObjExpandFrames) {
+				float wobble = 1.5707964f * (float)m_subFrame;
+				wobble /= kItemObjExpandFrames;
+				wobble = (float)sin((double)wobble);
+
+				m_rotationZ = wobble;
+				m_rotationY = wobble;
+				m_rotationX = wobble;
+
+				if (m_subFrame == kItemObjExpandFrames) {
+					m_bgColMask |= 0x80000;
+					changeStat(0x24, 0, 0);
+				}
+			}
+		}
+		break;
+	case 0x24:
+		m_moveOffset.x = 0.9f;
+		m_moveOffset.y = 1.0f;
+		m_moveOffset.z = 0.9f;
+
+		if (m_worldPosition.y < 10.0f) {
+			m_groundHitOffset.y += 0.2f * m_moveTimer;
+		} else if (m_worldPosition.y > 20.0f) {
+			m_groundHitOffset.y = -(0.2f * m_moveTimer - m_groundHitOffset.y);
+		}
+
+		{
+			float y = m_groundHitOffset.y;
+			float moveTimer = m_moveTimer;
+			m_groundHitOffset.y = (y < 2.0f * -moveTimer) ? 2.0f * -moveTimer : ((2.0f * moveTimer < y) ? 2.0f * moveTimer : y);
+		}
+
+		m_rotTargetY += 0.01f;
+		m_groundHitOffset.x =
+		    0.01f * -(m_worldPosition.x - m_owner->m_worldPosition.x);
+		m_groundHitOffset.z =
+		    0.01f * -(m_worldPosition.z - m_owner->m_worldPosition.z);
+		break;
+	case 0x25: {
+		m_moveOffset.y = 0.9f;
+		m_rotTargetY += 0.25f;
+
+		CVector delta(reinterpret_cast<LastBossWork*>(CGMonObj::m_boss)->m_targetPosition);
+		delta = delta - CVector(m_worldPosition);
+		float distance = PSVECMag(delta);
+		if (distance < 20.0f) {
+			changeStat(0x27, 0, 0);
+		} else if (distance > zero) {
+			float moveScale = 0.02f * m_moveTimer;
+
+			m_groundHitOffset.x += 1.5f * delta.x * moveScale;
+			m_groundHitOffset.y += 1.5f * delta.y * moveScale;
+			m_groundHitOffset.z += 1.5f * delta.z * moveScale;
+		} else {
+			m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = zero;
+		}
+		break;
+	}
+	case 0x27: {
+		int pdtNo = -1;
+
+		m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = zero;
+
+		if (m_stateFrame == 0) {
+			m_alphaTarget = zero;
+			CFlat.EndParticleSlot(m_particleSlot, 0);
+
+			pdtNo = reinterpret_cast<LastBossWork*>(CGMonObj::m_boss)->m_boss->m_charaModelHandle->GetPdtId();
+
+			SItemFlatRow* itemRows = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+			float particleScale = 0.01f * static_cast<float>(static_cast<unsigned int>(itemRows[m_worldParamB].m_fineValue)) + 1.0e-7f;
+			putParticle((pdtNo << 8) | 0x13, m_particleSlot, this, particleScale, 0x12903);
+		} else if (m_stateFrame == kItemObjCapsuleUseFrame) {
+			int ownerSlot = reinterpret_cast<CCaravanWork*>(m_owner->m_scriptHandle)->m_joybusCaravanId;
+
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x8Ev\x82\xA2\x8Fo\x83J\x83v\x83Z\x83\x8B\x8E\xB8\x94s idxParty = %d\n", ownerSlot);
+			}
+
+			LastBossWork* bossWork = reinterpret_cast<LastBossWork*>(CGMonObj::m_boss);
+			CFlatRuntime::CStack stack;
+			stack.m_word = 0;
+			bossWork->m_capsules[ownerSlot] = 0;
+			CFlat.SystemCall(
+			    m_owner, 2, 0x16, 1, &stack, 0);
+
+			CFlatRuntime::CObject::m_flagBits.m_deleteFlag = 1;
+		}
+		break;
+	}
+	case 0x26: {
+		int pdtNo = -1;
+
+		m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = zero;
+
+		if (m_stateFrame == 0) {
+			m_alphaTarget = zero;
+			CFlat.EndParticleSlot(m_particleSlot, 0);
+
+			pdtNo = reinterpret_cast<LastBossWork*>(CGMonObj::m_boss)->m_boss->m_charaModelHandle->GetPdtId();
+
+			SItemFlatRow* itemRows = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+			float particleScale = 0.01f * static_cast<float>(static_cast<unsigned int>(itemRows[m_worldParamB].m_fineValue)) + 1.0e-7f;
+			putParticle((pdtNo << 8) | 4, m_particleSlot, this, particleScale, 0x12908);
+		} else if (m_stateFrame == kItemObjCapsuleUseFrame) {
+			int ownerSlot = reinterpret_cast<CCaravanWork*>(m_owner->m_scriptHandle)->m_joybusCaravanId;
+
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x8Ev\x82\xA2\x8Fo\x83J\x83v\x83Z\x83\x8B\x90\xAC\x8C\xF7 idxParty = %d\n", ownerSlot);
+			}
+
+			LastBossWork* bossWork = reinterpret_cast<LastBossWork*>(CGMonObj::m_boss);
+			bossWork->m_capsules[ownerSlot] = 0;
+			CGPrgObj* newItem = CreateFromScript(0, 0, 0x103, 0, 0.0f, 0);
+			if (newItem != 0) {
+				newItem->unk_0x168 = m_worldPosition.x;
+				newItem->unk_0x16C = m_worldPosition.y;
+				newItem->unk_0x170 = m_worldPosition.z;
+				newItem->m_worldPosition.x = newItem->unk_0x168;
+				newItem->m_worldPosition.y = newItem->unk_0x16C;
+				newItem->m_worldPosition.z = newItem->unk_0x170;
+
+				CFlatRuntime::CStack stack;
+				stack.m_word = 1;
+				CFlat.SystemCall(
+				    m_owner, 2, 0x16, 1, &stack, 0);
+			} else {
+				if ((unsigned int)System.m_execParam >= 2U) {
+					System.Printf("\x8Ev\x82\xA2\x8Fo\x96\x82\x90\xCE\x82\xF0\x90\xB6\x90\xAC\x82\xC5\x82\xAB\x82\xDC\x82\xB9\x82\xF1\x82\xC5\x82\xB5\x82\xBD\x81" "B\n");
+				}
+			}
+
+			CFlatRuntime::CObject::m_flagBits.m_deleteFlag = 1;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80125eac
+ * PAL Size: 260b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGItemObj::DeleteOld(int deleteMask, int maxDeleteCount, CFlatRuntime::CObject*, CFlatRuntime::CObject*)
+{
+	int deletedCount = 0;
+
+	while (deletedCount < maxDeleteCount) {
+		CGItemObj* bestItemObj = 0;
+		int shortestLifetime = 0x00989680;
+
+		for (CGItemObj* itemObj = CFlat.FindGItemObjFirst();
+			 itemObj != 0;
+			 itemObj = CFlat.FindGItemObjNext(itemObj)) {
+			if (itemObj->m_owner == 0 &&
+				itemObj->m_stateFlags0Bits.unk4 != 0 &&
+				(((int)(char)itemObj->m_ownerSlot & deleteMask) != 0) && itemObj->m_lifeTimer < shortestLifetime) {
+				shortestLifetime = itemObj->m_lifeTimer;
+				bestItemObj = itemObj;
+			}
+		}
+
+		if (bestItemObj != 0) {
+			CFlat.deleteObject(bestItemObj);
+		} else {
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x8F\xC1\x82\xB9\x82\xE9\x83I\x83u\x83W\x83" "F\x83N\x83g\x82\xAA\x82\xA0\x82\xE8\x82\xDC\x82\xB9\x82\xF1\x81" "B\n");
+			}
+			break;
+		}
+
+		deletedCount++;
+	}
+
+	return deletedCount;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80125e74
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+unsigned int CGItemObj::CanCreateFromScript()
+{
+	int numFreeObjects = CFlat.getNumFreeObject(5);
+
+	return numFreeObjects > 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801259E4
+ * PAL Size: 1168b
+ * EN Address: 0x80124D14
+ * EN Size: 1168b
+ * JP Address: 0x80121890
+ * JP Size: 1172b
+ */
+CGPrgObj* CGItemObj::CreateFromScript(
+    int createMode, int createFlags, int scriptArg, CGObject* owner, float launchAngle, CGItemObj::CCFS* ccfs)
+{
+	int freeItemCount = CFlat.getNumFreeObject(5);
+	System.Printf("num free item = %d\n", freeItemCount);
+
+	if (freeItemCount == 0) {
+		int deletedCount = DeleteOld(1, 1, 0, 0);
+
+		System.Printf("num delete item = %d\n", deletedCount);
+		if (deletedCount == 0) {
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x83" "A\x83" "C\x83" "e\x83\x80\x82\xF0\x90\xB6\x90\xAC\x82\xC5\x82\xAB\x82\xDC\x82\xB9\x82\xF1\x82\xC5\x82\xB5\x82\xBD\x81" "B\n");
+			}
+			return 0;
+		}
+	}
+
+	CFlatRuntime::CStack inStack[5];
+	CFlatRuntime::CStack outStack;
+	inStack[0].m_word = createMode;
+	inStack[1].m_word = createFlags;
+	inStack[2].m_word = scriptArg;
+	inStack[3].m_word = owner != 0 ? owner->m_particleId : 0;
+	inStack[4].m_float = launchAngle;
+	g_tempFlag = createFlags;
+	CFlat.SystemCall(0, 1, 7, 5, inStack, &outStack);
+
+	if (createMode != 1) {
+		CGItemObj* newItem = static_cast<CGItemObj*>(CFlat.intToClass((int)outStack.m_word));
+
+		if (createMode == 2) {
+			newItem->m_scriptArg = scriptArg;
+			newItem->m_swayTarget.x = 1.0f;
+		}
+
+		newItem->changeStat(0x1B, 0, 0);
+
+		if ((createFlags & 1) != 0) {
+			float safePosDist;
+			Vec safePos;
+			float yRot = owner->m_rotBaseY + Math.RandFPM(0.1f);
+
+			newItem->m_worldPosition.x = 10.0f * (float)sin((double)yRot) + owner->m_worldPosition.x;
+			newItem->m_worldPosition.y = 10.0f + owner->m_worldPosition.y;
+			newItem->m_worldPosition.z = 10.0f * (float)cos((double)yRot) + owner->m_worldPosition.z;
+
+			safePosDist = newItem->CalcSafePos(0x41, owner, &safePos);
+			float zero = 0.0f;
+			if (safePosDist > zero) {
+				owner->moveVectorHRot(3.1415927f + owner->m_rotBaseY, zero,
+				                       safePosDist / 3.0f, 3);
+			}
+
+			newItem->m_worldPosition = safePos;
+			newItem->SetPosBG(&safePos, 1);
+		}
+
+		if ((createFlags & 4) != 0) {
+			newItem->m_worldPosition = owner->m_worldPosition;
+			newItem->SetPosBG(&newItem->m_worldPosition, 1);
+
+			newItem->MoveVector(CVector((float)sin((double)launchAngle), 10.0f, (float)cos((double)launchAngle)), 8.0f, 1, 0, 1, 0);
+		}
+
+		if ((createFlags & 2) != 0) {
+			newItem->changeStat(0x23, 0, 0);
+			newItem->m_worldPosition.x = owner->m_worldPosition.x;
+			newItem->m_worldPosition.y = owner->m_worldPosition.y + 50.0f;
+			newItem->m_worldPosition.z = owner->m_worldPosition.z;
+			newItem->m_owner = owner;
+
+			int ownerScriptSlot = reinterpret_cast<CCaravanWork*>(owner->m_scriptHandle)->m_joybusCaravanId;
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x8Ev\x82\xA2\x8Fo\x83J\x83v\x83Z\x83\x8B\x8D\xEC\x90\xAC idxParty = %d\n", ownerScriptSlot);
+			}
+			reinterpret_cast<LastBossWork*>(CGMonObj::m_boss)->m_capsules[ownerScriptSlot] = newItem;
+
+			CCharaPcs::CHandle* handle =
+			    new (Game.m_mainStage, "itemobj.cpp", 0x28E) CCharaPcs::CHandle;
+			newItem->m_pendingModelHandle = handle;
+			newItem->m_pendingModelHandle->Add();
+
+			newItem->m_pendingModelHandle->LoadModelASync(2, ccfs->m_modelId, ccfs->m_modelParam);
+
+			if ((unsigned int)System.m_execParam >= 3U) {
+				System.Printf("\x8Ev\x82\xA2\x8Fo\x83J\x83v\x83Z\x83\x8B\x94\xF1\x93\xAF\x8A\xFA\x8AJ\x8En\n");
+			}
+
+			newItem->m_pendingAnimFlags = ccfs->m_pendingAnimFlags;
+			newItem->m_pendingAnimName = ccfs->m_pendingAnimName;
+			newItem->m_memoryCapsuleNameIndex = ccfs->m_memoryCapsuleNameIndex;
+		}
+
+		return newItem;
+	}
+
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 336b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CGItemObj::safeDetach(int throwItem, float speed)
+{
+	Vec safePos;
+	float safeDist = CalcSafePos(0x41, m_owner, &safePos);
+
+	float zero = 0.0f;
+	if (safeDist > zero) {
+		m_owner->moveVectorHRot(3.1415927f + m_owner->m_rotBaseY, zero,
+		                        safeDist / 3.0f, 3);
+	}
+
+	Detach();
+	m_worldPosition = safePos;
+
+	if (throwItem != 0) {
+		float moveSpeed;
+		if (m_lastStateId == 0xC) {
+			moveSpeed = speed;
+		} else {
+			moveSpeed = 11.0f;
+		}
+
+		speed = (float)cos((double)m_owner->m_rotTargetY);
+		float ownerSin = (float)sin((double)m_owner->m_rotTargetY);
+		MoveVector(CVector(ownerSin, 0.1f, speed), moveSpeed, 1, 0, 1, 0);
+	}
+
+	m_owner = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80125650
+ * PAL Size: 916b
+ * EN Address: 0x80124980
+ * EN Size: 916b
+ * JP Address: 0x801214FC
+ * JP Size: 916b
+ */
+void CGItemObj::carry(CGPartyObj* partyObj, int carryState, int carryMode)
+{
+	CFlatRuntime::CStack stack[3];
+	int canSystemCall;
+
+	if (carryState == 0) {
+#if TARGET_PC
+		canSystemCall = PortIsMog(partyObj);
+#else
+		canSystemCall = ((Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_bossArtifactStageIndex < 0xF) && partyObj->IsKindOf(0x6D)) && ((CCaravanWork*)partyObj->m_scriptHandle)->m_joybusCaravanId != 0;
+#endif /* TARGET_PC */
+
+		m_owner = partyObj;
+		m_carryFrame = carryMode;
+
+		if (carryMode == 0) {
+			Vec* attachOffsetPtr = CVector(0.0f, 0.0f, 0.0f);
+#if TARGET_PC
+			bool useBossAttachName = PortIsMog(partyObj);
+#else
+			bool useBossAttachName = Game.m_gameWork.m_menuStageMode != 0 && (((Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_bossArtifactStageIndex < 0xF) && partyObj->IsKindOf(0x6D)) && ((CCaravanWork*)partyObj->m_scriptHandle)->m_joybusCaravanId != 0);
+#endif /* TARGET_PC */
+
+			Attach(partyObj, const_cast<char*>(useBossAttachName ? "c_item3" : "l_item"), attachOffsetPtr);
+			changeStat(0, 0, 0);
+			m_bodyEllipsoidRadius = 0.0f;
+		} else {
+			changeStat(0xB, 0, 0);
+		}
+	} else if (carryState == 1 || carryState == 2) {
+#if TARGET_PC
+		canSystemCall = PortIsMog(m_owner);
+#else
+		canSystemCall = ((Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_bossArtifactStageIndex < 0xF) && m_owner->IsKindOf(0x6D)) && ((CCaravanWork*)m_owner->m_scriptHandle)->m_joybusCaravanId != 0;
+#endif /* TARGET_PC */
+
+		m_carryFrame = carryMode;
+
+		if (carryMode == 0) {
+			safeDetach(0, 0.0f);
+			changeStat(0, 0, 0);
+			m_itemJumpCountdown = kItemObjExpandFrames;
+			m_bodyEllipsoidRadius = 0.0f;
+		} else {
+			changeStat(carryState == 1 ? 0xC : 0xD, 0, 0);
+		}
+
+		m_lifeTimer = kItemObjReleaseLifetime;
+	}
+
+	if ((m_objectFlags & 0x10) != 0 && canSystemCall != 0) {
+		stack[0].m_word = 3;
+		stack[1].m_word = carryState != 0;
+		stack[2].m_word = 0;
+		CFlat.SystemCall(0, 1, 9, 3, stack, 0);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012564c
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onChangePrg(int)
+{
+	// TODO
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::statPot()
+{
+	PartMng.pppSetLocSlot(m_particleSlot, &m_worldPosition);
+
+	switch (m_subState) {
+	case 0:
+		if (m_subFrame == 0) {
+			int particleNoA;
+			int particleNoB;
+
+			if (m_worldParamA == 0xE) {
+				particleNoA = 0x19;
+				particleNoB = 0x1E;
+			} else {
+				particleNoA = 0x18;
+				particleNoB = 0x1D;
+			}
+
+			putParticle(particleNoA | 0x100, 0, &m_worldPosition, 1.0f, 0);
+			putParticle(particleNoB | 0x100, m_particleSlot, &m_worldPosition, 1.0f, 0);
+			playSe3D(0x1A, 0x32, 0x96, 0, 0);
+			m_displayFlags &= ~1;
+			m_bgColMask &= 0xFFFFFFF1;
+			m_moveOffset.x = m_moveOffset.z = 0.0f;
+			m_bgColMask |= 0x80000;
+
+			SetDamageCol(0, "f051_root", 15.0f, 15.0f, CVector(0.0f, 0.0f, 0.0f));
+			m_damageColliders[0].m_hitMask = 9;
+		}
+		break;
+	case 1:
+		if (m_subFrame == kItemObjParticleEndFrame) {
+			CFlat.EndParticleSlot(m_particleSlot, 0);
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801254cc
+ * PAL Size: 384b
+ * EN Address: 0x801247FC
+ * EN Size: 384b
+ * JP Address: 0x80121378
+ * JP Size: 384b
+ */
+void CGItemObj::onFrameAlways()
+{
+	int countdown = m_itemJumpCountdown;
+
+	if (countdown != 0) {
+		countdown--;
+		m_itemJumpCountdown = countdown < 0 ? 0 : countdown;
+		float radius = m_savedBodyRadius * (float)(kItemObjExpandFrames - m_itemJumpCountdown);
+		m_bodyEllipsoidRadius = radius / kItemObjExpandFrames;
+	}
+
+	if (m_worldParamA == 0xA) {
+		int canUseTrace;
+
+		if (static_cast<int>(Game.m_gameWork.m_gameInitFlag) != 0 &&
+		    CFlat.m_gameFlagBits.m_flagBit3 != 0 &&
+		    CFlat.m_gameFlagBits.m_flagBit2 != 0 &&
+		    m_weaponNodeFlagBits.m_prg != 0 &&
+		    CFlat.m_centerState == 0 && m_owner == 0) {
+			canUseTrace = true;
+		} else {
+			canUseTrace = false;
+		}
+
+		if (canUseTrace && CFlat.m_itemTraceParticleSlot == 0) {
+			CFlat.m_itemTraceParticleSlot = CFlat.GetFreeParticleSlot();
+			putParticleTrace(0x141, CFlat.m_itemTraceParticleSlot, this, 1.0f, 0);
+		} else if (!canUseTrace && CFlat.m_itemTraceParticleSlot != 0) {
+			CFlat.EndParticleSlot(CFlat.m_itemTraceParticleSlot, 0);
+			CFlat.m_itemTraceParticleSlot = 0;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012529C
+ * PAL Size: 556b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onHitParticle(int effectIndex, int, int, int, Vec*, PPPIFPARAM* hitParam)
+{
+	int worldParamA = m_worldParamA;
+	SItemFlatRow* particleRows = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+	int particleAttr = particleRows[hitParam->m_particleIndex].m_attribute;
+
+	if (worldParamA == 0xD || worldParamA == 0xE) {
+		if (((particleAttr == 0 || particleAttr == 4) && worldParamA == 0xD) ||
+		    (particleAttr == 1 && worldParamA == 0xE)) {
+			int particleNo;
+			int classControl;
+
+			switch (particleAttr) {
+			case 1:
+				particleNo = 0x20;
+				classControl = 0x491;
+				break;
+			case 0:
+				particleNo = 0x1F;
+				classControl = 0x492;
+				break;
+			case 4:
+				particleNo = 0x2F;
+				classControl = 0x493;
+				break;
+			}
+
+			CFlat.EndParticleSlot(m_particleSlot, 0);
+			CFlat.ResetParticleWork(particleNo | 0x100, m_particleSlot);
+			CFlat.SetParticleWorkPos(m_worldPosition, 0.0f);
+			CFlat.SetParticleWorkCol(9, 0, 1.0f);
+			CFlat.SetParticleWorkParam(classControl, this);
+			CFlat.PutParticleWork();
+			m_bgColMask &= 0xFFF7FFFF;
+			addSubStat();
+		}
+	} else if ((worldParamA == 0xCB && m_lastStateId == 0x24) || m_lastStateId == 0x25) {
+		if ((static_cast<unsigned int>(particleAttr - 0x66) <= 1U) || (particleAttr == 0x65)) {
+			int classId = hitParam->m_classId;
+			CGObject* classObj = CFlat.IntToClass(classId);
+
+			unsigned short cid = classObj->GetCID();
+
+			if ((cid & 0x6D) == 0x6D && m_owner == classObj) {
+				changeStat(0x26, 0, 0);
+			}
+		}
+	} else {
+		return;
+	}
+
+	CFlat.IgnoreParticle(effectIndex, this);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124FE0
+ * PAL Size: 700b
+ * EN Address: 0x80124310
+ * EN Size: 700b
+ * JP Address: 0x80120E8C
+ * JP Size: 700b
+ */
+void CGItemObj::loadModel()
+{
+	int modelNo = -1;
+	int modelVariant = 0;
+	int modelFlag = 0;
+	unsigned long animFlags = (unsigned long)-1;
+	char* standAnim = const_cast<char*>("stand");
+	int useParticleTable = 1;
+	int itemType = m_worldParamA;
+
+	switch (itemType) {
+	case 0xA:
+		modelNo = 8;
+		useParticleTable = 0;
+		break;
+	case 0xC:
+		modelNo = 0x27;
+		useParticleTable = 0;
+		break;
+	case 0xD:
+		modelNo = 0x33;
+		useParticleTable = 0;
+		break;
+	case 0xE:
+		modelNo = 0x33;
+		modelVariant = 1;
+		useParticleTable = 0;
+		break;
+	case 0x12:
+	case 0x13:
+	case 0x14:
+	case 0x15:
+	case 0x16:
+	case 0x17:
+	case 0x1F:
+	case 0x20:
+	case 0x21:
+	case 0x24: {
+		const SItemFlatRow* itemRows = reinterpret_cast<SItemFlatRow*>(Game.m_itemTable);
+		int itemEntry = itemRows[m_worldParamB].m_model;
+
+		m_ownerSlot = 1;
+		modelNo = itemEntry & 0xFFF;
+		modelVariant = itemEntry >> 0xC;
+		m_stateFlags0Bits.unk4 = 1;
+		m_lifeTimer = kItemObjReleaseLifetime;
+		animFlags = 0x12;
+		modelFlag = 1;
+		break;
+	}
+	case 0xCB:
+	default:
+		break;
+	}
+
+	if (modelNo >= 0) {
+		LoadModel(3, modelNo, modelVariant, modelFlag);
+		LoadAnim(standAnim, 0, 0, 3, animFlags);
+		SetAnimSlot(0, 0);
+		PlayAnim(0, 1, 0, -1, -1, 0);
+	}
+
+	if (m_worldParamA == 0x12) {
+		DispCharaParts(0);
+		m_stateFlags0Bits.unk3 = 1;
+	}
+
+	if (useParticleTable != 0) {
+		for (int i = 0; i < 3; i++) {
+			if (i != 0 || m_createFlags != 1) {
+				const SItemFlatRow* itemRow = &reinterpret_cast<SItemFlatRow*>(Game.m_itemTable)[m_worldParamB];
+				int particleNo = itemRow->m_particles[i];
+
+				if (particleNo != 0xFFFF) {
+					float particleScale = 0.01f * static_cast<float>(itemRow->m_fineValue) + 1.0e-7f;
+					putParticle(particleNo | 0x100, m_particleSlot, this, particleScale, 0);
+				}
+			}
+		}
+	}
+
+	if (m_worldParamA == 0xCB) {
+		m_moveTimer = 0.1f - Math.RandF(0.05f);
+		m_weaponNodeFlagBits.m_unk04 = 0;
+	}
+
+	m_flagBits.bits.unk0 = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124fac
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::onNewFinished()
+{
+	m_savedBodyRadius = m_bodyEllipsoidRadius;
+	m_createFlags = static_cast<u16>((g_tempFlag >> 3) & 1);
+	loadModel();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124e04
+ * PAL Size: 424b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::DrawOmoideName(CFont* font)
+{
+#if TARGET_PC
+	// the split camera (port/p5/camera.h): the name over the capsule where the local view L shows it
+	// (boundCheck's m_projection is S's clip position, simulated state: corrected here, in the draw, only)
+	float portClip[4] = {m_projection.y, m_projection.z, m_projection.w, m_screenDepth};
+	port_cam_fix_clip(1, portClip);
+	const float portW = portClip[3];
+	// shown when S's on-screen test passed, as on every peer: the font's draw writes the game's memory (its
+	// TLUT and state), so a name only L would show is not drawn; where it is drawn, L places it
+	const int portShown = m_weaponNodeFlagBits.m_unk20 != 0;
+	if (portShown) {
+#else
+	if (m_weaponNodeFlagBits.m_unk20 != 0) {
+#endif /* TARGET_PC */
+		CCharaPcs::CHandle* charaHandle = m_charaModelHandle;
+		bool hasModel = false;
+		if (charaHandle != 0 && charaHandle->m_model != 0) {
+			hasModel = true;
+		}
+
+#if TARGET_PC
+		if (hasModel && m_worldParamA == 0xCB && 0.0f < portW &&
+		    0.0f != m_currentAlpha) {
+			font->SetTlut(7);
+
+			font->SetColor(CColor(0xFF, 0xFF, 0xFF, 255.0f * m_currentAlpha));
+
+			char* name = Game.GetNPCName(m_memoryCapsuleNameIndex);
+			float width = font->GetWidth(name);
+			port_cam_note_2d(1, &m_worldPosition.x, portClip[0] / portW, portClip[1] / portW);
+			float depthScale = 1.0f / (portW - 10.0f);
+			float posY = 224.0f - 224.0f * portClip[1] * depthScale;
+			float posZ = portClip[2] * depthScale;
+			float posX = 320.0f * portClip[0] * depthScale + 320.0f - 0.5f * width;
+#else
+		if (hasModel && m_worldParamA == 0xCB && 0.0f < m_screenDepth &&
+		    0.0f != m_currentAlpha) {
+			font->SetTlut(7);
+
+			font->SetColor(CColor(0xFF, 0xFF, 0xFF, 255.0f * m_currentAlpha));
+
+			char* name = Game.GetNPCName(m_memoryCapsuleNameIndex);
+			float width = font->GetWidth(name);
+			float depthScale = 1.0f / (m_screenDepth - 10.0f);
+			float posY = 224.0f - 224.0f * m_projection.z * depthScale;
+			float posZ = m_projection.w * depthScale;
+			float posX = 320.0f * m_projection.y * depthScale + 320.0f - 0.5f * width;
+#endif /* TARGET_PC */
+
+			font->SetPosX(posX);
+			font->SetPosY(posY - 11.0f);
+			font->SetPosZ(posZ);
+			font->Draw(name);
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124cb8
+ * PAL Size: 332b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::ItemJump(int state, float jump)
+{
+	for (CGItemObj* itemObj = CFlat.FindGItemObjFirst(); itemObj != 0;
+	     itemObj = CFlat.FindGItemObjNext(itemObj)) {
+		CGObject* object = itemObj;
+
+		if ((object->m_objectFlags & 0x10) == 0) {
+			Vec bottom = object->m_worldPosition;
+			bottom.y += 10.0f;
+			Vec move;
+
+			move.x = 0.0f;
+			move.z = 0.0f;
+			move.y = -2000.0f;
+			unsigned int mapMask = object->m_bgHitMask;
+			CMapCylinder cylinder;
+			cylinder.m_bottom.x = bottom.x;
+			cylinder.m_bottom.y = bottom.y;
+			cylinder.m_bottom.z = bottom.z;
+			cylinder.m_axis.x = 0.0f;
+			cylinder.m_axis.y = -2000.0f;
+			cylinder.m_axis.z = 0.0f;
+			cylinder.m_radius = 0.0f;
+
+			if (g_MapMng.CheckHitCylinderNear(&cylinder, &move, mapMask) != 0 &&
+			    g_hit_lpface_min->m_groupIndex == state) {
+				object->m_groundHitOffset.y += jump;
+			}
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124c2c
+ * PAL Size: 140b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::DeleteAllFieldItem()
+{
+	for (CGItemObj* itemObj = CFlat.FindGItemObjFirst(); itemObj != 0;
+	     itemObj = CFlat.FindGItemObjNext(itemObj)) {
+		if (itemObj->m_owner == 0 &&
+		    itemObj->m_stateFlags0Bits.unk4 != 0) {
+			itemObj->CFlatRuntime::CObject::m_flagBits.m_deleteFlag = 1;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80124b88
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGItemObj::DispAllFieldItem(int show)
+{
+	for (CGItemObj* itemObj = CFlat.FindGItemObjFirst(); itemObj != 0;
+	     itemObj = CFlat.FindGItemObjNext(itemObj)) {
+		if (itemObj->m_owner == 0 &&
+		    itemObj->m_stateFlags0Bits.unk4 != 0) {
+			if (show != 0) {
+				itemObj->m_displayFlags &= 0xffbfffff;
+			} else {
+				itemObj->m_displayFlags |= 0x400000;
+			}
+		}
+	}
+}
+

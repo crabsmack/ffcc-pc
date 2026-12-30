@@ -1,0 +1,268 @@
+ffcc-pc patch 0019: an observer that reaches the authority after the seats' START is answered; the episode wire read while a host waits
+
+Why: the authority sends START once, when every seat is READY; a seat whose START was lost is answered again
+from its READY, but that answer is for seats only (an observer's wire slot is at or past slot_count). An
+observer that reached the hub after the seats' START therefore never left READY: measured in ffcc-pc's
+at 63a9d18 (4 players + 1 spectator, the 60 ms cell, a records gate beside it): the spectator's first datagram
+came after the host's "session running", it sent READY for 250 s and confirmed no tick, and its
+episode-control queue overflowed (45,760 rb_* datagrams dropped). The same queues fill on players too
+wherever a host pumps the session without polling: every 6-8 seat session of ffcc-pc's net_tests --seats
+dropped RB_SYNC datagrams in its lockstep holds (an 8-seat host about 2,000).
+
+What:
+- an observer's READY at the authority, once START went out, is answered with START while the match has run
+  no tick (sim 0: an observer admits a tick only on every seat's wire row and is never sent the rows of ticks
+  before it came); later it is refused, said once. rnet_session_observers_seen / _started / _late give the
+  authority's host the observers' wire slots (bit masks), so a host that expects spectators waits for them;
+- rnet_session_set_observer_receivers: the observers seen are receivers of the authority's SRAM transfer (the
+  card): their ACKs are awaited and their lost chunks sent again (a transfer's other recovery path that left
+  observers out: an observer that lost a chunk of the card never had it again); off by default;
+- RNET_RB_CTRL_QUEUE 32 -> 512: the one stretch the host may leave the episode wire undrained is an incremental
+  replay (read when it ends, as the INLINE loop reads it): up to the 64-row seal span while up to 7 peers send
+  (measured with 32: a 4-seat seat refused 3 RB_SYNC in one replay, R10 with the injector);
+  RNET_RB_CTRL_QUEUE_CAP=N (1..512) lowers it at run time, the control that reproduces the old size;
+- rnet_rb_driver_pump_wire: the episode wire a stalled poll_admit reads (rb_drain_wire, the lost commits
+  asked for), for a host that pumps the session without polling; nothing is admitted.
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -337,6 +337,11 @@
+  */
+ void rnet_rb_driver_end(RNetRbDriver *d);
+ void rnet_rb_driver_end_pump(RNetRbDriver *d);
++/* ffcc-pc patch 0019: a host that pumps the session without polling (a wait of its own before the match's first
++ * tick, a lockstep hold with no episode open) calls this at each pump: the episode wire is read as a stalled
++ * poll_admit reads it (nothing admitted), so the session's episode-control queues never fill behind the host's
++ * back. A no-op until the driver has started, while the session isn't running, and during a replay. */
++void rnet_rb_driver_pump_wire(RNetRbDriver *d);
+ int rnet_rb_driver_peer_ended(const RNetRbDriver *d, int slot, uint32_t *last);
+ int rnet_rb_driver_peer_committed(const RNetRbDriver *d, int slot, uint32_t *tick);
+ void rnet_rb_driver_end_stats(const RNetRbDriver *d, uint32_t *answered, uint32_t *asked, uint32_t *ignored);
+--- a/include/recomp_net/session.h
++++ b/include/recomp_net/session.h
+@@ -551,6 +551,17 @@
+  * (each refusal is also logged). Non-zero means the host let rb_* messages
+  * pile up between drains -- a long inline replay is the usual cause. */
+ rnet_u32 rnet_session_rb_ctrl_dropped(const RNetSession *s);
++/* ffcc-pc patch 0019 (the authority): the observers' wire slots, as bit masks, it answered with START after the
++ * seats' START (an observer that reached the hub late, at sim 0), and those that came after the match's first
++ * tick (not started: an observer follows from tick 0). */
++rnet_u32 rnet_session_observers_started(const RNetSession *s);
++rnet_u32 rnet_session_observers_late(const RNetSession *s);
++/* ... and every observer that has sent it READY (before START or after): a host that expects N spectators
++ * waits for N of these before its match's first tick. */
++rnet_u32 rnet_session_observers_seen(const RNetSession *s);
++/* ... and, on, the observers seen are receivers of the authority's SRAM transfers (the card): their ACKs are awaited
++ * and what they lost is sent again (off by default: a host that doesn't expect spectators never waits on one). */
++void rnet_session_set_observer_receivers(RNetSession *s, int on);
+ 
+ int rnet_session_send_rb_resolved(RNetSession *s, rnet_u32 resolved_through);
+ int rnet_session_take_rb_resolved(RNetSession *s, rnet_u32 *resolved_through);
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -5089,6 +5089,21 @@
+     rb_end_send(d);
+ }
+ 
++/* ffcc-pc patch 0019: the wire a stalled poll_admit reads, for a host that waits without polling (rb_driver.h).
++ * Measured before (ffcc-pc): every 6-8 seat session dropped RB_SYNC datagrams in its lockstep holds (an 8-seat
++ * host 2,000+), and a spectator held at its card barrier dropped 45,760. */
++void rnet_rb_driver_pump_wire(RNetRbDriver *d)
++{
++    RNetSession *s;
++    if (!d || !d->started || d->rollfwd || d->stage == kRbReplaying || d->ending)
++        return;
++    s = rb_session(d);
++    if (!s || !rnet_session_is_running(s))
++        return;
++    rb_drain_wire(d);
++    rb_request_missing_frame_commits(d);
++}
++
+ void rnet_rb_driver_end_pump(RNetRbDriver *d)
+ {
+     RNetSession *s;
+--- a/src/session/rnet_session.c
++++ b/src/session/rnet_session.c
+@@ -245,8 +245,14 @@
+     /* Peer RB episode control queues (small FIFOs). 32, not 8: with more than
+      * two seats every peer's IDENT, COMMIT, QUIESCE and BEGIN land in the same
+      * queue between two drains, and a hub relays them in bursts. A full queue
+-     * refuses (and logs) rather than overwriting. */
+-#define RNET_RB_CTRL_QUEUE 32
++     * refuses (and logs) rather than overwriting.
++     * ffcc-pc patch 0019: 512, not 32. The one stretch the host may not drain
++     * is an incremental replay (the wire is read when it finishes, as the
++     * INLINE loop reads it): up to the 64-row seal span, one tick per host
++     * iteration, while up to 7 peers send; measured with 32, a 4-seat seat
++     * refused 3 RB_SYNC in one replay (ffcc-pc R10, injector on). Every
++     * other wait drains (rnet_rb_driver_pump_wire). */
++#define RNET_RB_CTRL_QUEUE 512
+     struct {
+         rnet_u32 epoch_id, mismatch_tick, load_tick, target_tick;
+         rnet_u8 corrected_slot, initiator, flags;
+@@ -284,6 +290,13 @@
+      * used to vanish without a trace; a dropped BEGIN or POST then surfaced
+      * seconds later as a watchdog abort that named the wrong cause. */
+     rnet_u32 rb_ctrl_dropped;
++    /* ffcc-pc patch 0019: the observers (wire slots at or past slot_count) the
++     * authority answered with START, and those that came too late to follow */
++    rnet_u32 observers_started;
++    rnet_u32 observers_late;
++    rnet_u32 observers_seen;   /* every observer that sent READY to the authority */
++    int observer_receivers;    /* the authority's state transfers expect the observers seen too */
++    int rb_ctrl_cap;           /* the episode-control queues' capacity (RNET_RB_CTRL_QUEUE, or the env's lower) */
+ 
+     /* Mod-set handshake. Latest-only by design: see the header. The ACK is
+      * latest-only PER SEAT: with more than two seats every guest answers the
+@@ -384,7 +397,7 @@
+                 "recomp_net: %s dropped -- episode-control queue full "
+                 "(%d entries, %u dropped this session); the host is not "
+                 "draining rb_* messages between pumps\n",
+-                what, RNET_RB_CTRL_QUEUE, (unsigned)s->rb_ctrl_dropped);
++                what, s->rb_ctrl_cap, (unsigned)s->rb_ctrl_dropped);
+     }
+ }
+ static void send_input_bundle(RNetSession *s);
+@@ -664,6 +677,43 @@
+                 send_raw(s, sbuf, slen);
+             }
+         }
++        /* ffcc-pc patch 0019: an observer's READY. The authority sends START
++         * once, when every seat is READY, to the addresses it knows then; an
++         * observer that reached the hub after that (a spectator's process slow
++         * to start: in an ffcc-pc test the spectator's first datagram
++         * after the host's "session running", then 250 s of READY and nothing
++         * else) was never answered (the seats' lost-START answer above is
++         * seats only) and never left READY. It is answered too, while the match
++         * has run no tick (sim 0): an observer admits a tick only on every
++         * seat's wire row and cannot be sent the rows of ticks before it came
++         * (no history replay), so after tick 0 it is refused, said once. */
++        else if (pkt->local_slot < RNET_MAX_SLOTS && s->is_sim_authority)
++        {
++            const rnet_u32 bit = 1u << pkt->local_slot;
++            s->observers_seen |= bit;
++            if (!s->start_sent || s->phase != RNET_PHASE_RUNNING)
++            {
++                /* START has not gone out: the seats' START reaches it */
++            }
++            else if (s->sim_tick == 0)
++            {
++                rnet_u8 sbuf[RNET_MAX_PACKET];
++                int slen = rnet_proto_encode_start(sbuf, sizeof(sbuf), s->cfg.protocol_magic,
++                                                   s->cfg.session_id, 0);
++                send_raw(s, sbuf, slen);
++                if (!(s->observers_started & bit))
++                    fprintf(stderr, "recomp-net: observer at wire slot %u started after the seats (START answered at sim 0)\n",
++                            (unsigned)pkt->local_slot);
++                s->observers_started |= bit;
++            }
++            else if (!(s->observers_late & bit))
++            {
++                s->observers_late |= bit;
++                fprintf(stderr, "recomp-net: observer at wire slot %u came at sim %u, after the match's first tick: "
++                                "not started (an observer follows from tick 0)\n",
++                        (unsigned)pkt->local_slot, (unsigned)s->sim_tick);
++            }
++        }
+         break;
+     case RNET_PKT_START:
+         if (s->phase != RNET_PHASE_RUNNING)
+@@ -854,7 +904,7 @@
+             break;
+         }
+         if (pkt->local_slot != s->wire_slot &&
+-            s->rb_sync_count < RNET_RB_CTRL_QUEUE)
++            s->rb_sync_count < s->rb_ctrl_cap)
+         {
+             s->rb_sync_q[s->rb_sync_head].epoch_id = pkt->rb_epoch_id;
+             s->rb_sync_q[s->rb_sync_head].mismatch_tick = pkt->rb_mismatch_tick;
+@@ -874,7 +924,7 @@
+         break;
+     case RNET_PKT_RB_SEAL_ROWS:
+         if (pkt->local_slot != s->wire_slot &&
+-            s->rb_seal_count < RNET_RB_CTRL_QUEUE)
++            s->rb_seal_count < s->rb_ctrl_cap)
+         {
+             s->rb_seal_q[s->rb_seal_head].epoch_id = pkt->rb_epoch_id;
+             s->rb_seal_q[s->rb_seal_head].mismatch_tick = pkt->rb_mismatch_tick;
+@@ -906,7 +956,7 @@
+             break;
+         }
+         if (pkt->local_slot != s->wire_slot &&
+-            s->rb_base_count < RNET_RB_CTRL_QUEUE)
++            s->rb_base_count < s->rb_ctrl_cap)
+         {
+             s->rb_base_q[s->rb_base_head].epoch_id = pkt->rb_epoch_id;
+             s->rb_base_q[s->rb_base_head].load_tick = pkt->rb_load_tick;
+@@ -929,7 +979,7 @@
+             break;
+         }
+         if (pkt->local_slot != s->wire_slot &&
+-            s->rb_post_count < RNET_RB_CTRL_QUEUE)
++            s->rb_post_count < s->rb_ctrl_cap)
+         {
+             s->rb_post_q[s->rb_post_head].epoch_id = pkt->rb_epoch_id;
+             s->rb_post_q[s->rb_post_head].target_tick = pkt->rb_target_tick;
+@@ -969,7 +1019,7 @@
+         break;
+     case RNET_PKT_RB_RESOLVED:
+         if (pkt->local_slot != s->wire_slot &&
+-            s->rb_resolved_count < RNET_RB_CTRL_QUEUE)
++            s->rb_resolved_count < s->rb_ctrl_cap)
+         {
+             s->rb_resolved_q[s->rb_resolved_head] = pkt->rb_resolved_through;
+             s->rb_resolved_head = (s->rb_resolved_head + 1) % RNET_RB_CTRL_QUEUE;
+@@ -1141,6 +1191,12 @@
+         {
+             mask |= 1u << slot;
+         }
++    }
++    /* ffcc-pc patch 0019: an observer the host expects is a receiver of its SRAM transfer (the card), so a chunk it
++     * lost is sent again (an observer's ACK counts only for its own bit: each expected receiver is acked apart) */
++    if (s->observer_receivers && s->is_sim_authority && op == RNET_STATE_OP_SRAM)
++    {
++        mask |= s->observers_seen;
+     }
+     return mask;
+ }
+@@ -2457,6 +2513,14 @@
+     s->is_sim_authority = (!s->is_observer && cfg->local_slot == 0) ? 1 : 0;
+     s->rb_peer_slot = -1;
+     s->rb_last_from = -1;
++    /* ffcc-pc patch 0019: the episode-control queues' capacity; RNET_RB_CTRL_QUEUE_CAP=N (1..512) lowers it, the
++     * control that reproduces the old size (32) */
++    s->rb_ctrl_cap = RNET_RB_CTRL_QUEUE;
++    {
++        const char *cap = getenv("RNET_RB_CTRL_QUEUE_CAP");
++        if (cap != NULL && atoi(cap) >= 1 && atoi(cap) <= RNET_RB_CTRL_QUEUE)
++            s->rb_ctrl_cap = atoi(cap);
++    }
+     s->state_taken = -1;
+     s->session_start_ms = rnet_os_monotonic_ms();
+     s->last_peer_rx_ms = 0;
+@@ -4732,6 +4796,25 @@
+     return (s != NULL) ? s->rb_ctrl_dropped : 0u;
+ }
+ 
++/* ffcc-pc patch 0019 */
++rnet_u32 rnet_session_observers_started(const RNetSession *s)
++{
++    return (s != NULL) ? s->observers_started : 0u;
++}
++rnet_u32 rnet_session_observers_late(const RNetSession *s)
++{
++    return (s != NULL) ? s->observers_late : 0u;
++}
++rnet_u32 rnet_session_observers_seen(const RNetSession *s)
++{
++    return (s != NULL) ? s->observers_seen : 0u;
++}
++void rnet_session_set_observer_receivers(RNetSession *s, int on)
++{
++    if (s != NULL)
++        s->observer_receivers = on ? 1 : 0;
++}
++
+ int rnet_session_send_sio_multi_xfer(RNetSession *s, rnet_u8 unit_id, rnet_u32 seq,
+                                      rnet_u16 send, rnet_u16 confirm_pad)
+ {

@@ -1,0 +1,136 @@
+ffcc-pc patch 0016: the start gates' bounds start from the peers' progress
+
+Why: the driver's two start gates bound a wait on a peer with 4 s of wall time from this seat's own
+poll: the mod-set handshake (RB_MODSET_TIMEOUT_MS: the match is REFUSED, the player sees "the match
+was refused") and the boot digest (RB_BOOT_DIGEST_TIMEOUT_MS: the match starts UNVERIFIED). Both
+measure how much later another seat gets somewhere, which a loaded machine stretches though nothing
+is wrong: ffcc-pc measured the first poll to tick 0 at 33-75 ms on a quiet
+machine and up to 2,329 ms of the 4,000 (4 seats) under a middle synthetic load; a seat 6 s late to
+its first poll was refused as mod_set_not_agreed, one 6 s slow in its tick 0 timed the boot digest out.
+
+What: each bound starts once the seats it waits on can answer: the mod set once each (a guest: the
+host) has polled (its input tip for sim 0 is in, sealed at the top of its first poll), the boot digest
+once every missing seat has passed its tick 0 (its tip for sim 1 is in: tick 0's FRAME_COMMIT was sent
+first). Before that the gate holds without a bound and says so once; a peer that is gone is the
+host's to end (ffcc-pc's silence rule, FFCC_NET_WAIT_S). The bounds still catch what they were written
+for: a peer that cannot answer the mod set, a commit lost on the way. Env (RNET_RB_ or the alias
+prefix): START_GATES_PROGRESS=0 restores upstream (the control).
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -226,6 +226,11 @@ struct RNetRbDriver {
+     uint32_t boot_dig_peer_mask;        /* seats whose tick-0 digest is in */
+     uint8_t  boot_dig_settled;
+     uint8_t  boot_dig_waiting_logged;
++    /* ffcc-pc patch 0016: the start gates' bounds start from the peers' progress
++     * (START_GATES_PROGRESS, default 1; 0 = upstream) */
++    int      start_gates_progress;
++    uint8_t  boot_dig_slow_logged;
++    uint8_t  modset_unheard_logged;
+     /* The match was REFUSED (boot digest, mod set): a stable code the host can
+      * show a player, NULL = not refused. Latched until the next start. From
+      * the refusal on, Live admits nothing -- see rb_refuse. */
+@@ -1171,6 +1176,46 @@ static void rb_log_peer_identity(RNetRbDriver *d, int seat)
+                   "message, which is itself a likely cause.\n", seat);
+ }
+ 
++/*
++ * ffcc-pc patch 0016: the start gates wait on the peers' progress, not on wall
++ * time alone. A peer seals its tip for sim S at the top of its poll for S,
++ * before any gate (prepare_local_tip), and it is re-sent with every input
++ * bundle: its tip for sim 0 in says it has polled at all (it can answer the
++ * mod set), its tip for sim 1 says it finished tick 0 and sent that tick's
++ * FRAME_COMMIT. The bounds (4 s each) then start from that point, so they
++ * still catch what they were written for -- a peer that cannot answer, a
++ * commit lost on the way -- and no longer a peer a loaded machine held
++ * between its card and its first poll, or in its tick 0. A peer that is gone
++ * is the host's to end (its silence rule). START_GATES_PROGRESS=0 (RNET_RB_
++ * or the alias prefix) restores upstream: the clocks start at our own poll.
++ */
++static uint32_t rb_seats_reached_mask(RNetRbDriver *d, uint32_t mask, uint32_t sim)
++{
++    RNetSession *s = rb_session(d);
++    uint32_t got = 0u, wire;
++    int i;
++    if (!s)
++        return mask;
++    /* the session's own wire for the tip sealed at the poll for `sim`
++     * (rnet_session_prepare_local_tip: sim + the committed delay; the wires
++     * below it were primed at the session's start) */
++    wire = rnet_wire_tick_from_sim(sim, rnet_session_committed_delay(s));
++    for (i = 0; i < RB_MAX_SLOTS; ++i) {
++        RNetInputSample smp;
++        if (!(mask & (1u << i)))
++            continue;
++        memset(&smp, 0, sizeof(smp));
++        if (rnet_session_peek_remote_input(s, i, wire, &smp) && smp.valid)
++            got |= 1u << i;
++    }
++    return got;
++}
++
++static int rb_seats_reached(RNetRbDriver *d, uint32_t mask, uint32_t sim)
++{
++    return rb_seats_reached_mask(d, mask, sim) == mask;
++}
++
+ static int rb_boot_digest_gate(RNetRbDriver *d)
+ {
+     uint32_t local = 0u;
+@@ -1216,6 +1261,20 @@ static int rb_boot_digest_gate(RNetRbDriver *d)
+     missing = expect & ~d->boot_dig_peer_mask;
+     if (missing) {
+         now = rb_now(d);
++        /* ffcc-pc patch 0016: the bound runs only once a missing seat is known
++         * past its tick 0 (its tip for sim 1 is in: it sent tick 0's commit
++         * before sealing that tip), so it bounds a commit lost on the way, not
++         * a seat still running tick 0 on a loaded machine. */
++        if (d->start_gates_progress && !rb_seats_reached(d, missing, 1u)) {
++            if (!d->boot_dig_slow_logged) {
++                d->boot_dig_slow_logged = 1u;
++                rb_log(d, "RB boot digest wait: seats %x still in their tick 0 -- "
++                          "no bound until they pass it (ffcc-pc patch 0016)\n",
++                       (unsigned)(missing & ~rb_seats_reached_mask(d, missing, 1u)));
++            }
++            d->boot_dig_hold_since_ms = 0u;
++            return 1;
++        }
+         if (d->boot_dig_hold_since_ms == 0u)
+             d->boot_dig_hold_since_ms = now;
+         if (!d->boot_dig_waiting_logged) {
+@@ -1427,6 +1486,24 @@ static void rb_modset_pump(RNetRbDriver *d)
+         return;
+     }
+ 
++    /* ffcc-pc patch 0016: the bound starts once every seat we wait on has
++     * polled (its tip for sim 0 is in): the host waits on the seats that have
++     * not confirmed, a guest on the host. Before that the peer cannot answer
++     * yet (its card write, a loaded disk), which is not "never". */
++    if (d->start_gates_progress) {
++        uint32_t wait = host ? (rb_expect_mask(d) & ~d->modset_ack_mask) : (rb_expect_mask(d) & 1u);
++        uint32_t heard = rb_seats_reached_mask(d, wait, 0u);
++        if (heard != wait) {
++            if (!d->modset_unheard_logged) {
++                d->modset_unheard_logged = 1u;
++                rb_log(d, "RB mod set wait: seats %x have not polled yet -- no bound until "
++                          "they do (ffcc-pc patch 0016)\n", (unsigned)(wait & ~heard));
++            }
++            d->modset_since_ms = rb_now(d);
++            return;
++        }
++    }
++
+     if ((uint32_t)(rb_now(d) - d->modset_since_ms) > RB_MODSET_TIMEOUT_MS)
+     {
+         char why[160];
+@@ -1745,6 +1822,11 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+     if (!d->boot_commit_request)
+         rb_log_raw(d, "rbe: BOOT_COMMIT_REQUEST=0 -- two seats never ask for a lost commit "
+                       "(upstream; validation only)\n");
++    /* ffcc-pc patch 0016 (see rb_seats_reached_mask) */
++    d->start_gates_progress = rb_env_int(d, "START_GATES_PROGRESS", 1, 0, 1);
++    if (!d->start_gates_progress)
++        rb_log_raw(d, "rbe: START_GATES_PROGRESS=0 -- the boot digest and mod set bounds start at our "
++                      "own poll (upstream; validation only)\n");
+     d->force_mod_mismatch = rb_env_int(d, "FORCE_MOD_MISMATCH", 0, 0, 1);
+     {
+         const char *v = rb_env_str(d, "FORCE_MODSET", NULL, 0);

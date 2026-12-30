@@ -1,0 +1,59 @@
+#include "ffcc/pppSRandUpFV.h"
+#include "global.h"
+#include "ffcc/partMng.h"
+#include "ffcc/math.h"
+#include "dolphin/types.h"
+#include "ffcc/pppColor.h"
+#include "ffcc/ppp_linkage.h"
+#include "ffcc/ppp_default_buffer.h"
+
+static inline float randf(unsigned char flag)
+{
+    float value = Math.RandF();
+    if (flag != 0) {
+        float random = Math.RandF();
+        value = (value + random) / 2.0f;
+    }
+    return value;
+}
+
+static inline float randfloat(float value, float scale)
+{
+    return value * scale;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800643a4
+ * PAL Size: 428b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSRandUpFV(_pppPObject* basePtr, SRandUpFVParams* in, _pppCtrlTable* ctrl)
+{
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    s32 currentIndex = basePtr->m_graphId;
+    f32* randVec;
+    if (currentIndex == 0) {
+        randVec = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+        randVec[0] = randf(in->useNormalDistribution);
+        randVec[1] = randf(in->useNormalDistribution);
+        randVec[2] = randf(in->useNormalDistribution);
+    } else {
+        if (in->targetId != currentIndex) {
+            return;
+        }
+        randVec = (f32*)(basePtr->m_workArea + ctrl->m_serializedDataOffsets[0]);
+    }
+
+    f32* target = (in->sourceOffset == -1) ? (f32*)gPppDefaultValueBuffer : (f32*)(basePtr->m_workArea + in->sourceOffset);
+
+    target[0] += randfloat(in->blend[0], randVec[0]);
+    target[1] += randfloat(in->blend[1], randVec[1]);
+    target[2] += randfloat(in->blend[2], randVec[2]);
+}

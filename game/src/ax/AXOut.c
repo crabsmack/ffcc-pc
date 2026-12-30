@@ -1,0 +1,263 @@
+#include <dolphin.h>
+#include <dolphin/dsp.h>
+#include <dolphin/ax.h>
+
+#include "dolphin/ax/__ax.h"
+
+static s16 __AXOutBuffer[2][320] ATTRIBUTE_ALIGN(32);
+static s32 __AXOutSBuffer[160] ATTRIBUTE_ALIGN(32);
+static DSPTaskInfo __AXDSPTask;
+static u16 __AXDramImage[8192];
+AXPROFILE __AXLocalProfile;
+
+volatile static u32 __AXOutFrame;
+volatile static u32 __AXOutDspReady;
+volatile static OSTime __AXOsTime;
+static void (*__AXUserFrameCallback)();
+volatile static int __AXDSPInitFlag;
+static int __AXDSPDoneFlag;
+
+static volatile u32 __AXDebugSteppingMode;
+static OSThreadQueue __AXOutThreadQueue;
+
+// prototypes
+static void __AXDSPInitCallback(void* task);
+static void __AXDSPResumeCallback(void* task);
+static void __AXDSPDoneCallback(void* task);
+
+/*
+ * --INFO--
+ * PAL Address: 0x801926B4
+ * PAL Size: 392b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void __AXOutNewFrame(u32 lessDspCycles) {
+    u32 cl;
+    AXPROFILE* profile;
+    u8* src;
+    u8* dest;
+    u32 i;
+
+    __AXLocalProfile.axFrameStart = OSGetTime();
+    __AXSyncPBs(lessDspCycles);
+    __AXPrintStudio();
+#if TARGET_PC
+    // the mail hands the DSP last frame's command list; the host DSP runs it here, to the end,
+    // and answers as the ucode does when it finishes (the resume callback: DSP ready)
+    (void)cl;
+    port_ax_dsp_frame(__AXGetHostCommandList());
+    __AXDSPResumeCallback(&__AXDSPTask);
+#else
+    cl = __AXGetCommandListAddress();
+
+    DSPSendMailToDSP(0xBABE0180);
+    do {} while (DSPCheckMailToDSP() != 0);
+
+    DSPSendMailToDSP(cl);
+    do {} while (DSPCheckMailToDSP() != 0);
+#endif
+
+    __AXServiceCallbackStack();
+    __AXLocalProfile.auxProcessingStart = OSGetTime();
+    __AXProcessAux();
+    __AXLocalProfile.auxProcessingEnd = OSGetTime();
+    __AXLocalProfile.userCallbackStart = OSGetTime();
+
+    if (__AXUserFrameCallback) {
+        __AXUserFrameCallback();
+    }
+
+    __AXLocalProfile.userCallbackEnd = OSGetTime();
+    __AXNextFrame(__AXOutSBuffer, &__AXOutBuffer[__AXOutFrame][0]);
+    __AXOutFrame++;
+    __AXOutFrame &= 1;
+#if TARGET_PC
+    AIInitDMA((uintptr_t)&__AXOutBuffer[__AXOutFrame][0], 0x280);   // PORT-DM-OK(the AI API takes the host address as uintptr_t under TARGET_PC)
+#else
+    AIInitDMA((u32)&__AXOutBuffer[__AXOutFrame][0], 0x280);
+#endif
+
+    __AXLocalProfile.axFrameEnd = OSGetTime();
+    __AXLocalProfile.axNumVoices = __AXGetNumVoices();
+    profile = (void*)__AXGetCurrentProfile();
+
+    if (profile) {
+        i = 56;
+        dest = (u8*)profile;
+        src = (u8*)&__AXLocalProfile;
+
+        while (i != 0) {
+            *dest = *src;
+            dest++;
+            src++;
+            i--;
+        }
+    }
+}
+
+void __AXOutAiCallback(void) {
+    if (__AXOutDspReady == 0) {
+        __AXOsTime = OSGetTime();
+    }
+
+    if (__AXOutDspReady == 1) {
+        __AXOutDspReady = 0;
+        __AXOutNewFrame(0);
+    } else {
+        __AXOutDspReady = 2;
+#if !TARGET_PC
+        // unreachable on the port: the host DSP finishes inside the frame that starts it
+        DSPAssertTask(&__AXDSPTask);
+#endif
+    }
+}
+
+static void __AXDSPInitCallback(void* task) {
+    __AXDSPInitFlag = 1;
+}
+
+#if DEBUG
+void AXSetStepMode(u32 i) {
+    __AXDebugSteppingMode = i;
+}
+#endif
+
+static void __AXDSPResumeCallback(void* task) {
+#if DEBUG
+    if (__AXDebugSteppingMode != 0) {
+        __AXOutDspReady = 1;
+        return;
+    }
+#endif
+
+    if (__AXOutDspReady == 2) {
+        __AXOutDspReady = 0;
+        __AXOutNewFrame((u32)(OSGetTime() - __AXOsTime) / 4);
+        return;
+    }
+    __AXOutDspReady = 1;
+}
+
+static void __AXDSPDoneCallback(void* task) {
+    __AXDSPDoneFlag = 1;
+    OSWakeupThread(&__AXOutThreadQueue);
+}
+
+#define BUFFER_MEMSET(buffer, size)    \
+    {                                  \
+        u32* p = (u32*)&buffer;        \
+        int i;                         \
+        for (i = 0; i < size; i++) {   \
+            *p = 0;                    \
+            p++;                       \
+        }                              \
+    }
+
+void __AXOutInitDSP(void) {
+#if TARGET_PC
+    // no ucode to boot: the host DSP is ready at once (its init callback)
+    __AXDSPInitFlag = 0;
+    __AXDSPDoneFlag = 0;
+    OSInitThreadQueue(&__AXOutThreadQueue);
+    __AXDSPInitCallback(&__AXDSPTask);
+#else
+    __AXDSPTask.iram_mmem_addr = axDspSlave;
+    __AXDSPTask.iram_length = axDspSlaveLength;
+    __AXDSPTask.iram_addr = 0;
+    __AXDSPTask.dram_mmem_addr = __AXDramImage;
+    __AXDSPTask.dram_length = 0x2000;
+    __AXDSPTask.dram_addr = 0;
+    __AXDSPTask.dsp_init_vector = 0x10;
+    __AXDSPTask.dsp_resume_vector = 0x30;
+    __AXDSPTask.init_cb = __AXDSPInitCallback;
+    __AXDSPTask.res_cb = __AXDSPResumeCallback;
+    __AXDSPTask.done_cb = __AXDSPDoneCallback;
+    __AXDSPTask.req_cb = NULL;
+    __AXDSPTask.priority = 0;
+    __AXDSPInitFlag = 0;
+    __AXDSPDoneFlag = 0;
+
+    OSInitThreadQueue(&__AXOutThreadQueue);
+    if (DSPCheckInit() == 0) {
+        DSPInit();
+    }
+
+    DSPAddTask(&__AXDSPTask);
+    do {} while (__AXDSPInitFlag == 0);
+#endif /* TARGET_PC */
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80192A00
+ * PAL Size: 832b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void __AXOutInit(void) {
+#ifdef DEBUG
+    OSReport("Initializing AXOut code module\n");
+#endif
+    ASSERTLINE(404, ((u32)&__AXOutBuffer[0][0] & 0x1F) == 0);
+    ASSERTLINE(405, ((u32)&__AXOutBuffer[1][0] & 0x1F) == 0);
+    ASSERTLINE(406, ((u32)&__AXOutSBuffer[0] & 0x1F) == 0);
+
+    __AXOutFrame = 0;
+    __AXDebugSteppingMode = 0;
+
+    BUFFER_MEMSET(__AXOutBuffer, 0x140);
+    DCFlushRange(__AXOutBuffer, sizeof(__AXOutBuffer));
+
+    BUFFER_MEMSET(__AXOutSBuffer, 0xA0);
+    DCFlushRange(__AXOutSBuffer, sizeof(__AXOutSBuffer));
+
+    __AXOutInitDSP();
+    AIRegisterDMACallback(__AXOutAiCallback);
+    __AXNextFrame(__AXOutSBuffer, &__AXOutBuffer[1][0]);
+
+    __AXOutDspReady = 1;
+    __AXUserFrameCallback = NULL;
+#if TARGET_PC
+    AIInitDMA((uintptr_t)&__AXOutBuffer[__AXOutFrame][0], sizeof(__AXOutBuffer[0]));   // PORT-DM-OK(the AI API takes the host address as uintptr_t under TARGET_PC)
+#else
+    AIInitDMA((u32)&__AXOutBuffer[__AXOutFrame][0], sizeof(__AXOutBuffer[0]));
+#endif
+
+    AIStartDMA();
+}
+
+void __AXOutQuit(void) {
+    BOOL old;
+#ifdef DEBUG
+    OSReport("Shutting down AXOut code module\n");
+#endif
+    old = OSDisableInterrupts();
+    __AXUserFrameCallback = NULL;
+#if TARGET_PC
+    // the task's cancel completes at once on the host (its done callback); no sleep to wait for it
+    __AXDSPDoneCallback(&__AXDSPTask);
+#else
+    DSPCancelTask(&__AXDSPTask);
+    OSSleepThread(&__AXOutThreadQueue);
+#endif
+    AIStopDMA();
+    OSRestoreInterrupts(old);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80192D98
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void AXRegisterCallback(AXCallback callback) {
+    __AXUserFrameCallback = callback;
+}

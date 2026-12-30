@@ -1,0 +1,213 @@
+#ifndef _MATH_H
+#define _MATH_H
+
+#define M_PI 3.141592653589793
+
+#ifndef _MATH_INLINE
+#define _MATH_INLINE static inline
+#endif
+
+#if TARGET_PC
+/* MSL's float.c defines these as C `unsigned long` arrays (float.h's type): one type, C linkage */
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern unsigned long __float_nan[];
+extern unsigned long __float_huge[];
+extern unsigned long __double_huge[];
+#ifdef __cplusplus
+}
+#endif
+#else
+extern int __float_nan[];
+extern int __float_huge[];
+extern int __double_huge[];
+#endif /* TARGET_PC */
+
+#define INFINITY (*(float*)__float_huge)
+#define NAN (*(float*)__float_nan)
+#define HUGE_VAL (*(double*)__double_huge)
+
+#ifdef __MWERKS__
+extern inline double sqrt(double x)
+{
+    if (x > 0.0) {
+        double guess = __frsqrte(x); /* returns an approximation to    */
+        guess = .5 * guess * (3.0 - guess * guess * x); /* now have 8 sig bits            */
+        guess = .5 * guess * (3.0 - guess * guess * x); /* now have 16 sig bits            */
+        guess = .5 * guess * (3.0 - guess * guess * x); /* now have 32 sig bits            */
+        guess = .5 * guess * (3.0 - guess * guess * x); /* now have > 53 sig bits        */
+        return x * guess;
+    }
+    else if (x == 0)
+        return 0;
+    else if (x)
+        return NAN;
+
+    return INFINITY;
+}
+
+#ifdef VERSION_GCCJGC
+extern inline float sqrtf(float x)
+{
+    const double _half = .5;
+    const double _three = 3.0;
+    volatile float y;
+    if (x > 0.0f) {
+        double guess = __frsqrte((double)x); // returns an approximation to
+        guess = _half * guess * (_three - guess * guess * x); // now have 12 sig bits
+        guess = _half * guess * (_three - guess * guess * x); // now have 24 sig bits
+        guess = _half * guess * (_three - guess * guess * x); // now have 32 sig bits
+        y = (float)(x * guess);
+        return y;
+    }
+    return x;
+}
+#else
+inline int __fpclassifyf(float x)
+{
+    switch ((*(unsigned long*)&x) & 0x7f800000) {
+    case 0x7f800000:
+        if ((*(unsigned long*)&x) & 0x007fffff) {
+            return 1;
+        } else {
+            return 2;
+        }
+        break;
+    case 0:
+        if ((*(unsigned long*)&x) & 0x007fffff) {
+            return 5;
+        } else {
+            return 3;
+        }
+        break;
+    }
+    return 4;
+}
+
+extern inline float sqrtf(float x)
+{
+    const double _half = .5;
+    const double _three = 3.0;
+
+    if (x > 0.0f) {
+        double guess = __frsqrte((double)x); // returns an approximation to
+        guess = _half * guess * (_three - guess * guess * x); // now have 12 sig bits
+        guess = _half * guess * (_three - guess * guess * x); // now have 24 sig bits
+        guess = _half * guess * (_three - guess * guess * x); // now have 32 sig bits
+        return (float)(x * guess);
+    } else if (x < 0.0) {
+        return NAN;
+    } else if (__fpclassifyf(x) == 1) {
+        return NAN;
+    } else {
+        return x;
+    }
+}
+#endif
+#else
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+double sqrt(double x);
+float sqrtf(float x);
+
+#ifdef __cplusplus
+}
+#endif
+#if TARGET_PC
+/* MWCC inlines the branch above at every game call (frsqrte + 3 Newton steps in double);
+ * the host's sqrtf is correctly rounded and can differ near a single's rounding midpoint
+ * (inferred). The game's calls use the retail sequence on the measured estimate
+ * (port/gekko/sqrtf.h). */
+#include "../../port/gekko/sqrtf.h"
+#define sqrtf gekko_sqrtf
+#endif /* TARGET_PC */
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+double atan(double x);
+double copysign(double x, double y);
+double cos(double x);
+double floor(double x);
+double frexp(double x, int *exp);
+double ldexp(double x, int exp);
+double modf(double x, double *intpart);
+double sin(double x);
+double tan(double x);
+double acos(double x);
+double asin(double x);
+double atan2(double y, double x);
+double fmod(double x, double y);
+double log(double x);
+double pow(double x, double y);
+float tanf(float x);
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __MWERKS__
+extern inline double fabs(double x)
+{
+    return __fabs(x);
+}
+#else
+#ifdef __cplusplus
+extern "C" {
+#endif
+double fabs(double x);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
+_MATH_INLINE float fabsf(float x)
+{
+    return (float)fabs((double)x);
+}
+_MATH_INLINE float sinf(float x)
+{
+    return (float)sin((double)x);
+}
+_MATH_INLINE float cosf(float x)
+{
+    return (float)cos((double)x);
+}
+_MATH_INLINE float atan2f(float y, float x)
+{
+    return (float)atan2((double)y, (double)x);
+}
+_MATH_INLINE float atanf(float x)
+{
+    return (float)atan((double)x);
+}
+_MATH_INLINE float asinf(float x)
+{
+    return (float)asin((double)x);
+}
+_MATH_INLINE float acosf(float x)
+{
+    return (float)acos((double)x);
+}
+
+_MATH_INLINE float fmodf(float x, float m)
+{
+    return (float)fmod((double)x, (double)m);
+}
+
+_MATH_INLINE float floorf(float x)
+{
+    return floor(x);
+}
+
+_MATH_INLINE float powf(float __x, float __y)
+{
+    return pow(__x, __y);
+}
+
+#endif

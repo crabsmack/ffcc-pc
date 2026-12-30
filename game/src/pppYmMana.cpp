@@ -1,0 +1,1804 @@
+#if TARGET_PC
+#include "../../port/dm/gc_ptr.h"  // be16, swap16: GX arrays and display lists stay big-endian
+#include "../../port/dm/fp2u.h"    // GC_F2U: float -> u32 as MWCC's __cvt_fp2unsigned
+#endif /* TARGET_PC */
+#include "ffcc/pppYmMana.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gobject.h"
+#include "ffcc/linkage.h"
+#include "ffcc/materialman.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/game.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/pppPart.h"
+#include "ffcc/pppYmEnv.h"
+#include "ffcc/textureman.h"
+#include "ffcc/util.h"
+
+#include <string.h>
+#include <dolphin/os/OSCache.h>
+#include "ffcc/ppp_linkage.h"
+#if TARGET_PC
+extern "C" int port_p5_ws_2d(int mode);   // widescreen's 2D policy (port/p5/picture.h; 1 = span)
+#endif /* TARGET_PC */
+
+STATIC_ASSERT(offsetof(VYmMana, m_runtimeColor) == 0x38);
+STATIC_ASSERT(offsetof(VYmMana, m_displayListCopies) == 0x60);
+STATIC_ASSERT(offsetof(VYmMana, m_meshReflectionVec) == 0x64);
+STATIC_ASSERT(offsetof(VYmMana, m_meshColors) == 0x68);
+STATIC_ASSERT(offsetof(VYmMana, m_meshTexCoords0) == 0x6C);
+STATIC_ASSERT(offsetof(VYmMana, m_meshTexCoords1) == 0x70);
+STATIC_ASSERT(offsetof(VYmMana, m_step) == 0x74);
+STATIC_ASSERT(offsetof(VYmMana, m_captureTexObjs) == 0x78);
+STATIC_ASSERT(offsetof(VYmMana, m_envTexture1) == 0x80);
+STATIC_ASSERT(offsetof(VYmMana, m_waterMtx) == 0x88);
+STATIC_ASSERT(offsetof(VYmMana, m_reflectionMtx) == 0xB8);
+STATIC_ASSERT(offsetof(VYmMana, m_manaAlpha) == 0xE8);
+STATIC_ASSERT(offsetof(VYmMana, m_paraboloidReady) == 0xF4);
+STATIC_ASSERT(offsetof(VYmMana, m_attachedObject) == 0xF8);
+STATIC_ASSERT(offsetof(VYmMana, m_shadowColor) == 0xFC);
+STATIC_ASSERT(offsetof(VYmMana, m_baseColor) == 0x100);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_sourceTextureId2) == 0x04);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_type) == 0x1C);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_envTextureId0) == 0x24);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_envTextureId1) == 0x28);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_waterScale) == 0x2C);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_waterOffset) == 0x30);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_rippleLevel) == 0x34);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_map21Flag) == 0x38);
+STATIC_ASSERT(offsetof(pppYmManaStep, m_baseColor) == 0x3C);
+
+static void SetEnvMap(PYmMana*, VYmMana*);
+static void Mana_BeforeDrawShadowLockEnvCallback(CChara::CModel*, void*, void*, int);
+static void Chara_DrawShadowMeshDLCallback(CChara::CModel*, void*, void*, int, int, float (*)[4]);
+static void Mana_DrawMeshDLCallback(CChara::CModel*, void*, void*, int, int, float (*)[4]);
+static void Mana_BeforeDrawCallback(CChara::CModel*, void*, void*, float (*)[4], int);
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d4c7c
+ * PAL Size: 1120b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void CalcReflectionVector2(
+    Vec* reflectionVec,
+#if TARGET_PC
+    BeS16Vec* positions,   // a chara mesh's arrays: big-endian (ffcc/chara.h)
+    BeS16Vec* normals,
+#else
+    S16Vec* positions,
+    S16Vec* normals,
+#endif /* TARGET_PC */
+    long count,
+    unsigned long posScale,
+    unsigned long normalScale,
+    float (*matrix)[4],
+    void* displayList,
+    unsigned long displayListSize,
+    _GXColor* color,
+    S16Vec2d* texCoordA,
+    S16Vec2d* texCoordB,
+    CChara::CNode* node,
+    PYmMana*,
+    VYmMana*)
+{
+    Vec cameraPos;
+    Vec nodePos;
+    Vec matrixPos;
+    Vec worldPos;
+    Vec eyeToPos;
+    Vec position;
+    Vec normal;
+    Vec2d uv;
+    Mtx normalMtx;
+    Mtx nodeRotMtx;
+    Mtx matrixCopy;
+    Mtx rotateMtx;
+    Mtx nodeOffsetMtx;
+    Mtx workMtx;
+    u8 fmt;
+    u16* dl = (u16*)displayList;
+    u8 drawFmt;
+    u16 itemCount;
+    int i;
+    u16 posIndex;
+    u16 normalIndex;
+    const float zero = 0.0f;
+    const float denomBias = 1.0f;
+    const float half = 0.5f;
+    const float warp = 2.0f;
+    const float scale = 0.015625f;
+
+    CameraPcs.GetPosition(&cameraPos);
+
+    PSMTXCopy(matrix, matrixCopy);
+    node->GetLocalMatrix(nodeOffsetMtx);
+    node->GetWorldMatrix(workMtx);
+
+    nodePos.x = workMtx[0][3];
+    nodePos.y = workMtx[1][3];
+    nodePos.z = workMtx[2][3];
+
+    matrixPos.x = matrixCopy[0][3];
+    matrixPos.y = matrixCopy[1][3];
+    matrixPos.z = matrixCopy[2][3];
+    PSVECAdd(&nodePos, &matrixPos, &worldPos);
+
+    PSMTXCopy(workMtx, nodeRotMtx);
+    PSMTXRotRad(rotateMtx, 'y', -1.5707964f);
+    nodeRotMtx[0][3] = worldPos.x;
+    nodeRotMtx[1][3] = worldPos.y;
+    nodeRotMtx[2][3] = worldPos.z;
+
+    PSMTXCopy(nodeRotMtx, normalMtx);
+    normalMtx[0][3] = 0.0f;
+    normalMtx[1][3] = 0.0f;
+    normalMtx[2][3] = 0.0f;
+
+    while (dl < (u16*)((u8*)displayList + displayListSize)) {
+        drawFmt = *(u8*)dl;
+#if TARGET_PC
+        itemCount = be16((u8*)dl + 1);   // the GX display list is big-endian
+#else
+        itemCount = *(u16*)((u8*)dl + 1);
+#endif /* TARGET_PC */
+        fmt = drawFmt & 7;
+
+        dl = (u16*)((u8*)dl + 3);
+        if (Util.IsHasDrawFmtDL(drawFmt) == 0) {
+            break;
+        }
+
+        for (i = 0; i < itemCount; i++) {
+            float tx;
+            float ty;
+
+#if TARGET_PC
+            posIndex = be16(&dl[0]);
+            normalIndex = be16(&dl[1]);
+#else
+            posIndex = dl[0];
+            normalIndex = dl[1];
+#endif /* TARGET_PC */
+            dl += 4;
+            if (fmt == 2) {
+                dl++;
+            }
+
+#if TARGET_PC
+            Util.ConvI2FVector(position, be_s16vec(&positions[posIndex]), posScale);   // big-endian
+#else
+            Util.ConvI2FVector(position, positions[posIndex], posScale);
+#endif /* TARGET_PC */
+#if TARGET_PC
+            Util.ConvI2FVector(normal, be_s16vec(&normals[normalIndex]), normalScale);   // big-endian
+#else
+            Util.ConvI2FVector(normal, normals[normalIndex], normalScale);
+#endif /* TARGET_PC */
+            PSMTXMultVec(nodeRotMtx, &position, &position);
+            PSMTXMultVec(normalMtx, &normal, &normal);
+
+            PSVECSubtract(&position, &cameraPos, &eyeToPos);
+            C_VECReflect(&eyeToPos, &normal, &reflectionVec[posIndex]);
+
+            if (strcmp("ruin_2", Game.m_currentScriptName) == 0) {
+                PSMTXMultVec(rotateMtx, &reflectionVec[posIndex], &reflectionVec[posIndex]);
+            }
+
+            if (reflectionVec[posIndex].z >= zero) {
+                ((u8*)&color[posIndex])[0] = 0xFF;
+                ((u8*)&color[posIndex])[1] = 0xFF;
+                ((u8*)&color[posIndex])[2] = 0xFF;
+                ((u8*)&color[posIndex])[3] = 0xFF;
+            } else {
+                ((u8*)&color[posIndex])[0] = 0;
+                ((u8*)&color[posIndex])[1] = 0;
+                ((u8*)&color[posIndex])[2] = 0;
+                ((u8*)&color[posIndex])[3] = 0;
+            }
+
+            uv.x = -reflectionVec[posIndex].x / (denomBias + reflectionVec[posIndex].z);
+            uv.y = -reflectionVec[posIndex].y / (denomBias + reflectionVec[posIndex].z);
+            uv.x *= half;
+            uv.y *= half;
+            uv.x += half;
+            uv.y += half;
+            tx = warp * (uv.x - half);
+            ty = warp * (uv.y - half);
+            uv.x = uv.x - scale * tx;
+            uv.y = uv.y - scale * ty;
+            Util.ConvF2IVector2d(texCoordA[posIndex], uv, 12);
+#if TARGET_PC
+            swap16(&texCoordA[posIndex], 2);   // GXSetArray reads it big-endian
+#endif /* TARGET_PC */
+
+            uv.x = -reflectionVec[posIndex].x / (denomBias - reflectionVec[posIndex].z);
+            uv.y = -reflectionVec[posIndex].y / (denomBias - reflectionVec[posIndex].z);
+            uv.x *= half;
+            uv.y *= half;
+            uv.x += half;
+            uv.y += half;
+            tx = warp * (uv.x - half);
+            ty = warp * (uv.y - half);
+            uv.x = uv.x - scale * tx;
+            uv.y = uv.y - scale * ty;
+            Util.ConvF2IVector2d(texCoordB[posIndex], uv, 12);
+#if TARGET_PC
+            swap16(&texCoordB[posIndex], 2);   // GXSetArray reads it big-endian
+#endif /* TARGET_PC */
+        }
+    }
+
+    DCFlushRange(texCoordA, count << 2);
+    DCFlushRange(texCoordB, count << 2);
+    DCFlushRange(color, count << 2);
+    DCFlushRange(reflectionVec, count * 0xC);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d50dc
+ * PAL Size: 700b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void CalcWaterReflectionVector(
+    Vec* reflectionVec, Vec* positions, Vec* normals, long count, Vec waterOrigin, float (*matrix)[4], _GXColor* color, Vec2d* texCoord)
+{
+    Vec cameraPos;
+    Vec transformedCameraPos;
+    Vec objPos;
+    Vec reflected;
+    Mtx matrixNoTranslate;
+    Mtx inverseMtx;
+    Vec* positionIt;
+    Vec* reflectionIt;
+    Vec* normalIt;
+    unsigned char* colorBytes;
+    float* texCoordFloat;
+    float zero;
+    float half;
+    long i;
+
+    (void)waterOrigin;
+
+    if ((int)Game.m_currentSceneId == 7) {
+        cameraPos.x = ppvCameraMatrix[0][3];
+        cameraPos.y = ppvCameraMatrix[1][3];
+        cameraPos.z = ppvCameraMatrix[2][3];
+    } else {
+        CameraPcs.GetPosition(&cameraPos);
+    }
+
+    transformedCameraPos.x = 0.0f;
+    transformedCameraPos.y = 0.0f;
+    transformedCameraPos.z = 0.0f;
+
+    PSMTXCopy(matrix, matrixNoTranslate);
+    objPos.x = matrixNoTranslate[0][3];
+    objPos.y = matrixNoTranslate[1][3];
+    objPos.z = matrixNoTranslate[2][3];
+    matrixNoTranslate[0][3] = transformedCameraPos.x;
+    matrixNoTranslate[1][3] = transformedCameraPos.y;
+    matrixNoTranslate[2][3] = transformedCameraPos.z;
+    PSMTXInverse(matrixNoTranslate, inverseMtx);
+
+    PSVECSubtract(&objPos, &cameraPos, &cameraPos);
+    PSVECScale(&cameraPos, &cameraPos, -1.0f);
+    PSMTXMultVec(inverseMtx, &cameraPos, &transformedCameraPos);
+
+    positionIt = positions;
+    reflectionIt = reflectionVec;
+    normalIt = normals;
+    colorBytes = (unsigned char*)color;
+    texCoordFloat = (float*)texCoord;
+    zero = 0.0f;
+    half = 0.5f;
+
+    for (i = 0; i < count;) {
+        PSVECSubtract(positionIt, &transformedCameraPos, &reflected);
+        C_VECReflect(&reflected, normalIt, reflectionIt);
+        PSMTXMultVec(matrixNoTranslate, reflectionIt, reflectionIt);
+        PSVECNormalize(reflectionIt, reflectionIt);
+        if (reflectionIt->z >= zero) {
+            float denomBase;
+
+            colorBytes[0] = 0x80;
+            colorBytes[1] = 0x80;
+            colorBytes[2] = 0xff;
+            colorBytes[3] = 0xbc;
+            denomBase = 1.0f;
+            *texCoordFloat = -reflectionIt->x / (denomBase + reflectionIt->z);
+            texCoordFloat[1] = -reflectionIt->y / (denomBase + reflectionIt->z);
+        } else {
+            float denomBase;
+
+            colorBytes[0] = 0x80;
+            colorBytes[1] = 0xff;
+            colorBytes[2] = 0x80;
+            colorBytes[3] = 0x7f;
+            denomBase = 1.0f;
+            *texCoordFloat = -reflectionIt->x / (denomBase - reflectionIt->z);
+            texCoordFloat[1] = -reflectionIt->y / (denomBase - reflectionIt->z);
+        }
+
+        positionIt++;
+        reflectionIt++;
+        normalIt++;
+        colorBytes += 4;
+        i++;
+#if TARGET_PC
+        // the map is a 30-sided disc on black: a reflection right at its rim picked up the black round it
+        *texCoordFloat = *texCoordFloat * (half * 0.975f);
+#else
+        *texCoordFloat = *texCoordFloat * half;
+#endif /* TARGET_PC */
+        *texCoordFloat = *texCoordFloat + half;
+#if TARGET_PC
+        texCoordFloat[1] = texCoordFloat[1] * (half * 0.975f);
+#else
+        texCoordFloat[1] = texCoordFloat[1] * half;
+#endif /* TARGET_PC */
+        texCoordFloat[1] = texCoordFloat[1] + half;
+        texCoordFloat += 2;
+    }
+
+    DCFlushRange(reflectionVec, count * sizeof(Vec));
+    DCFlushRange(texCoord, count << 3);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d5398
+ * PAL Size: 604b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void CalculateNormal(VYmMana* mana)
+{
+    Vec* positions;
+    Vec* normals;
+    u16* indices;
+    Vec edgeA;
+    Vec edgeB;
+    Vec faceNormal;
+    s32 i;
+
+    positions = mana->m_positions;
+    normals = mana->m_normals;
+    indices = mana->m_indices;
+
+    for (i = 0; i < 0x121; i++) {
+        normals[i].x = normals[i].y = normals[i].z = 0.0f;
+    }
+
+    i = 0;
+    s32 indicesOffset = i;
+    for (; i < 0x200; i++) {
+        u16 i0 = indices[indicesOffset++];
+        u16 i1 = indices[indicesOffset++];
+        u16 i2 = indices[indicesOffset++];
+
+        edgeA.x = positions[i1].x - positions[i0].x;
+        edgeA.y = positions[i1].y - positions[i0].y;
+        edgeA.z = positions[i1].z - positions[i0].z;
+
+        edgeB.x = positions[i2].x - positions[i0].x;
+        edgeB.y = positions[i2].y - positions[i0].y;
+        edgeB.z = positions[i2].z - positions[i0].z;
+
+        PSVECCrossProduct(&edgeA, &edgeB, &faceNormal);
+        PSVECNormalize(&faceNormal, &faceNormal);
+
+        PSVECAdd(&normals[i0], &faceNormal, &normals[i0]);
+        PSVECAdd(&normals[i1], &faceNormal, &normals[i1]);
+        PSVECAdd(&normals[i2], &faceNormal, &normals[i2]);
+    }
+
+    for (i = 0; i < 0x121; i++) {
+        PSVECNormalize(&normals[i], &normals[i]);
+    }
+
+    DCFlushRange(normals, 0xD8C);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d55f4
+ * PAL Size: 1472b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static int RenderWaterMesh(VYmMana* mana)
+{
+    void* positions = mana->m_positions;
+    void* normals = mana->m_normals;
+    void* texCoord0 = mana->m_texCoord0;
+    void* texCoord1 = mana->m_texCoord1;
+    u16* indices = mana->m_indices;
+    void* colors = mana->m_colors;
+    GXTexObj* generatedTexObj0 = mana->m_generatedTexObj0;
+    CTexture* envTexture1;
+    _GXColor blendColor;
+    _GXColor modulateColor;
+
+    GXClearVtxDesc();
+    GXSetVtxDesc((GXAttr)9, GX_INDEX16);
+    GXSetVtxDesc((GXAttr)10, GX_INDEX16);
+    GXSetVtxDesc((GXAttr)0xB, GX_INDEX16);
+    GXSetVtxDesc((GXAttr)0xD, GX_INDEX16);
+    GXSetVtxDesc((GXAttr)0xE, GX_INDEX16);
+    GXSetVtxAttrFmt((GXVtxFmt)7, (GXAttr)9, (GXCompCnt)1, (GXCompType)4, 0);
+    GXSetVtxAttrFmt((GXVtxFmt)7, (GXAttr)10, (GXCompCnt)0, (GXCompType)4, 0);
+    GXSetVtxAttrFmt((GXVtxFmt)7, (GXAttr)0xB, (GXCompCnt)1, (GXCompType)5, 0);
+    GXSetVtxAttrFmt((GXVtxFmt)7, (GXAttr)0xD, (GXCompCnt)1, (GXCompType)4, 0);
+    GXSetVtxAttrFmt((GXVtxFmt)7, (GXAttr)0xE, (GXCompCnt)1, (GXCompType)4, 0);
+    GXSetNumTexGens(2);
+    GXSetCullMode((GXCullMode)0);
+    _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_SET);
+    GXSetChanCtrl((GXChannelID)4, GX_DISABLE, GX_SRC_REG, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+    GXSetZMode(GX_ENABLE, GX_LEQUAL, GX_DISABLE);
+    GXSetNumChans(1);
+    blendColor.r = 0xFF;
+    blendColor.g = 0xFF;
+    blendColor.b = 0xFF;
+    blendColor.a = 0xFF;
+    _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    _GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+#if TARGET_PC
+    // the water mesh is computed on the host (CreateWaterMesh, CalcWaterReflectionVector:
+    // F32 positions/normals/ST pairs, RGBA8 colours), 0x121 vertices: true sizes, le = true
+    GXSetArray((GXAttr)9, positions, 0x121 * 0xC, 0xC, true);
+    GXSetArray((GXAttr)10, normals, 0x121 * 0xC, 0xC, true);
+    GXSetArray((GXAttr)0xB, colors, 0x121 * 4, 4, true);
+    GXSetArray((GXAttr)0xD, texCoord0, 0x121 * 8, 8, true);
+    GXSetArray((GXAttr)0xE, texCoord1, 0x121 * 8, 8, true);
+#else
+    GXSetArray((GXAttr)9, positions, 0xC);
+    GXSetArray((GXAttr)10, normals, 0xC);
+    GXSetArray((GXAttr)0xB, colors, 4);
+    GXSetArray((GXAttr)0xD, texCoord0, 8);
+    GXSetArray((GXAttr)0xE, texCoord1, 8);
+#endif /* TARGET_PC */
+    envTexture1 = mana->m_envTexture1;
+    GXSetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY);
+    GXSetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY);
+    u8 alpha = mana->m_manaAlpha;
+    blendColor.r = 0x80;
+    blendColor.g = 0x80;
+    blendColor.b = 0x80;
+    blendColor.a = 0x80;
+    modulateColor.r = alpha;
+    modulateColor.g = alpha;
+    modulateColor.b = alpha;
+    modulateColor.a = alpha;
+
+    GXSetTevDirect((GXTevStageID)0);
+    _GXSetTevSwapMode(GX_TEVSTAGE0, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR0A0);
+    GXLoadTexObj(envTexture1->GetTexObj(), GX_TEXMAP0);
+    GXSetTevKColor((GXTevKColorID)1, modulateColor);
+    GXSetTevKColorSel((GXTevStageID)0, (GXTevKColorSel)0xD);
+    GXSetTevKAlphaSel((GXTevStageID)0, (GXTevKAlphaSel)0x1D);
+    _GXSetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC);
+    _GXSetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    _GXSetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_KONST, GX_CA_TEXA, GX_CA_ZERO);
+    _GXSetTevAlphaOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+
+    GXSetTevDirect((GXTevStageID)1);
+    _GXSetTevSwapMode(GX_TEVSTAGE1, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    _GXSetTevOrder(GX_TEVSTAGE1, GX_TEXCOORD1, GX_TEXMAP1, GX_COLOR0A0);
+    GXLoadTexObj(mana->m_generatedTexObj0, GX_TEXMAP1);
+    GXSetTevKColor((GXTevKColorID)0, blendColor);
+    GXSetTevKColorSel((GXTevStageID)1, (GXTevKColorSel)0xC);
+    GXSetTevKAlphaSel((GXTevStageID)1, (GXTevKAlphaSel)0x1C);
+    _GXSetTevColorIn(GX_TEVSTAGE1, GX_CC_RASA, GX_CC_KONST, GX_CC_TEXC, GX_CC_ZERO);
+    _GXSetTevColorOp(GX_TEVSTAGE1, GX_TEV_COMP_R8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    _GXSetTevAlphaIn(GX_TEVSTAGE1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    _GXSetTevAlphaOp(GX_TEVSTAGE1, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_2, GX_TRUE, GX_TEVPREV);
+
+    GXSetTevDirect((GXTevStageID)2);
+    _GXSetTevSwapMode(GX_TEVSTAGE2, GX_TEV_SWAP0, GX_TEV_SWAP0);
+    _GXSetTevOrder(GX_TEVSTAGE2, GX_TEXCOORD1, GX_TEXMAP2, GX_COLOR0A0);
+    GXLoadTexObj(mana->m_generatedTexObj1, GX_TEXMAP2);
+#if TARGET_PC
+    // The stage above takes its texture where the interpolated alpha is over 0x80 and this one where it is under, so
+    // a pixel at exactly 0x80 took neither and came out black: far under a pixel wide at the console's 448 lines, a
+    // speckled line at 4K where a big ripple mixes the two halves of the reflection. 0x81 here gives this stage the tie.
+    GXColor tieColor = {0x81, 0x81, 0x81, 0x81};
+    GXSetTevKColor(GX_KCOLOR2, tieColor);
+    GXSetTevKColorSel(GX_TEVSTAGE2, GX_TEV_KCSEL_K2);
+    GXSetTevKAlphaSel(GX_TEVSTAGE2, GX_TEV_KASEL_K2_A);
+#else
+    GXSetTevKColor((GXTevKColorID)0, blendColor);
+    GXSetTevKColorSel((GXTevStageID)2, (GXTevKColorSel)0xC);
+    GXSetTevKAlphaSel((GXTevStageID)2, (GXTevKAlphaSel)0x1C);
+#endif /* TARGET_PC */
+    _GXSetTevColorIn(GX_TEVSTAGE2, GX_CC_KONST, GX_CC_RASA, GX_CC_TEXC, GX_CC_CPREV);
+    _GXSetTevColorOp(GX_TEVSTAGE2, GX_TEV_COMP_R8_GT, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+    _GXSetTevAlphaIn(GX_TEVSTAGE2, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    _GXSetTevAlphaOp(GX_TEVSTAGE2, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+
+    GXSetNumTevStages(3);
+    GXBegin((GXPrimitive)0x90, GX_VTXFMT7, 0x600);
+    u16* indexIt = indices;
+    for (int i = 0; i < 0x180; i++) {
+        GXPosition1x16(indexIt[0]);
+        GXNormal1x16(indexIt[0]);
+        GXColor1x16(indexIt[0]);
+        GXTexCoord1x16(indexIt[0]);
+        GXTexCoord1x16(indexIt[0]);
+        GXPosition1x16(indexIt[1]);
+        GXNormal1x16(indexIt[1]);
+        GXColor1x16(indexIt[1]);
+        GXTexCoord1x16(indexIt[1]);
+        GXTexCoord1x16(indexIt[1]);
+        GXPosition1x16(indexIt[2]);
+        GXNormal1x16(indexIt[2]);
+        GXColor1x16(indexIt[2]);
+        GXTexCoord1x16(indexIt[2]);
+        GXTexCoord1x16(indexIt[2]);
+        GXPosition1x16(indexIt[3]);
+        GXNormal1x16(indexIt[3]);
+        GXColor1x16(indexIt[3]);
+        GXTexCoord1x16(indexIt[3]);
+        GXTexCoord1x16(indexIt[3]);
+        indexIt += 4;
+    }
+    GXEnd();
+
+    _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP_NULL, GX_COLOR0A0);
+    _GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+    _GXSetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_SET);
+    GXSetNumTevStages(1);
+    GXLoadTexObj(generatedTexObj0, GX_TEXMAP0);
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d5bb4
+ * PAL Size: 968b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static int UpdateWaterMesh(VYmMana* mana)
+{
+    float* waterHeightA;
+    float* waterHeightB;
+    Vec* positions;
+    Vec origin;
+    float currentScale;
+    float neighborScale;
+    s32 col;
+    s32 row;
+    int index;
+    s32 stride;
+
+    stride = 0x11;
+    waterHeightA = mana->m_waterHeightA;
+    positions = mana->m_positions;
+    waterHeightB = mana->m_waterHeightB;
+    if (waterHeightA == NULL) {
+        return 0;
+    }
+
+    for (row = 1; row < 0x10; row++) {
+        currentScale = 0.0f;
+        neighborScale = 0.5f;
+        for (col = 1; col < 0x10; col++) {
+            index = row * stride + col;
+            waterHeightB[index] = currentScale * waterHeightA[index] +
+                                  neighborScale * (waterHeightA[index - stride] + waterHeightA[index + stride] +
+                                                   waterHeightA[index - 1] + waterHeightA[index + 1]) -
+                                  waterHeightB[index];
+        }
+    }
+
+    for (int i = 0; i < 0x121; i++) {
+        float tmp = waterHeightA[i];
+        waterHeightA[i] = waterHeightB[i];
+        waterHeightB[i] = tmp;
+        positions[i].y = waterHeightA[i];
+    }
+
+    DCFlushRange(positions, 0xD8C);
+    CalculateNormal(mana);
+
+    origin.x = mana->m_waterMtx[0][3];
+    origin.y = mana->m_waterMtx[1][3];
+    origin.z = mana->m_waterMtx[2][3];
+    CalcWaterReflectionVector(mana->m_reflectionVec, mana->m_positions, mana->m_normals, 0x121, origin,
+                              mana->m_waterMtx, mana->m_colors, mana->m_texCoord1);
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d5f7c
+ * PAL Size: 404b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static int CreateWaterMesh(Vec* positionsOut, Vec* normalsOut, Vec2d* uvOut, unsigned short* indicesOut, float size)
+{
+    float zero;
+    float normalY;
+    float x;
+    float z;
+    float step;
+    float radius;
+    float uvStep;
+    int indexOffset;
+    int quadIndex;
+    int colCount;
+    int rowCount;
+
+    int vertexIndex = 0;
+    normalY = 1.0f;
+    zero = 0.0f;
+    rowCount = 0;
+    uvStep = 0.0625f;
+    float half = 0.5f;
+    step = size * uvStep;
+    radius = size * half;
+    for (z = radius; z >= -radius; z -= step) {
+        colCount = 0;
+        for (x = -radius; x <= radius; x += step) {
+            positionsOut[vertexIndex].x = x;
+            positionsOut[vertexIndex].y = zero;
+            positionsOut[vertexIndex].z = z;
+            normalsOut[vertexIndex].x = zero;
+            normalsOut[vertexIndex].y = normalY;
+            normalsOut[vertexIndex].z = zero;
+            uvOut[vertexIndex].x = static_cast<float>(colCount) * uvStep;
+            uvOut[vertexIndex].y = static_cast<float>(rowCount) * uvStep;
+            vertexIndex++;
+            colCount = colCount + 1;
+        }
+        rowCount = rowCount + 1;
+    }
+    indexOffset = 0;
+    for (rowCount = 0; rowCount < 0x10; rowCount++) {
+        for (int col = 0; col < 16; col++) {
+            quadIndex = rowCount * 0x11 + col;
+            indicesOut[indexOffset++] = quadIndex;
+            indicesOut[indexOffset++] = quadIndex + 1;
+            indicesOut[indexOffset++] = quadIndex + 18;
+            indicesOut[indexOffset++] = quadIndex + 18;
+            indicesOut[indexOffset++] = quadIndex + 17;
+            indicesOut[indexOffset++] = quadIndex;
+        }
+    }
+    return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d6110
+ * PAL Size: 2040b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void Mana_BeforeDrawCallback(CChara::CModel*, void* workPtr, void* step, float (*)[4], int pass)
+{
+    VYmMana* mana = static_cast<VYmMana*>(workPtr);
+    pppYmManaStep* stepData = static_cast<pppYmManaStep*>(step);
+    Mtx44 savedScreenMtx;
+    Mtx savedCameraMtx;
+    Mtx identityMtx;
+    Mtx lookAtMtx;
+    Mtx44 projectionMtx;
+    union {
+        _GXTexObj sceneTexObj;
+        double sceneTexObjAlign;
+    };
+    Vec centerPos;
+    Vec cameraPos;
+    Vec cameraUp;
+    CCharaPcs::CHandle* handle;
+    CGObject* gObject;
+    CChara::CModel* model;
+    u32 captureBufferOffset;
+    u32 captureBufferStride;
+    GXTexObj* sourceTexObjs;
+    GXTexObj* captureTexObjs;
+    CTexture* envTexture0;
+    s32 i;
+    f32 savedViewport[6];
+
+    if (pass != 0) {
+        return;
+    }
+
+    sourceTexObjs = mana->m_baseParaboloidTexObjs;
+    if (stepData->m_type == 0) {
+        return;
+    }
+
+    if (Game.IsWorldMap()) {
+        GXGetViewportv(savedViewport);
+    }
+
+    Graphic.SetViewport();
+    PSMTXIdentity(identityMtx);
+    CameraPcs.GetViewMatrix(savedCameraMtx);
+    CameraPcs.GetProjectionMatrix(savedScreenMtx);
+    float rectOrigin = 0.0f;
+    Graphic.GetBackBufferRect2(Graphic.GetTmpFrameBuffer(), &sceneTexObj, rectOrigin,
+                               rectOrigin, 0x80, 0x80, 0, GX_NEAR, GX_TF_RGBA8, 0);
+
+    gObject = mana->m_object;
+    if (gObject == NULL) {
+        return;
+    }
+
+    handle = GetCharaHandlePtr(gObject, 0);
+    model = GetCharaModelPtr(handle);
+
+    if ((int)Game.m_currentSceneId == 7) {
+        centerPos.z = 0.0f;
+        centerPos.y = 0.0f;
+        centerPos.x = 0.0f;
+    } else {
+        gObject->GetPos(&centerPos);
+    }
+    centerPos.y += 5.0f;
+
+    captureBufferOffset = GXGetTexBufferSize(0x80, 0x80, GX_TF_RGBA8, GX_FALSE, 0);
+    captureBufferStride = GXGetTexBufferSize(0x80, 0x80, GX_TF_RGB565, GX_FALSE, 0);
+    captureTexObjs = mana->m_captureTexObjs;
+
+    if (stepData->m_map21Flag != 0) {
+        C_MTXPerspective(projectionMtx, 90.0f, 1.0f, 1.0f,
+                         100000.0f);
+        GXSetProjection(projectionMtx, (_GXProjectionType)0);
+        for (i = 0; i < 6; i++) {
+            cameraPos = centerPos;
+            cameraUp.x = 0.0f;
+            cameraUp.y = 1.0f;
+            cameraUp.z = 0.0f;
+
+            s32 nameCompare = strcmp("ruin_2", Game.m_currentScriptName);
+            if (nameCompare == 0) {
+                if (i == 0) {
+                    cameraPos.z -= 1.0f;
+                } else if (i == 1) {
+                    cameraPos.x += 1.0f;
+                } else if (i == 2) {
+                    cameraPos.z += 1.0f;
+                } else if (i == 3) {
+                    cameraPos.x -= 1.0f;
+                }
+                if (i == 4 || i == 5) {
+                    goto runCaptureSwitch;
+                }
+            } else {
+            runCaptureSwitch:
+                switch (i) {
+                case 0:
+                    cameraPos.x += 1.0f;
+                    break;
+                case 1:
+                    cameraPos.z += 1.0f;
+                    break;
+                case 2:
+                    cameraPos.x -= 1.0f;
+                    break;
+                case 3:
+                    cameraPos.z -= 1.0f;
+                    break;
+                case 4:
+                    cameraPos.y += 1.0f;
+                    cameraUp.x = 0.0f;
+                    cameraUp.y = 0.0f;
+                    cameraUp.z = -1.0f;
+                    break;
+                case 5:
+                    cameraPos.y -= 1.0f;
+                    cameraUp.x = 0.0f;
+                    cameraUp.y = 0.0f;
+                    cameraUp.z = 1.0f;
+                    break;
+                }
+            }
+
+            C_MTXLookAt(lookAtMtx, (Point3d*)&centerPos, &cameraUp, (Point3d*)&cameraPos);
+            Graphic.SetViewport();
+#if TARGET_PC
+            GXSetScissor(GC_F2U(rectOrigin), GC_F2U(rectOrigin), 0x80, 0x80);
+#else
+            GXSetScissor(rectOrigin, rectOrigin, 0x80, 0x80);
+#endif /* TARGET_PC */
+            Util.RenderTextureQuad(0.0f, 0.0f, 128.0f, 128.0f,
+                                    &sourceTexObjs[i], 0, 0, 0, (_GXBlendFactor)4, (_GXBlendFactor)5);
+
+            GXSetViewport(0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f);
+#if TARGET_PC
+            GXSetScissor(GC_F2U(rectOrigin), GC_F2U(rectOrigin), 0x80, 0x80);
+#else
+            GXSetScissor(rectOrigin, rectOrigin, 0x80, 0x80);
+#endif /* TARGET_PC */
+            CameraPcs.SetViewMatrix(lookAtMtx);
+            GXSetProjection(projectionMtx, (_GXProjectionType)0);
+
+            if (gObject->m_weaponNodeFlagBits.m_attached != 0 || gObject->m_attachOwner != NULL) {
+                CCharaPcs::CHandle* owner = gObject->m_attachOwner->m_charaModelHandle;
+                if (owner != NULL) {
+                    CChara::CModel* ownerModel = owner->m_model;
+
+                    ownerModel->SetCallbackContext(mana, step);
+                    owner->m_model->SetBeforeDrawShadowLockEnvCallback(Mana_BeforeDrawShadowLockEnvCallback);
+                    owner->m_model->SetDrawShadowMeshDLCallback(Chara_DrawShadowMeshDLCallback);
+                    owner->Draw(1);
+                    ownerModel = owner->m_model;
+                    ownerModel->SetCallbackContext(0, 0);
+                    owner->m_model->SetBeforeDrawShadowLockEnvCallback(0);
+                    owner->m_model->SetDrawShadowMeshDLCallback(0);
+                }
+            }
+
+            Graphic.GetBackBufferRect2(Graphic.GetTmpFrameBuffer(), &captureTexObjs[i], rectOrigin, rectOrigin, 0x80, 0x80,
+                                       captureBufferOffset, GX_LINEAR, GX_TF_RGB565, 0);
+            captureBufferOffset += captureBufferStride;
+        }
+
+        CameraPcs.SetViewMatrix(savedCameraMtx);
+        Graphic.SetViewport();
+        GXSetScissor(0, 0, 0x280, 0x1C0);
+        for (i = 0; i < 0x10; i++) {
+            GXSetTevKColorSel((GXTevStageID)i, (GXTevKColorSel)6);
+            GXSetTevKAlphaSel((GXTevStageID)i, (GXTevKAlphaSel)0);
+            _GXSetTevSwapMode((GXTevStageID)i, GX_TEV_SWAP0, GX_TEV_SWAP0);
+        }
+        mana->m_paraboloidReady = 1;
+    }
+
+    envTexture0 = mana->m_envTexture0;
+    if (stepData->m_map21Flag != 0) {
+        GXInitTexObj(mana->m_generatedTexObj0, mana->m_generatedTexture0, 0x80, 0x80, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+        GXInitTexObjLOD(mana->m_generatedTexObj0, GX_LINEAR, GX_LINEAR, 0.0f,
+                        0.0f, 0.0f, GX_FALSE, GX_FALSE,
+                        GX_ANISO_1);
+        GXInitTexObj(mana->m_generatedTexObj1, mana->m_generatedTexture1, 0x80, 0x80, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+        GXInitTexObjLOD(mana->m_generatedTexObj1, GX_LINEAR, GX_LINEAR, 0.0f,
+                        0.0f, 0.0f, GX_FALSE, GX_FALSE,
+                        GX_ANISO_1);
+        drawParaboloidMap(captureTexObjs, mana->m_generatedTexObj1, mana->m_paraboloidMap, mana->m_paraboloidMapSize,
+                          envTexture0->GetTexObj(), 1);
+        drawParaboloidMap(captureTexObjs, mana->m_generatedTexObj0, mana->m_paraboloidMap, mana->m_paraboloidMapSize,
+                          envTexture0->GetTexObj(), 0);
+        Graphic.SetViewport();
+        GXSetProjection(savedScreenMtx, (_GXProjectionType)0);
+        CameraPcs.SetViewMatrix(savedCameraMtx);
+#if TARGET_PC
+        const int p5Was = port_p5_ws_2d(1);   // widescreen: back into the corner it was copied from
+#endif /* TARGET_PC */
+        Util.RenderTextureQuad(0.0f, 0.0f, 128.0f, 128.0f, &sceneTexObj,
+                                0, 0, 0, (_GXBlendFactor)4, (_GXBlendFactor)5);
+#if TARGET_PC
+        port_p5_ws_2d(p5Was);
+#endif /* TARGET_PC */
+    } else {
+        if (mana->m_paraboloidReady == 0) {
+            GXInitTexObj(mana->m_generatedTexObj0, mana->m_generatedTexture0, 0x80, 0x80, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+            GXInitTexObj(mana->m_generatedTexObj1, mana->m_generatedTexture1, 0x80, 0x80, GX_TF_RGB565, GX_CLAMP, GX_CLAMP, GX_FALSE);
+            drawParaboloidMap(sourceTexObjs, mana->m_generatedTexObj1, mana->m_paraboloidMap,
+                              mana->m_paraboloidMapSize, envTexture0->GetTexObj(), 1);
+            drawParaboloidMap(sourceTexObjs, mana->m_generatedTexObj0, mana->m_paraboloidMap,
+                              mana->m_paraboloidMapSize, envTexture0->GetTexObj(), 0);
+#if TARGET_PC
+            const int p5Was = port_p5_ws_2d(1);   // widescreen: back into the corner it was copied from
+#endif /* TARGET_PC */
+            Util.RenderTextureQuad(0.0f, 0.0f, 128.0f, 128.0f, &sceneTexObj,
+                                    0, 0, 0, (_GXBlendFactor)4, (_GXBlendFactor)5);
+#if TARGET_PC
+            port_p5_ws_2d(p5Was);
+#endif /* TARGET_PC */
+            mana->m_paraboloidReady = 1;
+        }
+    }
+
+    GXSetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+    handle = GetCharaHandlePtr(gObject, 0);
+    model = GetCharaModelPtr(handle);
+    model->SetBeforeDrawCallback(Mana_BeforeDrawCallback);
+    model->SetDrawMeshDLCallback(Mana_DrawMeshDLCallback);
+
+    if (Game.IsWorldMap()) {
+        GXSetViewportv(savedViewport);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d6908
+ * PAL Size: 68b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppRenderYmMana(PYmMana*, pppYmManaStep*, _pppCtrlTable*)
+{
+    GXSetNumTevStages(1);
+    GXSetNumTexGens(1);
+    GXSetNumChans(1);
+    Graphic.SetViewport();
+    pppInitBlendMode();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d694c
+ * PAL Size: 2804b
+ * EN Address: 0x800D6118
+ * EN Size: 2804b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppFrameYmMana(PYmMana* ymMana, pppYmManaStep* step, _pppCtrlTable* ctrl)
+{
+    u32 texBufferSize;
+    VYmMana* mana;
+    GXTexObj* dstTexObj;
+    CChara::CMesh* mesh;
+    CCharaPcs::CHandle* handle;
+    CChara::CModel* model;
+    u8* setupArea;
+    CGObject* gObject;
+    s32 i;
+    u32 meshIndex;
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    gObject = ppvMng->m_owner;
+    int* serializedOffsets = ctrl->m_serializedDataOffsets;
+    mana = reinterpret_cast<VYmMana*>(reinterpret_cast<_pppPObject*>(ymMana)->m_workArea + serializedOffsets[2]);
+    setupArea = reinterpret_cast<_pppPObject*>(ymMana)->m_workArea + serializedOffsets[1];
+    if (gObject == NULL) {
+        return;
+    }
+
+    handle = GetCharaHandlePtr(gObject, 0);
+    model = GetCharaModelPtr(handle);
+    mana->m_step = step;
+    if (Game.IsWorldMap()) {
+        step->m_map21Flag = 0;
+    }
+
+    if (gObject->m_weaponNodeFlagBits.m_attached != 0) {
+        mana->m_attachedObject = gObject->m_attachOwner;
+    }
+
+    model->SetCallbackContext(mana, step);
+    model->SetBeforeDrawCallback(Mana_BeforeDrawCallback);
+    model->SetDrawMeshDLCallback(Mana_DrawMeshDLCallback);
+
+    u8 manaAlpha = (u8)((float)setupArea[0xB] * gObject->m_currentAlpha);
+    if (Game.IsWorldMap()) {
+        manaAlpha = (u8)(gObject->m_currentAlpha * (float)setupArea[0xB]);
+    }
+    MaterialMan.SetReflectionAlpha(manaAlpha);
+    mana->m_manaAlpha = manaAlpha;
+
+    if (reinterpret_cast<_pppPObject*>(ymMana)->m_graphId == 0) {
+        mana->m_object = gObject;
+        model->SetCallbackContext(mana, step);
+        model->SetBeforeDrawCallback(Mana_BeforeDrawCallback);
+        model->SetDrawMeshDLCallback(Mana_DrawMeshDLCallback);
+        mana->m_sourceTextures[0] = GetTextureFromRSD(step->m_sourceTextureId0, ppvEnv);
+        mana->m_sourceTextures[1] = GetTextureFromRSD(step->m_sourceTextureId1, ppvEnv);
+        mana->m_sourceTextures[2] = GetTextureFromRSD(step->m_sourceTextureId2, ppvEnv);
+        mana->m_sourceTextures[3] = GetTextureFromRSD(step->m_sourceTextureId3, ppvEnv);
+        mana->m_sourceTextures[4] = GetTextureFromRSD(step->m_sourceTextureId4, ppvEnv);
+        mana->m_sourceTextures[5] = GetTextureFromRSD(step->m_sourceTextureId5, ppvEnv);
+        mana->m_envTexture0 = GetTextureFromRSD(step->m_envTextureId0, ppvEnv);
+        mana->m_envTexture1 = GetTextureFromRSD(step->m_envTextureId1, ppvEnv);
+
+        {
+            CTexture* envTex0 = mana->m_envTexture0;
+            CTexture* envTex1 = mana->m_envTexture1;
+            envTex0->SetWrapMode(GX_CLAMP);
+            envTex0->InitTexObj();
+            envTex1->SetWrapMode(GX_CLAMP);
+            envTex1->InitTexObj();
+        }
+
+        if (mana->m_captureTexObjs == 0) {
+            mana->m_captureTexObjs =
+#if TARGET_PC
+                static_cast<GXTexObj*>(pppMemAlloc(6 * sizeof(GXTexObj), ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x38F));  // GXTexObj is 0x40 bytes in Aurora, 0x20 on the GameCube
+#else
+                static_cast<GXTexObj*>(pppMemAlloc(0xC0, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x38F));
+#endif /* TARGET_PC */
+        }
+        if (mana->m_generatedTexObj0 == 0) {
+            mana->m_generatedTexObj0 =
+#if TARGET_PC
+                static_cast<GXTexObj*>(pppMemAlloc(sizeof(GXTexObj), ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x395));  // GXTexObj is 0x40 bytes in Aurora, 0x20 on the GameCube
+#else
+                static_cast<GXTexObj*>(pppMemAlloc(0x20, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x395));
+#endif /* TARGET_PC */
+        }
+        if (mana->m_generatedTexObj1 == 0) {
+            mana->m_generatedTexObj1 =
+#if TARGET_PC
+                static_cast<GXTexObj*>(pppMemAlloc(sizeof(GXTexObj), ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x399));  // GXTexObj is 0x40 bytes in Aurora, 0x20 on the GameCube
+#else
+                static_cast<GXTexObj*>(pppMemAlloc(0x20, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x399));
+#endif /* TARGET_PC */
+        }
+
+        texBufferSize = GXGetTexBufferSize(0x80, 0x80, GX_TF_RGB565, GX_FALSE, 0);
+        if (mana->m_generatedTexture0 == 0) {
+            mana->m_generatedTexture0 =
+                pppMemAlloc(texBufferSize, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3A1);
+        }
+        if (mana->m_generatedTexture1 == 0) {
+            mana->m_generatedTexture1 =
+                pppMemAlloc(texBufferSize, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3A3);
+        }
+
+        GXInitTexObj(mana->m_generatedTexObj0, mana->m_generatedTexture0, 0x80, 0x80, GX_TF_RGB565, (GXTexWrapMode)1,
+                     (GXTexWrapMode)1, GX_FALSE);
+        GXInitTexObj(mana->m_generatedTexObj1, mana->m_generatedTexture1, 0x80, 0x80, GX_TF_RGB565, (GXTexWrapMode)1,
+                     (GXTexWrapMode)1, GX_FALSE);
+
+        if (mana->m_baseParaboloidTexObjs == 0) {
+            mana->m_baseParaboloidTexObjs =
+#if TARGET_PC
+                static_cast<GXTexObj*>(pppMemAlloc(6 * sizeof(GXTexObj), ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3B0));  // GXTexObj is 0x40 bytes in Aurora, 0x20 on the GameCube
+#else
+                static_cast<GXTexObj*>(pppMemAlloc(0xC0, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3B0));
+#endif /* TARGET_PC */
+        }
+        dstTexObj = mana->m_baseParaboloidTexObjs;
+        for (i = 0; i < 6; i++, dstTexObj++) {
+            CTexture* srcTex = mana->m_sourceTextures[i];
+            srcTex->SetWrapMode(GX_CLAMP);
+            srcTex->InitTexObj();
+            memcpy(dstTexObj, srcTex->GetTexObj(), sizeof(GXTexObj));
+        }
+
+        {
+            CTexture* envTex0 = mana->m_envTexture0;
+            CTexture* envTex1 = mana->m_envTexture1;
+            envTex0->SetWrapMode(GX_CLAMP);
+            envTex0->InitTexObj();
+            envTex1->SetWrapMode(GX_CLAMP);
+            envTex1->InitTexObj();
+        }
+
+        if (mana->m_paraboloidMap == 0) {
+            mana->m_paraboloidMap = pppMemAlloc(0xA5E8, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3CB);
+            genParaboloidMap(mana->m_paraboloidMap, &mana->m_paraboloidMapSize, 0x1E, GX_VTXFMT7);
+        }
+
+        mesh = model->GetMesh();
+        if (mana->m_positions == 0 && mana->m_normals == 0 && mana->m_waterHeightA == 0) {
+            for (meshIndex = 0; meshIndex < model->GetRefData()->m_meshCount; meshIndex++, mesh++) {
+                CChara::CMesh::CRefData* meshShape = mesh->GetRefData();
+
+                if (((step->m_type == 1) && strcmp(meshShape->m_name, "obj5") == 0) ||
+                    ((step->m_type == 2) && strcmp(meshShape->m_name, "obj3") == 0) ||
+                    ((step->m_type == 3) && strcmp(meshShape->m_name, "obj1") == 0)) {
+                    if (mana->m_meshReflectionVec == 0) {
+                        mana->m_meshReflectionVec = static_cast<Vec*>(
+                            pppMemAlloc(meshShape->m_vertexCount * sizeof(Vec), ppvEnv->m_stagePtr,
+                                        "pppYmMana.cpp", 1000));
+                        Vec* reflectionVec = mana->m_meshReflectionVec;
+                        for (u32 j = 0; j < meshShape->m_vertexCount; j++) {
+                            reflectionVec[j].x = reflectionVec[j].y = reflectionVec[j].z = 0.0f;
+                        }
+                    }
+                    if (mana->m_meshColors == 0) {
+                        mana->m_meshColors = static_cast<GXColor*>(
+                            pppMemAlloc(meshShape->m_vertexCount * sizeof(GXColor), ppvEnv->m_stagePtr,
+                                        "pppYmMana.cpp", 0x3F1));
+                        GXColor* color = mana->m_meshColors;
+                        for (u32 j = 0; j < meshShape->m_vertexCount; j++) {
+                            color[j].r = 0xFF;
+                            color[j].g = 0xFF;
+                            color[j].b = 0xFF;
+                            color[j].a = 0xFF;
+                        }
+                    }
+                    if (mana->m_meshTexCoords0 == 0) {
+                        mana->m_meshTexCoords0 = static_cast<S16Vec2d*>(
+                            pppMemAlloc(meshShape->m_vertexCount * 6, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3FA));
+                        mana->m_meshTexCoords1 = static_cast<S16Vec2d*>(
+                            pppMemAlloc(meshShape->m_vertexCount * 6, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x3FB));
+#if TARGET_PC
+                        S16Vec* texCoordA = reinterpret_cast<S16Vec*>(mana->m_meshTexCoords0.get());
+                        S16Vec* texCoordB = reinterpret_cast<S16Vec*>(mana->m_meshTexCoords1.get());
+#else
+                        S16Vec* texCoordA = reinterpret_cast<S16Vec*>(mana->m_meshTexCoords0);
+                        S16Vec* texCoordB = reinterpret_cast<S16Vec*>(mana->m_meshTexCoords1);
+#endif
+                        for (u32 j = 0; j < meshShape->m_vertexCount; j++) {
+                            texCoordB[j].x = texCoordB[j].y = texCoordA[j].x = texCoordA[j].y = 0;
+                        }
+                    }
+
+                    mana->m_displayListCopies = static_cast<void**>(
+                        pppMemAlloc(meshShape->m_displayListCount * sizeof(void*), ppvEnv->m_stagePtr,
+                                    "pppYmMana.cpp", 0x407));
+                    CChara::CMesh::CDisplayList* displayList = meshShape->m_displayLists;
+                    for (s32 dlIndex = meshShape->m_displayListCount - 1; dlIndex >= 0; dlIndex--, displayList++) {
+                        mana->m_displayListCopies[dlIndex] =
+                            pppMemAlloc(displayList->m_size, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x411);
+                        mana->m_displayListCopies[dlIndex] = reinterpret_cast<void*>(
+                            (reinterpret_cast<u32>(mana->m_displayListCopies[dlIndex]) + 0x1F) & 0xFFFFFFE0);
+                        mana->m_displayListSize = displayList->m_size;
+                        memcpy(mana->m_displayListCopies[dlIndex], displayList->m_data, displayList->m_size);
+                        DCFlushRange(mana->m_displayListCopies[dlIndex], displayList->m_size);
+                        Util.ReWriteDisplayList(mana->m_displayListCopies[dlIndex], displayList->m_size, 3);
+                    }
+                }
+
+                if (((step->m_type == 1) && strcmp(meshShape->m_name, "obj4") == 0) ||
+                    ((step->m_type == 2) && strcmp(meshShape->m_name, "obj2") == 0)) {
+                    mana->m_positions =
+                        static_cast<Vec*>(pppMemAlloc(0xD8C, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x427));
+                    mana->m_normals =
+                        static_cast<Vec*>(pppMemAlloc(0xD8C, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x428));
+                    mana->m_colors =
+                        static_cast<GXColor*>(pppMemAlloc(0x484, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x429));
+                    mana->m_texCoord0 =
+                        static_cast<Vec2d*>(pppMemAlloc(0x908, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42A));
+                    mana->m_texCoord1 =
+                        static_cast<Vec2d*>(pppMemAlloc(0x908, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42B));
+                    mana->m_waterHeightA =
+                        static_cast<float*>(pppMemAlloc(0x484, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42C));
+                    mana->m_waterHeightB =
+                        static_cast<float*>(pppMemAlloc(0x484, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42D));
+                    mana->m_indices =
+                        static_cast<u16*>(pppMemAlloc(0xC00, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42E));
+                    mana->m_reflectionVec =
+                        static_cast<Vec*>(pppMemAlloc(0xD8C, ppvEnv->m_stagePtr, "pppYmMana.cpp", 0x42F));
+                    float* waterHeightA = mana->m_waterHeightA;
+                    float* waterHeightB = mana->m_waterHeightB;
+                    float zero = 0.0f;
+                    for (u32 j = 0; j < 0x121; j++) {
+                        waterHeightA[j] = zero;
+                        waterHeightB[j] = zero;
+                    }
+                    CreateWaterMesh(mana->m_positions, mana->m_normals, mana->m_texCoord0, mana->m_indices,
+                                    step->m_waterScale);
+                }
+            }
+        }
+
+        if (step->m_type == 1 || step->m_type == 2) {
+            float* heightA = mana->m_waterHeightA;
+            float rippleLevel = step->m_rippleLevel;
+            if (heightA != 0) {
+                heightA[144] = rippleLevel;
+            }
+        }
+    }
+
+    if (step->m_type != 0) {
+        if (step->m_type == 1 || step->m_type == 2) {
+            UpdateWaterMesh(mana);
+        }
+
+        CChara::CMesh* drawMesh = model->GetMesh();
+        for (u32 i = 0; i < model->GetRefData()->m_meshCount; i++, drawMesh++) {
+            CChara::CMesh::CRefData* meshShape = drawMesh->GetRefData();
+
+            if (((step->m_type == 1) && strcmp(meshShape->m_name, "obj5") == 0) ||
+                ((step->m_type == 2) && strcmp(meshShape->m_name, "obj3") == 0) ||
+                ((step->m_type == 3) && strcmp(meshShape->m_name, "obj1") == 0)) {
+                for (s32 dlIndex = meshShape->m_displayListCount - 1; dlIndex >= 0; dlIndex--) {
+                    CalcReflectionVector2(
+                        mana->m_meshReflectionVec, meshShape->m_vertices, meshShape->m_normals, meshShape->m_vertexCount,
+                        model->GetRefData()->m_posQuant, model->GetRefData()->m_normQuant, model->m_matrix,
+                        mana->m_displayListCopies[dlIndex], mana->m_displayListSize, mana->m_meshColors,
+                        mana->m_meshTexCoords0, mana->m_meshTexCoords1,
+                        model->GetNode(meshShape->m_nodeIndex), (PYmMana*)step, mana);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d7440
+ * PAL Size: 1060b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppDestructYmMana(PYmMana* ymMana, _pppCtrlTable* ctrl)
+{
+    VYmMana* work =
+        reinterpret_cast<VYmMana*>(reinterpret_cast<_pppPObject*>(ymMana)->m_workArea + ctrl->m_serializedDataOffsets[2]);
+    CGObject* gObject = work->m_object;
+    CCharaPcs::CHandle* handle;
+    CChara::CModel* model;
+    CChara::CMesh* mesh;
+    pppYmManaStep* step;
+    u32 i;
+
+    gObject->DispCharaParts(1);
+    handle = GetCharaHandlePtr(gObject, 0);
+    model = GetCharaModelPtr(handle);
+    model->SetCallbackContext(0, 0);
+    model->SetBeforeDrawCallback(0);
+    model->SetDrawMeshDLCallback(0);
+    Graphic._WaitDrawDone("pppYmMana.cpp", 0x2CE);
+    MaterialMan.SetStoneTexObj(0);
+    MaterialMan.SetEnvTexObj(0);
+
+    if (work->m_generatedTexObj0 != 0) {
+        pppMemFree(work->m_generatedTexObj0);
+        work->m_generatedTexObj0 = 0;
+    }
+    if (work->m_generatedTexObj1 != 0) {
+        pppMemFree(work->m_generatedTexObj1);
+        work->m_generatedTexObj1 = 0;
+    }
+    if (work->m_generatedTexture0 != 0) {
+        pppMemFree(work->m_generatedTexture0);
+        work->m_generatedTexture0 = 0;
+    }
+    if (work->m_generatedTexture1 != 0) {
+        pppMemFree(work->m_generatedTexture1);
+        work->m_generatedTexture1 = 0;
+    }
+    if (work->m_baseParaboloidTexObjs != 0) {
+        pppMemFree(work->m_baseParaboloidTexObjs);
+        work->m_baseParaboloidTexObjs = 0;
+    }
+    if (work->m_positions != 0) {
+        pppMemFree(work->m_positions);
+        work->m_positions = 0;
+    }
+    if (work->m_normals != 0) {
+        pppMemFree(work->m_normals);
+        work->m_normals = 0;
+    }
+    if (work->m_waterHeightA != 0) {
+        pppMemFree(work->m_waterHeightA);
+        work->m_waterHeightA = 0;
+    }
+    if (work->m_waterHeightB != 0) {
+        pppMemFree(work->m_waterHeightB);
+        work->m_waterHeightB = 0;
+    }
+    if (work->m_indices != 0) {
+        pppMemFree(work->m_indices);
+        work->m_indices = 0;
+    }
+    if (work->m_texCoord0 != 0) {
+        pppMemFree(work->m_texCoord0);
+        work->m_texCoord0 = 0;
+    }
+    if (work->m_texCoord1 != 0) {
+        pppMemFree(work->m_texCoord1);
+        work->m_texCoord1 = 0;
+    }
+    if (work->m_captureTexObjs != 0) {
+        pppMemFree(work->m_captureTexObjs);
+        work->m_captureTexObjs = 0;
+    }
+    if (work->m_paraboloidMap != 0) {
+        pppMemFree(work->m_paraboloidMap);
+        work->m_paraboloidMap = 0;
+    }
+    if (work->m_colors != 0) {
+        pppMemFree(work->m_colors);
+        work->m_colors = 0;
+    }
+    if (work->m_reflectionVec != 0) {
+        pppMemFree(work->m_reflectionVec);
+        work->m_reflectionVec = 0;
+    }
+    if (work->m_meshReflectionVec != 0) {
+        pppMemFree(work->m_meshReflectionVec);
+        work->m_meshReflectionVec = 0;
+    }
+    if (work->m_meshColors != 0) {
+        pppMemFree(work->m_meshColors);
+        work->m_meshColors = 0;
+    }
+    if (work->m_meshTexCoords0 != 0) {
+        pppMemFree(work->m_meshTexCoords0);
+        work->m_meshTexCoords0 = 0;
+    }
+    if (work->m_meshTexCoords1 != 0) {
+        pppMemFree(work->m_meshTexCoords1);
+        work->m_meshTexCoords1 = 0;
+    }
+
+    mesh = model->GetMesh();
+    step = work->m_step;
+    for (i = 0; i < model->GetRefData()->m_meshCount; i++, mesh++) {
+        u8 stepType = step->m_type;
+        CChara::CMesh::CRefData* shape = mesh->GetRefData();
+
+        if (stepType == 1) {
+            if (strcmp(shape->m_name, "obj5") == 0) {
+                for (u32 j = 0; j < shape->m_displayListCount; j++) {
+                    if (work->m_displayListCopies != 0 && work->m_displayListCopies[j] != NULL) {
+                        pppMemFree(work->m_displayListCopies[j]);
+                        work->m_displayListCopies[j] = 0;
+                    }
+                }
+                if (work->m_displayListCopies != 0) {
+                    pppMemFree(work->m_displayListCopies);
+                    work->m_displayListCopies = 0;
+                }
+            }
+        } else if (stepType == 2) {
+            if (strcmp(shape->m_name, "obj3") == 0) {
+                for (u32 j = 0; j < shape->m_displayListCount; j++) {
+                    if (work->m_displayListCopies != 0 && work->m_displayListCopies[j] != NULL) {
+                        pppMemFree(work->m_displayListCopies[j]);
+                        work->m_displayListCopies[j] = 0;
+                    }
+                }
+                if (work->m_displayListCopies != 0) {
+                    pppMemFree(work->m_displayListCopies);
+                    work->m_displayListCopies = 0;
+                }
+            }
+        } else if (stepType == 3 && strcmp(shape->m_name, "obj1") == 0) {
+            for (u32 j = 0; j < shape->m_displayListCount; j++) {
+                if (work->m_displayListCopies != 0 && work->m_displayListCopies[j] != NULL) {
+                    pppMemFree(work->m_displayListCopies[j]);
+                    work->m_displayListCopies[j] = 0;
+                }
+            }
+            if (work->m_displayListCopies != 0) {
+                pppMemFree(work->m_displayListCopies);
+                work->m_displayListCopies = 0;
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d7864
+ * PAL Size: 400b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppConstructYmMana(PYmMana* ymMana, _pppCtrlTable* ctrl)
+{
+    int* offsets = ctrl->m_serializedDataOffsets;
+    s32 workOffset = offsets[2];
+    VYmMana* work = reinterpret_cast<VYmMana*>(reinterpret_cast<_pppPObject*>(ymMana)->m_workArea + workOffset);
+    CGObject* gObject = ppvMng->m_owner;
+    CCharaPcs::CHandle* handle;
+    CChara::CModel* model;
+
+    if ((s32)Game.m_currentSceneId == 7) {
+        gObject->m_currentAlpha = 1.0f;
+    }
+
+    if (!Game.IsWorldMap()) {
+        gObject->m_alphaTarget = 0.99999f;
+    }
+
+    handle = GetCharaHandlePtr(gObject, 0);
+    GetCharaModelPtr(handle);
+    model = handle->m_model;
+    model->m_meshVisibleMask = 0x3F;
+    work->m_manager = ppvMng;
+
+    work->m_object = 0;
+    work->m_manager = 0;
+    work->m_paraboloidMap = 0;
+    work->m_baseParaboloidTexObjs = 0;
+    work->m_positions = 0;
+    work->m_normals = 0;
+    work->m_waterHeightA = 0;
+    work->m_waterHeightB = 0;
+    work->m_indices = 0;
+    work->m_texCoord0 = 0;
+    work->m_texCoord1 = 0;
+    work->m_displayListCopies = 0;
+    work->m_reflectionVec = 0;
+    work->m_colors = 0;
+    work->m_captureTexObjs = 0;
+    work->m_step = 0;
+    work->m_envTexture0 = 0;
+    work->m_envTexture1 = 0;
+    work->m_meshReflectionVec = 0;
+    work->m_meshColors = 0;
+    work->m_meshTexCoords0 = 0;
+    work->m_meshTexCoords1 = 0;
+    work->m_generatedTexObj0 = 0;
+    work->m_generatedTexObj1 = 0;
+    work->m_generatedTexture0 = 0;
+    work->m_generatedTexture1 = 0;
+    work->m_manaAlpha = 0xFF;
+    PSMTXIdentity(work->m_waterMtx);
+    PSMTXIdentity(work->m_reflectionMtx);
+    work->m_runtimeColor.r = 0xFF;
+    work->m_runtimeColor.g = 0xFF;
+    work->m_runtimeColor.b = 0xFF;
+    work->m_runtimeColor.a = 0xFF;
+    work->m_shadowColor.r = 0xFF;
+    work->m_shadowColor.g = 0xFF;
+    work->m_shadowColor.b = 0xFF;
+    work->m_shadowColor.a = 0xFF;
+    work->m_baseColor.r = 0xFF;
+    work->m_baseColor.g = 0xFF;
+    work->m_baseColor.b = 0xFF;
+    work->m_baseColor.a = 0xFF;
+    work->m_sourceTextures[0] = 0;
+    work->m_sourceTextures[1] = 0;
+    work->m_sourceTextures[2] = 0;
+    work->m_sourceTextures[3] = 0;
+    work->m_sourceTextures[4] = 0;
+    work->m_sourceTextures[5] = 0;
+    work->m_paraboloidMapSize = 0;
+    work->m_displayListSize = 0;
+    work->m_paraboloidReady = 0;
+    work->m_attachedObject = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d79f4
+ * PAL Size: 1280b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void Mana_DrawMeshDLCallback(CChara::CModel* model, void* work, void* step, int partIndex, int dlIndex, float (*mtx)[4])
+{
+    int draw = 0;
+    CChara::CMesh* meshes = model->GetMesh();
+    meshes += partIndex;
+    CChara::CMesh::CRefData* mesh = meshes->m_data;
+    VYmMana* mana = static_cast<VYmMana*>(work);
+    pppYmManaStep* stepData = static_cast<pppYmManaStep*>(step);
+    int type = stepData->m_type;
+    CGObject* object = mana->m_object;
+    CChara::CMesh::CDisplayList* displayList = mesh->m_displayLists;
+    displayList += dlIndex;
+
+    switch (type) {
+    case 0:
+        if (strcmp(mesh->m_name, "obj") == 0) {
+            draw = 1;
+        }
+        break;
+    case 1:
+        if (strcmp(mesh->m_name, "obj") == 0 || strcmp(mesh->m_name, "obj5") == 0) {
+            draw = 1;
+        }
+        break;
+    case 2:
+        if (strcmp(mesh->m_name, "obj") == 0 || strcmp(mesh->m_name, "obj3") == 0) {
+            draw = 1;
+        }
+        break;
+    case 3:
+        if (strcmp(mesh->m_name, "obj") == 0 || strcmp(mesh->m_name, "obj1") == 0) {
+            draw = 1;
+        }
+        break;
+    }
+
+    int waterCmp = strcmp(mesh->m_name, "obj4");
+    if ((waterCmp == 0 && stepData->m_type == 1) || (strcmp(mesh->m_name, "obj2") == 0 && stepData->m_type == 2)) {
+        Mtx offsetMtx;
+        Mtx cameraMtx;
+        Mtx worldMtx;
+        Mtx rotZMtx;
+        Mtx rotXMtx;
+
+        CameraPcs.GetViewMatrix(cameraMtx);
+        PSMTXCopy(mtx, mana->m_waterMtx);
+        GXSetZMode(GX_ENABLE, GX_LEQUAL, GX_DISABLE);
+        GXSetCullMode(GX_CULL_NONE);
+        PSMTXRotRad(rotXMtx, 'x', -1.5707964f);
+        PSMTXRotRad(rotZMtx, 'z', -1.5707964f);
+        PSMTXIdentity(offsetMtx);
+        offsetMtx[1][3] = -stepData->m_waterOffset;
+        PSMTXConcat(rotZMtx, offsetMtx, offsetMtx);
+        PSMTXConcat(rotXMtx, offsetMtx, offsetMtx);
+        PSMTXConcat(mtx, offsetMtx, offsetMtx);
+        PSMTXConcat(cameraMtx, offsetMtx, worldMtx);
+        GXLoadPosMtxImm(worldMtx, 0);
+        RenderWaterMesh(mana);
+    }
+
+    if (!draw) {
+        return;
+    }
+
+    if (draw == 1) {
+        if (strcmp(mesh->m_name, "obj") != 0) {
+            PSMTXCopy(mtx, mana->m_reflectionMtx);
+            if (mana->m_paraboloidReady != 0) {
+                mana->m_runtimeColor.r = mesh->m_colors[0].r;
+                mana->m_runtimeColor.g = mesh->m_colors[0].g;
+                mana->m_runtimeColor.b = mesh->m_colors[0].b;
+                mana->m_runtimeColor.a = 0x80;
+                DCFlushRange(&mana->m_runtimeColor, 4);
+#if TARGET_PC
+                // sized: the three per-vertex arrays were allocated for this mesh's
+                // m_vertexCount vertices (colours 4 bytes, tex coords 6, read at stride 4)
+                GXSetArray((GXAttr)0xB, mana->m_meshColors, mesh->m_vertexCount * 4, 4, false);
+                GXSetArray((GXAttr)0xD, mana->m_meshTexCoords0, mesh->m_vertexCount * 4, 4, false);
+                GXSetArray((GXAttr)0xE, mana->m_meshTexCoords1, mesh->m_vertexCount * 4, 4, false);
+#else
+                GXSetArray((GXAttr)0xB, mana->m_meshColors, 4);
+                GXSetArray((GXAttr)0xD, mana->m_meshTexCoords0, 4);
+                GXSetArray((GXAttr)0xE, mana->m_meshTexCoords1, 4);
+#endif /* TARGET_PC */
+                MaterialMan.SetReflectionVector(mana->m_meshReflectionVec);
+                MaterialMan.InitEnv();
+                MaterialMan.SetTevBit(static_cast<CMaterialMan::TEV_BIT>(0x2000));
+                MaterialMan.LockEnv();
+                MaterialMan.SetStoneTexObj(mana->m_generatedTexObj0);
+                MaterialMan.SetEnvTexObj(mana->m_generatedTexObj1);
+                GXSetCullMode((GXCullMode)1);
+                GXSetZMode(GX_ENABLE, GX_LEQUAL, GX_DISABLE);
+                MaterialMan.SetMaterial(model->GetRefData()->m_materialSet, displayList->m_material, 0, (_GXTevScale)0);
+                SetEnvMap((PYmMana*)stepData, mana);
+                GXCallDisplayList(mana->m_displayListCopies[dlIndex], displayList->m_size);
+                for (int i = 0; i < 16; i++) {
+                    GXSetTevKColorSel((GXTevStageID)i, (GXTevKColorSel)6);
+                    GXSetTevKAlphaSel((GXTevStageID)i, (GXTevKAlphaSel)0);
+                }
+            }
+            return;
+        }
+    }
+
+    if (strcmp(mesh->m_name, "obj") != 0) {
+        return;
+    }
+
+    if (Game.IsWorldMap()) {
+        float alphaScale = 255.0f * object->m_currentAlpha;
+        int alpha = (int)alphaScale;
+        mana->m_baseColor.r = 0xFF;
+        mana->m_baseColor.g = 0xFF;
+        mana->m_baseColor.b = 0xFF;
+        mana->m_baseColor.a = (u8)alpha;
+    } else {
+        mana->m_baseColor.r = stepData->m_baseColor.r;
+        mana->m_baseColor.g = stepData->m_baseColor.g;
+        mana->m_baseColor.b = stepData->m_baseColor.b;
+        mana->m_baseColor.a = 0xFF;
+        if (stepData->m_baseColor.r == 0) {
+            mana->m_baseColor.r = 0xFF;
+        }
+        if (stepData->m_baseColor.g == 0) {
+            mana->m_baseColor.g = 0xFF;
+        }
+        if (stepData->m_baseColor.b == 0) {
+            mana->m_baseColor.b = 0xFF;
+        }
+    }
+
+    GXSetZMode(GX_ENABLE, GX_LEQUAL, GX_ENABLE);
+    DCFlushRange(&mana->m_baseColor, 4);
+#if TARGET_PC
+    // sized (the mesh's colour count, as pppScreenBreak.cpp)
+    GXSetArray((GXAttr)0xB, &mana->m_baseColor, (mesh->m_colorCount ? mesh->m_colorCount : 1) * 4, 4, false);
+#else
+    GXSetArray((GXAttr)0xB, &mana->m_baseColor, 4);
+#endif /* TARGET_PC */
+    MaterialMan.SetMaterial(model->GetRefData()->m_materialSet, displayList->m_material, 0, (_GXTevScale)0);
+    _GXSetBlendMode(GX_BM_NONE, GX_BL_SRCALPHA, GX_BL_ONE, GX_LO_SET);
+    GXCallDisplayList(displayList->m_data, displayList->m_size);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d7ef4
+ * PAL Size: 216b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void Chara_DrawShadowMeshDLCallback(CChara::CModel* model, void* work, void* colorSourceContext, int meshIndex, int dlIndex, float (*) [4])
+{
+    VYmMana* mana = static_cast<VYmMana*>(work);
+    VYmMana* colorSource = static_cast<VYmMana*>(colorSourceContext);
+    CChara::CMesh* meshes = model->GetMesh();
+    u8 alpha = colorSource->m_runtimeColor.a;
+    if (alpha != 0) {
+        mana->m_shadowColor.r = 0xFF;
+        mana->m_shadowColor.g = 0xFF;
+        mana->m_shadowColor.b = 0xFF;
+        mana->m_shadowColor.a = colorSource->m_runtimeColor.a;
+    } else if (alpha == 0) {
+        mana->m_shadowColor.r = 0xFF;
+        mana->m_shadowColor.g = 0xFF;
+        mana->m_shadowColor.b = 0xFF;
+        mana->m_shadowColor.a = 0xFF;
+    }
+
+    DCFlushRange(&mana->m_shadowColor, 4);
+#if TARGET_PC
+    // sized (the mesh's colour count, as pppScreenBreak.cpp)
+    {
+        const u32 colorCount = meshes[meshIndex].m_data->m_colorCount;
+        GXSetArray((GXAttr)0xB, &mana->m_shadowColor, (colorCount ? colorCount : 1) * 4, 4, false);
+    }
+#else
+    GXSetArray((GXAttr)0xB, &mana->m_shadowColor, 4);
+#endif /* TARGET_PC */
+
+    meshes += meshIndex;
+    CChara::CMesh::CRefData* meshData = meshes->m_data;
+    CChara::CMesh::CDisplayList* displayList = meshData->m_displayLists;
+    displayList += dlIndex;
+    MaterialMan.SetMaterial(model->GetRefData()->m_materialSet, displayList->m_material, 0, (_GXTevScale)0);
+    GXCallDisplayList(displayList->m_data, displayList->m_size);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d7fcc
+ * PAL Size: 44b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void Mana_BeforeDrawShadowLockEnvCallback(CChara::CModel*, void*, void*, int)
+{
+	GXSetZMode((GXBool)0, (GXCompare)3, (GXBool)0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800d7ff8
+ * PAL Size: 1816b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+static void SetEnvMap(PYmMana*, VYmMana* mana)
+{
+    GXSetNumChans(1);
+    GXSetChanCtrl((GXChannelID)4, (GXBool)0, (GXColorSrc)0, (GXColorSrc)1, 0, (GXDiffuseFn)0, (GXAttnFn)2);
+    _GXSetBlendMode((GXBlendMode)1, (GXBlendFactor)4, (GXBlendFactor)5, (GXLogicOp)0xf);
+
+    CTexture* envTex1 = mana->m_envTexture1;
+    unsigned char alpha = mana->m_manaAlpha;
+
+    _GXColor alphaOnly;
+    _GXColor whiteAlpha;
+    _GXColor white;
+    alphaOnly.r = 0x00;
+    alphaOnly.g = 0x00;
+    white.r = 0xff;
+    white.g = 0xff;
+    white.b = 0xff;
+    white.a = 0xff;
+    alphaOnly.b = 0x00;
+    alphaOnly.a = alpha;
+    whiteAlpha.r = 0xff;
+    whiteAlpha.g = 0xff;
+    whiteAlpha.b = 0xff;
+    whiteAlpha.a = alpha;
+    GXSetChanAmbColor((GXChannelID)4, white);
+    GXSetChanMatColor((GXChannelID)4, white);
+    GXSetTevKColor((GXTevKColorID)0, alphaOnly);
+    GXSetTevKColor((GXTevKColorID)1, whiteAlpha);
+    _GXSetTevSwapModeTable((GXTevSwapSel)1, (GXTevColorChan)3, (GXTevColorChan)3, (GXTevColorChan)3, (GXTevColorChan)3);
+
+    GXSetTevDirect((GXTevStageID)0);
+    GXLoadTexObj(envTex1->GetTexObj(), (GXTexMapID)0);
+    GXSetTexCoordGen2((GXTexCoordID)0, (GXTexGenType)1, (GXTexGenSrc)4, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)0, (GXTexCoordID)0, (GXTexMapID)0, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)0, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    _GXSetTevColorIn((GXTevStageID)0, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0xc);
+    _GXSetTevColorOp((GXTevStageID)0, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)0, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)4);
+    _GXSetTevAlphaOp((GXTevStageID)0, (GXTevOp)0, (GXTevBias)0, (GXTevScale)2, (GXBool)1, (GXTevRegID)1);
+
+    GXSetTevDirect((GXTevStageID)1);
+    GXLoadTexObj(envTex1->GetTexObj(), (GXTexMapID)0);
+    GXSetTexCoordGen2((GXTexCoordID)1, (GXTexGenType)1, (GXTexGenSrc)5, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)1, (GXTexCoordID)1, (GXTexMapID)0, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)1, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    _GXSetTevColorIn((GXTevStageID)1, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0xc);
+    _GXSetTevColorOp((GXTevStageID)1, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)1, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)4);
+    _GXSetTevAlphaOp((GXTevStageID)1, (GXTevOp)0, (GXTevBias)0, (GXTevScale)2, (GXBool)1, (GXTevRegID)2);
+
+    GXSetTevDirect((GXTevStageID)2);
+    GXLoadTexObj(mana->m_generatedTexObj1, (GXTexMapID)1);
+    GXSetTexCoordGen2((GXTexCoordID)2, (GXTexGenType)1, (GXTexGenSrc)4, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)2, (GXTexCoordID)2, (GXTexMapID)1, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)2, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    GXSetTevKColor((GXTevKColorID)0, alphaOnly);
+    GXSetTevKColorSel((GXTevStageID)2, (GXTevKColorSel)0xc);
+    GXSetTevKAlphaSel((GXTevStageID)2, (GXTevKAlphaSel)0x1c);
+    _GXSetTevColorIn((GXTevStageID)2, (GXTevColorArg)10, (GXTevColorArg)0xe, (GXTevColorArg)8, (GXTevColorArg)0xf);
+    _GXSetTevColorOp((GXTevStageID)2, (GXTevOp)8, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)3);
+    _GXSetTevAlphaIn((GXTevStageID)2, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)1);
+    _GXSetTevAlphaOp((GXTevStageID)2, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetTevDirect((GXTevStageID)3);
+    GXLoadTexObj(mana->m_generatedTexObj1, (GXTexMapID)1);
+    GXSetTexCoordGen2((GXTexCoordID)3, (GXTexGenType)1, (GXTexGenSrc)4, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)3, (GXTexCoordID)3, (GXTexMapID)0, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)3, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    _GXSetTevColorIn((GXTevStageID)3, (GXTevColorArg)0xf, (GXTevColorArg)6, (GXTevColorArg)9, (GXTevColorArg)0xf);
+    _GXSetTevColorOp((GXTevStageID)3, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)3);
+    _GXSetTevAlphaIn((GXTevStageID)3, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)1);
+    _GXSetTevAlphaOp((GXTevStageID)3, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetTevDirect((GXTevStageID)4);
+    GXLoadTexObj(mana->m_generatedTexObj0, (GXTexMapID)2);
+    GXSetTexCoordGen2((GXTexCoordID)4, (GXTexGenType)1, (GXTexGenSrc)5, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)4, (GXTexCoordID)4, (GXTexMapID)2, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)4, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    GXSetTevKColor((GXTevKColorID)1, whiteAlpha);
+    GXSetTevKColorSel((GXTevStageID)4, (GXTevKColorSel)0xd);
+    GXSetTevKAlphaSel((GXTevStageID)4, (GXTevKAlphaSel)0x1d);
+    _GXSetTevColorIn((GXTevStageID)4, (GXTevColorArg)0xe, (GXTevColorArg)0xb, (GXTevColorArg)8, (GXTevColorArg)0xf);
+    _GXSetTevColorOp((GXTevStageID)4, (GXTevOp)8, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)4, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)2);
+    _GXSetTevAlphaOp((GXTevStageID)4, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetTevDirect((GXTevStageID)5);
+    GXLoadTexObj(mana->m_generatedTexObj0, (GXTexMapID)2);
+    GXSetTexCoordGen2((GXTexCoordID)5, (GXTexGenType)1, (GXTexGenSrc)5, 0x3c, (GXBool)0, 0x7d);
+    _GXSetTevOrder((GXTevStageID)5, (GXTexCoordID)5, (GXTexMapID)0, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)5, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    _GXSetTevColorIn((GXTevStageID)5, (GXTevColorArg)0xf, (GXTevColorArg)0, (GXTevColorArg)9, (GXTevColorArg)0xf);
+    _GXSetTevColorOp((GXTevStageID)5, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)5, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)7, (GXTevAlphaArg)2);
+    _GXSetTevAlphaOp((GXTevStageID)5, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetTevDirect((GXTevStageID)6);
+    _GXSetTevOrder((GXTevStageID)6, (GXTexCoordID)0xff, (GXTexMapID)0xff, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)6, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    _GXSetTevColorIn((GXTevStageID)6, (GXTevColorArg)0xf, (GXTevColorArg)6, (GXTevColorArg)0xc, (GXTevColorArg)0);
+    _GXSetTevColorOp((GXTevStageID)6, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)6, (GXTevAlphaArg)7, (GXTevAlphaArg)1, (GXTevAlphaArg)6, (GXTevAlphaArg)2);
+    _GXSetTevAlphaOp((GXTevStageID)6, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetTevDirect((GXTevStageID)7);
+    _GXSetTevOrder((GXTevStageID)7, (GXTexCoordID)0xff, (GXTexMapID)0xff, (GXChannelID)4);
+    _GXSetTevSwapMode((GXTevStageID)7, (GXTevSwapSel)0, (GXTevSwapSel)0);
+    GXSetTevKAlphaSel((GXTevStageID)7, (GXTevKAlphaSel)0x1c);
+    _GXSetTevColorIn((GXTevStageID)7, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0xf, (GXTevColorArg)0);
+    _GXSetTevColorOp((GXTevStageID)7, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+    _GXSetTevAlphaIn((GXTevStageID)7, (GXTevAlphaArg)7, (GXTevAlphaArg)0, (GXTevAlphaArg)6, (GXTevAlphaArg)7);
+    _GXSetTevAlphaOp((GXTevStageID)7, (GXTevOp)0, (GXTevBias)0, (GXTevScale)0, (GXBool)1, (GXTevRegID)0);
+
+    GXSetNumTevStages(8);
+    GXSetNumTexGens(6);
+}

@@ -1,0 +1,46 @@
+ffcc-pc patch 0008: request Dawn's ImplicitDeviceSynchronization (the device is used from 3 threads)
+
+Why: an intermittent access violation inside webgpu_dawn's CreateBindGroup (the G5 walk flake,
+the cave_2 boss run, the stress). Aurora calls the one wgpu::Device from three threads:
+the GX fifo worker (gx/fifo.cpp) records draws and creates the GX texture bind groups
+(gfx/resource_cache.cpp bind_group_ref: wgpuDeviceCreateBindGroup) and textures; the render worker
+(gfx/render_worker.cpp) encodes passes and creates bind groups in tex_copy_conv / tex_palette_conv,
+submits, and ticks the device; the game thread creates textures. Dawn's native API is only
+thread-safe with FeatureName::ImplicitDeviceSynchronization, which f77492f never requests, and its
+D3D12 bind group creation shares device-level state (the sampler heap cache, the staging descriptor
+allocators) across bind group layouts. Measured: the same 7 Dawn frames (webgpu_dawn
++0x1c1ff3 ... +0xa3081) under both callers: tex_copy_conv.cpp:665 on the render worker (null read
+0x50) and resource_cache.cpp:89 on the GX fifo worker (null read 0x38): the two halves of one race.
+
+What: the device request adds ImplicitDeviceSynchronization when the adapter offers it (Dawn
+then takes a device lock in every API call), and warns if it doesn't.
+
+
+
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -901,7 +901,22 @@
+         requiredFeatures.push_back(feature);
+       }
+ #endif
+-    }
++      // ffcc-pc patch 0008: the device is used from two threads (the game thread records draws and
++      // creates bind groups, textures and views; the render worker encodes passes and creates
++      // bind groups in tex_copy_conv / tex_palette_conv), so Dawn must lock its device per call
++#ifdef WEBGPU_DAWN
++      if (feature == wgpu::FeatureName::ImplicitDeviceSynchronization) {
++        requiredFeatures.push_back(feature);
++      }
++#endif
++    }
++#ifdef WEBGPU_DAWN
++    if (std::find(requiredFeatures.begin(), requiredFeatures.end(),
++                  wgpu::FeatureName::ImplicitDeviceSynchronization) == requiredFeatures.end()) {
++      Log.warn("ImplicitDeviceSynchronization unsupported: the render worker and the game thread share an "
++               "unsynchronized device");
++    }
++#endif
+     std::string featureList;
+     for (auto featureName : requiredFeatures) {
+       featureList += "\n  ";

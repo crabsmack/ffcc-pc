@@ -1,0 +1,46 @@
+# Game data: never committed (the disc, anything extracted from it, the map, dumps, saves)
+*.iso
+*.gcm
+*.rvz
+*.ciso
+*.gcz
+*.wia
+*.nkit.*
+*.dol
+*.rel
+*.MAP
+*.map
+*.gba
+*.bin
+*.raw
+*.gci
+*.sav
+*.dtm
+*.sav
+*.s##
+# GBA BIOS dumps, and archives
+gba_bios*
+*.zip
+*.7z
+*.rar
+# P7 mod folders and text dumps of game data (tools/datascan.py refuses them too)
+/mods/
+*.cfa
+*.cfdt
+*.cft
+*.cfd
+disc/
+orig/
+artifacts/
+build/
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+
+# Machine-local notes
+*.local.md
+
+# throwaway scripts
+/scratch/

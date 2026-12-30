@@ -1,0 +1,74 @@
+ffcc-pc patch 0025: GX draws rendered, counted next to the skipped ones
+
+Why: judges a start by the draws it skipped for a missing
+pipeline (patch 0020's skippedDraws) out of the draws it made; with the boot held until the
+warm-up drains, a start can skip none, and "0 skipped" needs a non-zero count of draws next to it
+to mean anything (a run that drew nothing skipped nothing too).
+
+What: AuroraPipelineStats gains renderedDraws (appended: patch 0020's fields keep their offsets),
+a relaxed atomic bumped in gx::render after get_pipeline found the compiled pipeline. Nothing else
+changes.
+
+
+
+diff --git a/include/aurora/pipeline_stats.h b/include/aurora/pipeline_stats.h
+--- a/include/aurora/pipeline_stats.h
++++ b/include/aurora/pipeline_stats.h
+@@ -27,6 +27,7 @@
+   uint32_t loadedConfigs;  /* configs loaded from pipeline_cache.db at start (queued for warm-up) */
+   uint32_t seedRows;       /* rows merged from initial_pipeline_cache.db at start */
+   uint32_t writtenConfigs; /* configs written to pipeline_cache.db since start */
++  uint64_t renderedDraws;  /* ffcc-pc patch 0025: GX draws rendered (a compiled pipeline was there) */
+ } AuroraPipelineStats;
+ 
+ void aurora_get_pipeline_stats(AuroraPipelineStats* out);
+diff --git a/lib/gfx/pipeline_cache.hpp b/lib/gfx/pipeline_cache.hpp
+--- a/lib/gfx/pipeline_cache.hpp
++++ b/lib/gfx/pipeline_cache.hpp
+@@ -45,5 +45,7 @@
+ 
+ // ffcc-pc patch 0020 (include/aurora/pipeline_stats.h): a GX draw skipped for a missing pipeline
+ void note_skipped_draw() noexcept;
++// ffcc-pc patch 0025: a GX draw rendered (its pipeline was compiled)
++void note_rendered_draw() noexcept;
+ 
+ } // namespace aurora::gfx
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -108,6 +108,7 @@
+ static std::atomic<uint32_t> g_loadedConfigs{0};
+ static std::atomic<uint32_t> g_seedRows{0};
+ static std::atomic<uint32_t> g_writtenConfigs{0};
++static std::atomic<uint64_t> g_renderedDraws{0};   // ffcc-pc patch 0025
+ 
+ static SdlVfsSqliteFile* sdl_vfs_file(sqlite3_file* file) { return reinterpret_cast<SdlVfsSqliteFile*>(file); }
+ 
+@@ -1221,6 +1222,8 @@
+ 
+ // ffcc-pc patch 0020 (include/aurora/pipeline_stats.h)
+ void note_skipped_draw() noexcept { g_skippedDraws.fetch_add(1, std::memory_order_relaxed); }
++// ffcc-pc patch 0025
++void note_rendered_draw() noexcept { g_renderedDraws.fetch_add(1, std::memory_order_relaxed); }
+ 
+ } // namespace aurora::gfx
+ 
+@@ -1233,6 +1236,7 @@
+   out->loadedConfigs = g_loadedConfigs.load(std::memory_order_relaxed);
+   out->seedRows = g_seedRows.load(std::memory_order_relaxed);
+   out->writtenConfigs = g_writtenConfigs.load(std::memory_order_relaxed);
++  out->renderedDraws = g_renderedDraws.load(std::memory_order_relaxed);   // ffcc-pc patch 0025
+ }
+ 
+ // The writer drains its queue before it stops (pipeline_cache_writer), so every config remembered
+diff --git a/lib/gx/pipeline.cpp b/lib/gx/pipeline.cpp
+--- a/lib/gx/pipeline.cpp
++++ b/lib/gx/pipeline.cpp
+@@ -63,6 +63,7 @@
+     gfx::note_skipped_draw();   // ffcc-pc patch 0020
+     return;
+   }
++  gfx::note_rendered_draw();   // ffcc-pc patch 0025
+   const auto& resources = gfx::detail::resources();
+   pass.SetImmediates(0, &data.immediateData, sizeof(data.immediateData));
+   const std::array offsets{data.uniformRange.offset};

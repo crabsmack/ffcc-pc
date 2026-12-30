@@ -1,0 +1,608 @@
+#include "ffcc/texanim.h"
+#include "ffcc/ptrarray.h"
+#include "ffcc/chunkfile.h"
+#include "ffcc/materialman.h"
+#include "ffcc/ref.h"
+#include "ffcc/system.h"
+#include "ffcc/math.h"
+
+#include <string.h>
+#include <math.h>
+#include "dolphin/mtx.h"
+#if TARGET_PC
+#include "../../port/dm/gc_ptr.h"   // swap32: texture-animation keys
+#endif /* TARGET_PC */
+
+namespace std {
+float fmodf(float x, float y);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80044a9c
+ * PAL Size: 76b
+ * EN Address: 0x80044890
+ * EN Size: 76b
+ * JP Address: 0x8004429C
+ * JP Size: 76b
+ */
+CTexAnimSet::CTexAnimSet()
+{
+    const float zero = 0.0f;
+    m_chin = zero;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80044a24
+ * PAL Size: 120b
+ * EN Address: 0x80044818
+ * EN Size: 120b
+ * JP Address: 0x80044224
+ * JP Size: 120b
+ */
+CTexAnimSet::~CTexAnimSet()
+{
+    m_texAnims.ReleaseAndRemoveAll();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800446a0
+ * PAL Size: 900b
+ * EN Address: 0x80044494
+ * EN Size: 900b
+ * JP Address: 0x80043E9C
+ * JP Size: 904b
+ */
+void CTexAnimSet::Create(CChunkFile& chunkFile, CMemory::CStage* stage)
+{
+    CChunkFile::CChunk outerChunk;
+    m_texAnims.SetStage(stage);
+    chunkFile.PushChunk();
+    while ((int)chunkFile.GetNextChunk(outerChunk) != 0) {
+        switch (outerChunk.m_id) {
+        case 'TANM':
+            break;
+        default:
+            continue;
+        }
+
+        CTexAnim* texAnim = new (stage, "texanim.cpp", 0x3F) CTexAnim;
+        texAnim->Create(chunkFile, stage);
+        m_texAnims.Add(texAnim);
+    }
+    chunkFile.PopChunk();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80044540
+ * PAL Size: 352b
+ * EN Address: 0x80044334
+ * EN Size: 352b
+ * JP Address: 0x80043D38
+ * JP Size: 356b
+ */
+CTexAnimSet* CTexAnimSet::Duplicate(CMemory::CStage* stage)
+{
+    CTexAnimSet* dup = new (stage, "texanim.cpp", 0x54) CTexAnimSet;
+
+    dup->m_texAnims.SetStage(stage);
+    for (unsigned int i = 0; i < static_cast<unsigned int>(m_texAnims.GetSize()); i++) {
+        CTexAnim* src = m_texAnims[i];
+        CTexAnim* copy = src->Duplicate(stage);
+        dup->m_texAnims.Add(copy);
+    }
+
+    dup->m_chin = m_chin;
+    return dup;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80044440
+ * PAL Size: 256b
+ * EN Address: 0x80044234
+ * EN Size: 256b
+ * JP Address: 0x80043C38
+ * JP Size: 256b
+ */
+void CTexAnimSet::AttachMaterialSet(CMaterialSet* materialSet)
+{
+    for (unsigned int i = 0; i < m_texAnims.GetSize(); i++) {
+        m_texAnims[i]->AttachMaterialSet(materialSet);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800440ec
+ * PAL Size: 852b
+ * EN Address: 0x80043EE0
+ * EN Size: 852b
+ * JP Address: 0x800438E0
+ * JP Size: 856b
+ */
+void CTexAnimSet::AddFrame()
+{
+    unsigned int i = 0;
+
+    while (i < static_cast<unsigned int>(m_texAnims.GetSize())) {
+        float frameStep;
+
+        if (m_texAnims[i]->IsChin()) {
+            frameStep = 1.25f;
+        } else {
+            frameStep = 1.0f;
+        }
+
+        m_texAnims[i]->AddFrame(frameStep);
+
+        if (m_texAnims[i]->IsChin()) {
+            m_chin = m_texAnims[i]->GetChin();
+        } else {
+            m_chin = 0.0f;
+        }
+
+        i = i + 1;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8004401c
+ * PAL Size: 208b
+ * EN Address: 0x80043E10
+ * EN Size: 208b
+ * JP Address: 0x80043810
+ * JP Size: 208b
+ */
+void CTexAnimSet::Change(char* name, float frame, CTexAnimSet::ANIM_TYPE mode)
+{
+    unsigned int texAnimIndex;
+
+    for (texAnimIndex = 0; texAnimIndex < static_cast<unsigned int>(m_texAnims.GetSize());
+         texAnimIndex = texAnimIndex + 1) {
+        CTexAnim* texAnim = m_texAnims[texAnimIndex];
+        int seqIndex = texAnim->Find(name);
+        if (seqIndex >= 0) {
+            texAnim->Change(seqIndex, frame, mode);
+            return;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80043f48
+ * PAL Size: 212b
+ * EN Address: 0x80043D3C
+ * EN Size: 212b
+ * JP Address: 0x80043734
+ * JP Size: 220b
+ */
+void CTexAnimSet::SetTexGen()
+{
+    for (unsigned int i = 0; i < m_texAnims.GetSize(); i++) {
+        m_texAnims[i]->SetTexGen();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 100b
+ * EN Address: 0x8004F950
+ * EN Size: 112b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CTexAnim::CTexAnim()
+{
+    const float zero = 0.0f;
+    m_refData = 0;
+    m_seqIndex = 0;
+    m_frame = zero;
+    m_mode = -2;
+    m_texGen.x = m_texGen.y = m_texGen.z = zero;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80043ea4
+ * PAL Size: 164b
+ * EN Address: 0x80043C98
+ * EN Size: 164b
+ * JP Address: 0x80043690
+ * JP Size: 164b
+ */
+CTexAnim::~CTexAnim()
+{
+    if (m_refData != 0) {
+        m_refData->Release();
+        m_refData = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 724b
+ * EN Address: 0x8004FA40
+ * EN Size: 360b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnim::Create(CChunkFile& chunkFile, CMemory::CStage* stage)
+{
+    CChunkFile::CChunk chunk;
+
+    if (m_refData != 0) {
+        m_refData->Release();
+        m_refData = 0;
+    }
+    m_refData = new (stage, "texanim.cpp", 0xD3) CRefData;
+    m_refData->m_texAnimSeqs.SetStage(stage);
+
+    chunkFile.PushChunk();
+    while ((int)chunkFile.GetNextChunk(chunk) != 0) {
+        switch (chunk.m_id) {
+        case 'NAME':
+            m_refData->m_texSrtIndex = chunk.m_arg0;
+            strcpy(m_refData->m_name, chunkFile.GetString());
+            break;
+        case 'SEQ ': {
+            CTexAnimSeq* seq = new (stage, "texanim.cpp", 0xE2) CTexAnimSeq;
+            seq->Create(chunkFile, stage);
+            m_refData->m_texAnimSeqs.Add(seq);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+    chunkFile.PopChunk();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 208b
+ * EN Address: 0x8004FBA8
+ * EN Size: 168b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CTexAnim* CTexAnim::Duplicate(CMemory::CStage* stage)
+{
+    CTexAnim* copy = new (stage, "texanim.cpp", 0xF4) CTexAnim;
+
+    copy->m_refData = m_refData;
+    copy->m_refData->AddRef();
+    copy->m_seqIndex = m_seqIndex;
+    copy->m_frame = m_frame;
+    copy->m_mode = m_mode;
+    copy->m_texGen = m_texGen;
+
+    return copy;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 280b
+ * EN Address: 0x8004FC50
+ * EN Size: 168b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnim::AttachMaterialSet(CMaterialSet* materialSet)
+{
+    if (m_refData->m_material != 0) {
+        m_refData->m_material->Release();
+        m_refData->m_material = 0;
+    }
+
+    if (materialSet != 0) {
+        int materialIndex = materialSet->Find(m_refData->m_name);
+        if (materialIndex >= 0) {
+            m_refData->m_material = materialSet->GetMaterial(materialIndex);
+            m_refData->m_material->AddRef();
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 732b
+ * EN Address: 0x8004FCF8
+ * EN Size: 376b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnim::AddFrame(float frameStep)
+{
+    CTexAnimSeq* seq = m_refData->m_texAnimSeqs[m_seqIndex];
+
+    if (!seq->m_e1 || !seq->m_e1 ||
+        (1.0f != m_frame) || (static_cast<unsigned int>(Math.Rand(0x1E)) == 0)) {
+        seq->Interp(m_frame, m_texGen);
+
+        if (m_mode != -3) {
+            m_frame = m_frame + frameStep;
+            if ((float)seq->GetTotalFrame() <= m_frame) {
+                if (m_mode == -1) {
+                    m_frame = (float)seq->GetTotalFrame();
+                } else if (m_mode >= 0) {
+                    m_seqIndex = m_mode;
+                    m_mode = -2;
+                }
+                m_frame = m_frame - (float)seq->GetTotalFrame();
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 144b
+ * EN Address: 0x8004FE70
+ * EN Size: 136b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CTexAnim::Find(char* name)
+{
+    for (int i = 0; i < m_refData->m_texAnimSeqs.GetSize(); i++) {
+        if (strcmp(name, m_refData->m_texAnimSeqs[i]->GetName()) == 0) {
+            return i;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 164b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnim::Change(int seqIndex, float frame, CTexAnimSet::ANIM_TYPE mode)
+{
+    m_seqIndex = seqIndex;
+    m_frame = frame;
+    m_mode = static_cast<int>(mode);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 136b
+ * EN Address: 0x8004FFA8
+ * EN Size: 92b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnim::SetTexGen()
+{
+    if (m_refData->m_material != 0) {
+        m_refData->m_material->SetTexScroll(m_refData->m_texSrtIndex, m_texGen.x, m_texGen.y, 0.0f, 0.0f);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 56b
+ * EN Address: 0x80050004
+ * EN Size: 76b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CTexAnim::IsChin()
+{
+    CTexAnimSeq* seq = m_refData->m_texAnimSeqs[m_seqIndex];
+    return seq->IsChin();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 8b
+ * EN Address: 0x80050050
+ * EN Size: 8b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+float CTexAnim::GetChin()
+{
+    return m_texGen.z;
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 80b
+ * EN Address: 0x80050058
+ * EN Size: 88b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CTexAnim::CRefData::CRefData()
+{
+    m_material = 0;
+    m_texSrtIndex = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80043dec
+ * PAL Size: 184b
+ * EN Address: 0x80043BE0
+ * EN Size: 184b
+ * JP Address: 0x800435D8
+ * JP Size: 184b
+ */
+CTexAnim::CRefData::~CRefData()
+{
+    if (m_material != 0) {
+        m_material->Release();
+        m_material = 0;
+    }
+    m_texAnimSeqs.ReleaseAndRemoveAll();
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 72b
+ * EN Address: 0x80050144
+ * EN Size: 80b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+CTexAnimSeq::CTexAnimSeq()
+{
+    m_keyCount = 0;
+    m_keys = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80043d70
+ * PAL Size: 124b
+ * EN Address: 0x80043B64
+ * EN Size: 124b
+ * JP Address: 0x8004355C
+ * JP Size: 124b
+ */
+CTexAnimSeq::~CTexAnimSeq()
+{
+    if (m_keys != 0) {
+        delete[] m_keys;
+        m_keys = 0;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 396b
+ * EN Address: 0x80050214
+ * EN Size: 400b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnimSeq::Create(CChunkFile& chunkFile, CMemory::CStage* stage)
+{
+    CChunkFile::CChunk chunk;
+
+    chunkFile.PushChunk();
+    while ((int)chunkFile.GetNextChunk(chunk) != 0) {
+        switch (chunk.m_id) {
+        case 'NAME':
+            strcpy(m_name, chunkFile.GetString());
+            continue;
+        case 'INFO': {
+            m_totalFrames = chunkFile.Get4();
+            chunkFile.Get4();
+            m_interp = (char)chunkFile.Get4();
+            m_chin = (char)chunkFile.Get4();
+            m_e1 = (strcmp(m_name, "e1") == 0) ? 1 : 0;
+            continue;
+        }
+        case 'KEY ':
+            m_keyCount = chunk.m_size / 0x30;
+            m_keys = static_cast<CTexAnimKey*>(
+                Memory._Alloc(chunk.m_size, stage, "texanim.cpp", 0x1D4, 0));
+            memcpy(m_keys, chunkFile.GetAddress(), chunk.m_size);
+#if TARGET_PC
+            // KEY: big-endian 0x30-byte keys; the CPU reads m_frame (u32 at 0) and m_texGen
+            // (Vec at 0x24) only (CTexAnimSeq::Interp), the bytes between stay as on disc
+            for (unsigned int k = 0; k < static_cast<unsigned int>(m_keyCount); k++) {
+                swap32(&m_keys[k].m_frame, 1);
+                swap32(&m_keys[k].m_texGen, 3);
+            }
+#endif /* TARGET_PC */
+            continue;
+        default:
+            break;
+        }
+    }
+    chunkFile.PopChunk();
+}
+
+/*
+ * --INFO--
+ * PAL Address: TODO
+ * PAL Size: TODO
+ * EN Address: 0x80050610
+ * EN Size: 52b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline float std::fmodf(float x, float y)
+{
+    return (float)fmod((double)x, (double)y);
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 464b
+ * EN Address: 0x800503A4
+ * EN Size: 620b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CTexAnimSeq::Interp(float frame, Vec& texGen)
+{
+    float currentFrame = std::fmodf(frame, (float)m_totalFrames);
+    unsigned int keyCount = m_keyCount;
+    CTexAnimKey* keys = m_keys;
+    unsigned int keyIndex = 0;
+    unsigned int lastKeyIndex = keyCount - 1;
+
+    while (keyIndex < keyCount) {
+        CTexAnimKey* keyData = &keys[keyIndex];
+        float nextFrame = (float)((keyIndex < lastKeyIndex) ? keyData[1].m_frame : m_totalFrames);
+        CTexAnimKey* nextKeyData;
+
+        if (keyIndex < lastKeyIndex) {
+            nextKeyData = &keys[keyIndex + 1];
+        } else {
+            nextKeyData = keys;
+        }
+
+        if (((float)keyData->m_frame <= currentFrame) && (currentFrame < nextFrame)) {
+            float t;
+            float frameSpan = nextFrame - (float)keyData->m_frame;
+            if (frameSpan == 0.0f) {
+                t = 0.0f;
+            } else {
+                t = (currentFrame - (float)keyData->m_frame) / frameSpan;
+            }
+
+            Vec v0;
+            Vec v1;
+            PSVECScale(&keyData->m_texGen, &v0, 1.0f - t);
+            PSVECScale(&nextKeyData->m_texGen, &v1, t);
+            PSVECAdd(&v0, &v1, &texGen);
+
+            if (!m_interp) {
+                texGen.x = keyData->m_texGen.x;
+                texGen.y = keyData->m_texGen.y;
+            }
+            break;
+        }
+
+        keyIndex = keyIndex + 1;
+    }
+}

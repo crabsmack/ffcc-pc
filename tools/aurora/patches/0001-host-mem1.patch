@@ -1,0 +1,63 @@
+ffcc-pc patch 0001: host-supplied MEM1 (AuroraConfig.mem1Base)
+
+Why: the port's data model keeps game memory in the low-4 GB window (MEM1 at
+0x80000000, the image at 0x84000000; R6). The port reserves and
+commits 0x80000000-0x817FFFFF itself, before SDL and the GPU driver fragment the low address
+space, and hands the block to Aurora. Upstream Aurora allocates MEM1 itself (calloc in release;
+in debug Win64 a block above 4 GB) and, in debug builds, reserves 0x80000000-0x817FFFFF
+PAGE_NOACCESS (GuardGCMemory), the very range the port owns.
+
+What: an extension point, not a behaviour change. A new last field `void* mem1Base` in
+AuroraConfig: when non-NULL, AuroraOSInitMemory uses it as MEM1Start (no allocation), and
+TryGuardRegion skips any region that overlaps [mem1Base, mem1Base + mem1Size). NULL (every
+existing caller, zero-initialized) keeps upstream behaviour exactly.
+
+Aurora is upstream f77492f plus the
+patch files under tools/aurora/patches/, not a fork.
+
+diff --git a/include/aurora/aurora.h b/include/aurora/aurora.h
+--- a/include/aurora/aurora.h
++++ b/include/aurora/aurora.h
+@@ -182,6 +182,15 @@
+   uint32_t mem2Size;
+ 
+   AuroraSurfaceDesc surface;
++
++  /*
++   * Optional host-supplied MEM1. When non-NULL, the host has already reserved and committed
++   * mem1Size bytes (read/write, zero-filled) at this address, e.g. at exactly 0x80000000 for a
++   * low-4 GB data model. Aurora then uses that block as MEM1 (boot info, arena, address
++   * translation), never allocates or frees it, and does not guard any range overlapping it.
++   * NULL (the default): Aurora allocates MEM1 itself as before.
++   */
++  void* mem1Base;
+ } AuroraConfig;
+ 
+ typedef struct {
+diff --git a/lib/dolphin/os/OSMemory.cpp b/lib/dolphin/os/OSMemory.cpp
+--- a/lib/dolphin/os/OSMemory.cpp
++++ b/lib/dolphin/os/OSMemory.cpp
+@@ -28,7 +28,9 @@
+   GuardGCMemory();
+ 
+   if (aurora::g_config.mem1Size > 0) {
+-    MEM1Start = AllocMEM1(aurora::g_config.mem1Size);
++    // Host-supplied MEM1 (AuroraConfig.mem1Base): use the host's block as is.
++    MEM1Start = aurora::g_config.mem1Base != nullptr ? aurora::g_config.mem1Base
++                                                     : AllocMEM1(aurora::g_config.mem1Size);
+     MEM1End = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(MEM1Start) + aurora::g_config.mem1Size);
+     OSBaseAddress = reinterpret_cast<uintptr_t>(MEM1Start);
+   }
+@@ -50,6 +52,12 @@
+ static void TryGuardRegion(const uintptr_t start, const uintptr_t end, char const* const name) {
+ #if _WIN32
+   assert(start != 0);
++  // Never reserve over a host-supplied MEM1 (AuroraConfig.mem1Base): the host owns that range.
++  const auto hostStart = reinterpret_cast<uintptr_t>(aurora::g_config.mem1Base);
++  if (hostStart != 0 && start < hostStart + aurora::g_config.mem1Size && hostStart < end) {
++    Log.debug("Not guarding memory region {} (host-supplied MEM1)", name);
++    return;
++  }
+   const auto addr = VirtualAlloc(
+       reinterpret_cast<LPVOID>(start),
+       end - start,

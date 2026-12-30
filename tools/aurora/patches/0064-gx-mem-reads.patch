@@ -1,0 +1,150 @@
+ffcc-pc patch 0064: a hook for every read of the game's memory the GX command processor makes
+
+Why: the command stream carries addresses, not bytes, for indexed vertex arrays, indexed matrix loads,
+textures and palettes, and the processor reads them when it processes the command. With the FIFO thread
+(upstream's default) that is later than the game issued it, by however far the thread has fallen behind:
+Measured: shadow_tests' canopy drawn two ways from byte-equal command streams (the port's FFCC_GX_DET),
+the odd way 5 of 6 times with the FIFO thread slowed on purpose. The hook names which reads differ.
+
+What (aurora/gx_mem_reads.h): aurora_set_mem_read_hook(hook, user); the hook is called before each read
+is used, with its kind (an indexed array uploaded for a draw, an indexed XF load, a texture hashed and
+uploaded, a cached texture hashed again in a new epoch (patch 0063), a palette at GXLoadTlut (patch
+0063), a palette hashed or built), its address and size. Nothing is called while no hook is set.
+
+
+
+diff --git a/include/aurora/gx_mem_reads.h b/include/aurora/gx_mem_reads.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/gx_mem_reads.h
+@@ -0,0 +1,38 @@
++#ifndef AURORA_GX_MEM_READS_H
++#define AURORA_GX_MEM_READS_H
++
++/*
++ * ffcc-pc patch 0064: every read of the game's memory the GX command processor makes.
++ *
++ * The command stream carries addresses, not bytes, for indexed vertex arrays, indexed matrix loads,
++ * textures and palettes: the processor reads them when it processes the command, on whichever thread
++ * processes it (Aurora's FIFO thread, or the game's with GX_PROCESSING_INLINE). A hook set here is called
++ * at each such read, before the bytes are used, with what was read; nothing is called while none is set.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum {
++  AURORA_MEM_READ_ARRAY = 1,      /* an indexed vertex attribute array uploaded for a draw */
++  AURORA_MEM_READ_XF_INDEX = 2,   /* an indexed XF load (GXLoadPosMtxIndx and friends) */
++  AURORA_MEM_READ_TEXTURE = 3,    /* a texture's bytes hashed and uploaded */
++  AURORA_MEM_READ_TEX_CHECK = 4,  /* a cached texture's bytes hashed again in a new epoch (patch 0063) */
++  AURORA_MEM_READ_TLUT_LOAD = 5,  /* a palette's bytes at GXLoadTlut (patch 0063's version) */
++  AURORA_MEM_READ_TLUT = 6,       /* a palette's bytes hashed or built into a texture */
++};
++
++typedef void (*AuroraMemReadHook)(unsigned int kind, const void* data, unsigned long long size, void* user);
++
++/* Set (or clear, with NULL) the hook; set it while no frame is being processed. */
++void aurora_set_mem_read_hook(AuroraMemReadHook hook, void* user);
++
++/* Aurora's own call sites (lib/gx): the hook, if one is set. */
++void aurora_note_mem_read(unsigned int kind, const void* data, unsigned long long size);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -28,6 +28,21 @@
+ static bool g_resim = false;
+ extern "C" void aurora_gx_set_resim(bool on) { g_resim = on; }
+ extern "C" bool aurora_gx_resim(void) { return g_resim; }
++
++// ffcc-pc patch 0064 (aurora/gx_mem_reads.h): every read of the game's memory the processor makes
++#include <atomic>
++#include <aurora/gx_mem_reads.h>
++static std::atomic<AuroraMemReadHook> sMemReadHook{nullptr};
++static void* sMemReadUser = nullptr;
++extern "C" void aurora_set_mem_read_hook(AuroraMemReadHook hook, void* user) {
++  sMemReadUser = user;
++  sMemReadHook.store(hook, std::memory_order_release);
++}
++extern "C" void aurora_note_mem_read(unsigned int kind, const void* data, unsigned long long size) {
++  if (const auto hook = sMemReadHook.load(std::memory_order_acquire); hook != nullptr) {
++    hook(kind, data, size, sMemReadUser);
++  }
++}
+ 
+ namespace aurora::gx::fifo {
+ namespace {
+@@ -302,6 +317,7 @@
+                     "indexed XF load outside array {}: offset={}, size={}, array size={}", arrayType, srcOffset,
+                     srcSize, array.size);
+       auto const* srcData = static_cast<const u8*>(array.data) + srcOffset;
++      aurora_note_mem_read(AURORA_MEM_READ_XF_INDEX, srcData, srcSize);   // ffcc-pc patch 0064
+       if (!copy_xf_data(dstAddr, srcData, len, array.le ? std::endian::little : std::endian::big)) {
+ #ifndef NDEBUG
+         Log.debug("Unimplemented indexed XF load (opcode 0x{:02X}, dstAddr=%04x)", opcode, dstAddr);
+@@ -426,6 +442,7 @@
+     }
+     auto& array = state.arrays[i];
+     if (array.cachedRange.size == 0) {
++      aurora_note_mem_read(AURORA_MEM_READ_ARRAY, array.data, array.size);   // ffcc-pc patch 0064
+       array.cachedRange = gfx::push_storage(static_cast<const uint8_t*>(array.data), array.size);
+     }
+     immediates.arrayStart[i - GX_VA_POS] = array.cachedRange.offset;
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -13,6 +13,7 @@
+ #include <tracy/Tracy.hpp>
+ #include <xxhash.h>
+ 
++#include <aurora/gx_mem_reads.h>   // ffcc-pc patch 0064
+ #include <aurora/gx_plant.h>
+ #include <aurora/tex_revalidate.h>
+ 
+@@ -243,6 +244,7 @@
+     entry.epoch = s_texEpoch;
+     return true;
+   }
++  aurora_note_mem_read(AURORA_MEM_READ_TEX_CHECK, obj.data, bytes);   // ffcc-pc patch 0064
+   const XXH128_hash_t h = XXH3_128bits(obj.data, bytes);
+   s_rv.checks.fetch_add(1, std::memory_order_relaxed);
+   s_rv.checkBytes.fetch_add(bytes, std::memory_order_relaxed);
+@@ -337,6 +339,7 @@
+   CHECK(obj.has_data() && textureBytes != 0, "invalid texture source for content hash");
+ 
+   TextureKeys keys;
++  aurora_note_mem_read(AURORA_MEM_READ_TEXTURE, obj.data, textureBytes);   // ffcc-pc patch 0064
+   keys.contentKey = {
+       .textureHash = XXH3_128bits(obj.data, textureBytes),
+       .width = obj.width(),
+@@ -406,6 +409,7 @@
+   if (tlut != nullptr) {
+     const size_t tlutBytes = texture::tlut_source_size(tlut->numEntries);
+     CHECK(tlut->data != nullptr && tlutBytes != 0, "invalid TLUT source for content hash");
++    aurora_note_mem_read(AURORA_MEM_READ_TLUT, tlut->data, tlutBytes);   // ffcc-pc patch 0064
+     keys.contentKey.tlutHash = XXH3_128bits(tlut->data, tlutBytes);
+     keys.contentKey.tlutFormat = static_cast<u32>(tlut->format);
+     keys.contentKey.tlutEntries = tlut->numEntries;
+@@ -446,6 +450,7 @@
+   }
+ 
+   const size_t sourceBytes = texture::tlut_source_size(tlut.numEntries);
++  aurora_note_mem_read(AURORA_MEM_READ_TLUT, tlut.data, sourceBytes);   // ffcc-pc patch 0064
+   const auto handle = gfx::new_static_texture_2d(tlut.numEntries, 1, 1, gfx::tlut_texture_format(tlut.format),
+                                                  {static_cast<const u8*>(tlut.data), sourceBytes}, true, "Loaded TLUT");
+   if (tlut.tlutObjId != 0) {
+@@ -666,6 +671,7 @@
+   }
+   // the console copies the palette from memory at each load: the same object loaded again with other bytes is
+   // another palette, so its bytes are part of the version the caches key on
++  aurora_note_mem_read(AURORA_MEM_READ_TLUT_LOAD, data, tlut_source_size(numEntries));   // ffcc-pc patch 0064
+   const uint64_t h = XXH3_64bits_withSeed(data, tlut_source_size(numEntries), version);
+   u32 folded = static_cast<u32>(h ^ (h >> 32));
+   if (folded == 0) {

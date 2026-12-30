@@ -1,0 +1,117 @@
+ffcc-pc patch 0068: a raw card's open state in the rollback meta
+
+Why: found by a soak (4 players, 60 ms, 5 % loss). CardRawFile opens a card lazily: the first CARD call
+(_pumpOpen) swaps the header, directories and BATs from file order to host order in place and sets m_opened. Patch
+0032's meta saved those bytes but not m_opened, so a restore to before the first call put the file-order bytes back
+while m_opened stayed set, and the replayed call read them as host order: the game's CARDMountAsync at tick 134
+answered READY on its first run and BROKEN (-6) on every replay. The seats that replayed tick 134 and the one that
+did not ran the title's card check differently (card_state differed after tick 134, MEM1 from tick 141), the
+confirmed timeline stopped at 133 and seat 3 declared the desync.
+
+What: rbMeta appends m_opened and m_maxBlock (3 bytes; the meta is 10 blocks + 6), rbRestore puts them back.
+aurora_card_rb_open_state(false) leaves them as they are on a restore: the control (the replay across the first
+CARD call answers differently again).
+
+
+
+diff --git a/include/aurora/card.h b/include/aurora/card.h
+index d0c217f..955e8a2 100644
+--- a/include/aurora/card.h
++++ b/include/aurora/card.h
+@@ -118,6 +118,12 @@ u64 aurora_card_rb_generation(s32 chan);
+ size_t aurora_card_rb_meta(s32 chan, void* out, size_t cap);
+ size_t aurora_card_rb_image(s32 chan, void* out, size_t cap);
+ bool aurora_card_rb_restore(s32 chan, const void* meta, size_t metaLen, const void* image, size_t imageLen);
++/**
++ * ffcc-pc patch 0068: the meta also carries the card's open state (opened lazily by the first CARD call, which
++ * swaps the header, directories and BATs to host order once). on (the default): a restore puts it back; off: a
++ * control that leaves it as it is (a replay across the first CARD call then reads the bytes in the wrong order).
++ */
++void aurora_card_rb_open_state(bool on);
+ 
+ /**
+  * ffcc-pc patch 0055 (a netplay session's card copy): before CARDInit, the directory the cards
+diff --git a/lib/card/CardRawFile.cpp b/lib/card/CardRawFile.cpp
+index 68f374a..06cd8eb 100644
+--- a/lib/card/CardRawFile.cpp
++++ b/lib/card/CardRawFile.cpp
+@@ -1381,10 +1381,15 @@ uint64_t CardRawFile::rbNextGeneration() {
+ 
+ namespace {
+ constexpr size_t kRbMetaBlocks = 2 + 2 * 4;   // header + working header, dirs, bats, working dirs, bats
++// ffcc-pc patch 0068: + the open state (m_opened, m_maxBlock) after the current dir/BAT and the dirty flag
++constexpr size_t kRbMetaTail = 3 + 3;
++std::atomic<bool> s_rbOpenState{true};   // aurora_card_rb_open_state: off only for a control
+ }
+ 
++void card_rb_set_open_state(bool on) { s_rbOpenState.store(on); }
++
+ size_t CardRawFile::rbMeta(void* out, size_t cap) const {
+-  const size_t need = kRbMetaBlocks * BlockSize + 3;
++  const size_t need = kRbMetaBlocks * BlockSize + kRbMetaTail;
+   if (out == nullptr || cap < need) {
+     return need;
+   }
+@@ -1404,11 +1409,19 @@ size_t CardRawFile::rbMeta(void* out, size_t cap) const {
+   *p++ = m_currentDir;
+   *p++ = m_currentBat;
+   *p++ = m_dirty ? 1 : 0;
++  // ffcc-pc patch 0068: _pumpOpen() opens the card lazily (the first CARD call) and swaps the header, directories
++  // and BATs to host order in place, once (m_opened). Without it a restore to before that call put the file-order
++  // bytes back while m_opened stayed set, and the replayed call read them as host order: CARDMountAsync's attach
++  // answered BROKEN where the first run had READY (R6 4p-60ms-5loss at 61a7f58, tick 134).
++  *p++ = m_opened ? 1 : 0;
++  *p++ = uint8_t(m_opened ? m_maxBlock & 0xFF : 0);
++  *p++ = uint8_t(m_opened ? m_maxBlock >> 8 : 0);
+   return need;
+ }
+ 
+ bool CardRawFile::rbRestore(const void* meta, size_t metaLen, const void* image, size_t imageLen) {
+-  if (!m_writer || metaLen != kRbMetaBlocks * BlockSize + 3 || (image != nullptr && imageLen != m_image.size())) {
++  if (!m_writer || metaLen != kRbMetaBlocks * BlockSize + kRbMetaTail ||
++      (image != nullptr && imageLen != m_image.size())) {
+     return false;
+   }
+   const auto* p = static_cast<const uint8_t*>(meta);
+@@ -1427,6 +1440,17 @@ bool CardRawFile::rbRestore(const void* meta, size_t metaLen, const void* image,
+   m_currentDir = *p++;
+   m_currentBat = *p++;
+   m_dirty = *p++ != 0;
++  {   // ffcc-pc patch 0068: the open state goes back with the bytes whose order it says
++    const bool opened = *p++ != 0;
++    const uint16_t maxBlock = uint16_t(p[0] | (p[1] << 8));
++    p += 2;
++    if (s_rbOpenState.load()) {
++      m_opened = opened;
++      if (opened) {
++        m_maxBlock = maxBlock;
++      }
++    }
++  }
+   if (image != nullptr) {
+     // the whole image, staged as one op: the disk follows the restored state (any later op re-stages
+     // what it changes)
+diff --git a/lib/card/CardRawFile.hpp b/lib/card/CardRawFile.hpp
+index 8e3b107..73c33ca 100644
+--- a/lib/card/CardRawFile.hpp
++++ b/lib/card/CardRawFile.hpp
+@@ -33,6 +33,8 @@ void card_set_async_test_delay(uint32_t ms);
+ // ffcc-pc patch 0031: hold mode. While on, a finished op's ranges are kept by the worker but no
+ // image is written until commitHeldWrites(); the counts are cumulative.
+ void card_set_hold(bool on);
++// ffcc-pc patch 0068: whether a rollback restore puts the card's open state back (default on; off: the control)
++void card_rb_set_open_state(bool on);
+ uint32_t card_held_ops();
+ uint32_t card_commits();
+ 
+diff --git a/lib/dolphin/card.cpp b/lib/dolphin/card.cpp
+index 1f6bc4e..dba5632 100644
+--- a/lib/dolphin/card.cpp
++++ b/lib/dolphin/card.cpp
+@@ -1018,4 +1018,6 @@ bool aurora_card_rb_restore(const s32 chan, const void* meta, const size_t metaL
+   }
+   return RawChannels[chan]->rbRestore(meta, metaLen, image, imageLen);
+ }
++
++void aurora_card_rb_open_state(const bool on) { aurora::card::card_rb_set_open_state(on); }   // patch 0068
+ }

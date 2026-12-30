@@ -1,0 +1,29 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index ec23397..441a590 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -4313,7 +4313,23 @@ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d) { return d ? d->r
+ 
+ uint32_t rnet_rb_driver_confirmed_through(const RNetRbDriver *d)
+ {
+-    return (d && d->rb) ? rnet_rb_resolved_through(d->rb) : 0u;
++    uint32_t through, t;
++    int slot;
++    if (!d || !d->rb)
++        return 0u;
++    through = rnet_rb_resolved_through(d->rb);
++    /* ffcc-pc: the shared frontier can pass a tick whose
++     * correction this peer still owes (deferred by the abort cooldown, retried
++     * later), and an open episode re-runs ticks from its load tick: neither is
++     * final yet. Measured at 4 seats, 0 ms: tick 637 (slot 0 still the injected
++     * 0040) reported confirmed, then replayed by the retried episode 637..644;
++     * the host had already taken 637's state as final. Confirmed stops before
++     * the first owed tick and before an open episode's load tick. */
++    if (rb_owed_first(d, &t, &slot) && t <= through)
++        through = t ? t - 1u : 0u;
++    if (d->stage != kRbIdle && d->corr.load_tick <= through)
++        through = d->corr.load_tick ? d->corr.load_tick - 1u : 0u;
++    return through;
+ }
+ 
+ uint32_t rnet_rb_driver_confirmed_remaining(const RNetRbDriver *d)

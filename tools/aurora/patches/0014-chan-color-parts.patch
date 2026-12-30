@@ -1,0 +1,111 @@
+ffcc-pc patch 0014: GXSetChanAmbColor / GXSetChanMatColor set only the part of the register named
+
+Why: 3D characters were lit darker than on the console (fault LIGHT of FIX2's picture check:
+the menus' portrait of Hans, the village, Cid and the moogle near black on their shaded side).
+Channel 0's ambient colour is one XF register (0x100A) holding RGB and alpha. The SDK's
+GXSetChanAmbColor(GX_ALPHA0, c) replaces only its alpha byte and GX_COLOR0 only its RGB bytes
+(the decomp's GXLight.c, the SDK source: `reg = (ambColor[0] & ~0xFF) | c.a`); upstream writes the
+whole argument for either. The game sets the characters' ambient RGB with GX_COLOR0A0
+(CLightPcs::SetAmbient) and then, per model, its alpha with GX_ALPHA0 and a colour whose RGB is 0
+(CLightPcs::SetAmbientAlpha, CChara::CModel::Draw): upstream zeroed the ambient light of every
+character, leaving only the diffuse lights. Same for the material colour (0x100C/D) and channel 1.
+
+What: GX_COLORn / GX_ALPHAn merge into the shadowed register value as the SDK does (GX_COLORnAn
+writes the whole word, as before). aurora_set_chan_color_whole(bool) (new header
+include/aurora/chan_color.h; off by default) brings back upstream's whole-word write: the planted
+control of the port's picture check (FFCC_PLANT=chan_whole).
+
+
+
+diff --git a/lib/dolphin/gx/GXLighting.cpp b/lib/dolphin/gx/GXLighting.cpp
+--- a/lib/dolphin/gx/GXLighting.cpp
++++ b/lib/dolphin/gx/GXLighting.cpp
+@@ -1,7 +1,23 @@
+ #include "gx.hpp"
+ #include "__gx.h"
+ 
++#include <atomic>
++
++// ffcc-pc patch 0014: the planted control (include/aurora/chan_color.h); off = the SDK's behaviour
++static std::atomic_bool g_chanColorWhole{false};
++
++// The new value of a channel colour register (0xRRGGBBAA) when one part is set: the alpha byte for
++// GX_ALPHAn, the RGB bytes for GX_COLORn. With the plant on, the whole word (upstream's behaviour).
++static u32 merge_chan_color(u32 old, u32 packed, bool alphaOnly) {
++  if (g_chanColorWhole.load(std::memory_order_relaxed)) {
++    return packed;
++  }
++  return alphaOnly ? ((old & ~0xFFu) | (packed & 0xFFu)) : ((packed & ~0xFFu) | (old & 0xFFu));
++}
++
+ extern "C" {
++void aurora_set_chan_color_whole(bool on) { g_chanColorWhole.store(on, std::memory_order_relaxed); }
++
+ void GXInitLightAttn(GXLightObj* light_, float a0, float a1, float a2, float k0, float k1, float k2) {
+   auto* light = reinterpret_cast<GXLightObj_*>(light_);
+   light->a0 = a0;
+@@ -184,13 +200,12 @@
+   // XF ambient color registers: 0x100A (chan 0), 0x100B (chan 1)
+   u32 packed = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
+                (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
+-  if (id == GX_COLOR0 || id == GX_ALPHA0) {
+-    __gx->ambColor[0] = packed;
+-    GX_WRITE_XF_REG(0xA, packed);
+-  } else {
+-    __gx->ambColor[1] = packed;
+-    GX_WRITE_XF_REG(0xB, packed);
+-  }
++  // ffcc-pc patch 0014: one register holds a channel's RGB and alpha; GX_COLORn sets its RGB bytes
++  // and GX_ALPHAn its alpha byte, each keeping the other part (the SDK's GXSetChanAmbColor)
++  const u32 idx = (id == GX_COLOR0 || id == GX_ALPHA0) ? 0 : 1;
++  packed = merge_chan_color(__gx->ambColor[idx], packed, id == GX_ALPHA0 || id == GX_ALPHA1);
++  __gx->ambColor[idx] = packed;
++  GX_WRITE_XF_REG(0xA + idx, packed);
+   __gx->bpSent = 0;
+ }
+ 
+@@ -209,13 +224,11 @@
+   // XF material color registers: 0x100C (chan 0), 0x100D (chan 1)
+   u32 packed = (static_cast<u32>(color.r) << 24) | (static_cast<u32>(color.g) << 16) |
+                (static_cast<u32>(color.b) << 8) | static_cast<u32>(color.a);
+-  if (id == GX_COLOR0 || id == GX_ALPHA0) {
+-    __gx->matColor[0] = packed;
+-    GX_WRITE_XF_REG(0xC, packed);
+-  } else {
+-    __gx->matColor[1] = packed;
+-    GX_WRITE_XF_REG(0xD, packed);
+-  }
++  // ffcc-pc patch 0014: as GXSetChanAmbColor (the SDK's GXSetChanMatColor)
++  const u32 idx = (id == GX_COLOR0 || id == GX_ALPHA0) ? 0 : 1;
++  packed = merge_chan_color(__gx->matColor[idx], packed, id == GX_ALPHA0 || id == GX_ALPHA1);
++  __gx->matColor[idx] = packed;
++  GX_WRITE_XF_REG(0xC + idx, packed);
+   __gx->bpSent = 0;
+ }
+ 
+diff --git a/include/aurora/chan_color.h b/include/aurora/chan_color.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/chan_color.h
+@@ -0,0 +1,21 @@
++#ifndef AURORA_CHAN_COLOR_H
++#define AURORA_CHAN_COLOR_H
++
++// ffcc-pc patch 0014: GXSetChanAmbColor / GXSetChanMatColor with GX_COLORn or GX_ALPHAn set only
++// that part of the channel's colour register, as the SDK does. aurora_set_chan_color_whole(true)
++// brings back upstream's behaviour (the whole register written, the other part with the argument's
++// bytes): the planted control of tools/port/picture_tests.py. Off by default.
++
++#ifdef __cplusplus
++extern "C" {
++#else
++#include <stdbool.h>
++#endif
++
++void aurora_set_chan_color_whole(bool on);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif

@@ -1,0 +1,13 @@
+diff --git a/src/menu_cmd.cpp b/src/menu_cmd.cpp
+--- a/src/menu_cmd.cpp
++++ b/src/menu_cmd.cpp
+@@ -2568,4 +2568,9 @@ unsigned int CMenuPcs::CmdClose2()
+ 		return (static_cast<f64>(m_cmdState->transitionTimer) >= 5.0) ? 1 : 0;
+ 	}
++#if TARGET_PC
++	// USA CmdClose2 (0x80149AD0): a uniteState outside 0-3 branches to the epilogue with r3 still
++	// `this` (nothing on that path writes r3), so the original returns the object's address
++	return static_cast<unsigned int>(reinterpret_cast<uintptr_t>(this));   // PORT-DM-OK(the original's return value: r3 = this, its 32 bits)
++#endif /* TARGET_PC */
+ }
+ 

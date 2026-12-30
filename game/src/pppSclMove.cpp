@@ -1,0 +1,51 @@
+#include "global.h"
+#include "ffcc/pppSclMove.h"
+#include "ffcc/partMng.h"
+#include <dolphin/mtx.h>
+#include "ffcc/ppp_linkage.h"
+
+/*
+ * --INFO--
+ * PAL Address: 0x80063210
+ * PAL Size: 36b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSclMoveCon(_pppPObject* param1, _pppCtrlTable* param2)
+{
+    int* offsets = param2->m_serializedDataOffsets;
+    float* data1 = (float*)(param1->m_workArea + offsets[1]);
+    data1[0] = data1[1] = data1[2] = 0.0f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80063234
+ * PAL Size: 156b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void pppSclMove(_pppPObject* param1, PppSclMoveInput* input, _pppCtrlTable* param3)
+{
+    int* offsets = param3->m_serializedDataOffsets;
+    float* dataA = (float*)(param1->m_workArea + offsets[0]);
+    float* dataB = (float*)(param1->m_workArea + offsets[1]);
+
+    if (ppvUserStopPartF != 0) {
+        return;
+    }
+
+    if (input->m_graphId == param1->m_graphId) {
+        dataB[0] += input->m_scale[0];
+        dataB[1] += input->m_scale[1];
+        dataB[2] += input->m_scale[2];
+    }
+
+    dataA[0] += dataB[0];
+    dataA[1] += dataB[1];
+    dataA[2] += dataB[2];
+}

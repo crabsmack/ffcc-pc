@@ -1,0 +1,89 @@
+ffcc-pc patch 0026: an open fork of the confirmed chain, for the host to name at the session's end
+
+Why (ffcc-pc; 2026-12-17): the desync session (a MEM1 byte flipped on seat 1 at tick
+2000, two seats) ended with both seats exit 0, no desync named, "NET end confirmed through 1999 of 4196": the driver
+had said "RB chain stall tick=2000 local=14f1c4d8 peer=e7d4db73 ... ADVISORY: not acted on", but the host's desync
+rule (ffcc-pc port/p6/net.cpp) waits for 20 s of play with the watermark held, and the coordinated stop came
+first (~19 s; a passing run declared it at sim 3768, 20,033 ms). A fork in the last 20 s of any session ended the same
+way: the players' states differed and nothing said so.
+
+What: rnet_rb_driver_chain_fork(d, &tick, &slot): per peer the last tick whose commit differed from that peer's after the
+settle (two seats: the chain stall report; more: a repair episode opened), the earliest the confirmed watermark has not
+passed (a repair confirms past it). Kept, not re-read: the commits' ring forgets an old mismatch (measured: the first
+version re-read it and lost a fork 1,000 ticks back). Nothing else changes; the host decides what to do with it.
+
+diff --git a/include/recomp_net/rb_driver.h b/include/recomp_net/rb_driver.h
+index d7e1d3d..53c7218 100644
+--- a/include/recomp_net/rb_driver.h
++++ b/include/recomp_net/rb_driver.h
+@@ -362,6 +362,12 @@ uint32_t rnet_rb_driver_invent_count(const RNetRbDriver *d);
+ uint32_t rnet_rb_driver_promote_count(const RNetRbDriver *d);
+ uint64_t rnet_rb_driver_resim_ticks(const RNetRbDriver *d);
+ uint32_t rnet_rb_driver_desync_count(const RNetRbDriver *d);
++/* ffcc-pc patch 0026: a fork of the confirmed chain that is still open: per peer the last tick whose frame commit
++ * differed from that peer's past the settle (two seats: the "RB chain stall" report; more: a repair episode opened),
++ * the earliest of them the confirmed watermark has not passed (a repaired fork is confirmed past). 1 and the tick and
++ * the peer's slot, else 0. The commits' ring forgets an old mismatch, so the fork is kept here, not re-read. The host
++ * names a fork the session ends on as a desync, however short the play after it. */
++int rnet_rb_driver_chain_fork(const RNetRbDriver *d, uint32_t *tick, int *slot);
+ /* POST-handshake RTT EMA in ms; 0 until an episode has round-tripped. */
+ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d);
+ /* Digest-agreed watermark, and how far the local sim runs past it. */
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index 0e91adc..a8694fc 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -228,6 +228,7 @@ struct RNetRbDriver {
+     uint32_t ident_sent_ms;
+     /* Per peer seat, like the chains they watch. */
+     uint32_t chain_fork_tick[RB_MAX_SLOTS];    /* last frame-commit fork reported */
++    uint32_t chain_fork_open[RB_MAX_SLOTS];    /* ffcc-pc patch 0026: the last fork past its settle; 0 none */
+     uint32_t chain_pending_tick[RB_MAX_SLOTS]; /* mismatch under observation, 0 = none */
+     uint32_t chain_pending_ms[RB_MAX_SLOTS];   /* when we first saw it */
+     uint32_t boot_dig_local;
+@@ -5039,11 +5040,13 @@ static void rb_check_chain_fork(RNetRbDriver *d)
+                        (unsigned)peer, i, (unsigned)(now - d->chain_pending_ms[i]));
+                 rb_owed_mark(d, tick, i);
+                 d->chain_pending_tick[i] = 0u;
++                d->chain_fork_open[i] = tick; /* ffcc-pc patch 0026 */
+                 return;
+             }
+             d->chain_pending_ms[i] = now; /* cooldown or drain: retry later */
+         } else {
+             d->chain_fork_tick[i] = tick;
++            d->chain_fork_open[i] = tick; /* ffcc-pc patch 0026 */
+             rb_log(d, "RB chain stall tick=%u local=%08x peer=%08x "
+                       "— unresolved for %ums (settle %ums). The confirmed watermark "
+                       "cannot advance past this tick. ADVISORY: not acted on.\n",
+@@ -5150,6 +5153,31 @@ uint32_t rnet_rb_driver_invent_count(const RNetRbDriver *d) { return d ? d->ih.i
+ uint32_t rnet_rb_driver_promote_count(const RNetRbDriver *d) { return d ? d->ih.promote_count : 0u; }
+ uint64_t rnet_rb_driver_resim_ticks(const RNetRbDriver *d) { return d ? d->resim_ticks : 0u; }
+ uint32_t rnet_rb_driver_desync_count(const RNetRbDriver *d) { return d ? d->desync_count : 0u; }
++
++/* ffcc-pc patch 0026 (rb_driver.h) */
++int rnet_rb_driver_chain_fork(const RNetRbDriver *d, uint32_t *tick, int *slot)
++{
++    uint32_t best = 0u;
++    int i, at = -1;
++
++    if (!d)
++        return 0;
++    /* a fork the confirmed watermark has passed was repaired (a later replay re-committed it): not open */
++    for (i = 0; i < RB_MAX_SLOTS; ++i) {
++        if (d->chain_fork_open[i] && rnet_rb_driver_confirmed_through(d) < d->chain_fork_open[i] &&
++            (at < 0 || d->chain_fork_open[i] < best)) {
++            best = d->chain_fork_open[i];
++            at = i;
++        }
++    }
++    if (at < 0)
++        return 0;
++    if (tick)
++        *tick = best;
++    if (slot)
++        *slot = at;
++    return 1;
++}
+ uint32_t rnet_rb_driver_rtt_estimate_ms(const RNetRbDriver *d) { return d ? d->rtt_ema_ms : 0u; }
+ 
+ /* ffcc-pc patch 0017: the match's end (see rb_note_peer_end above). */

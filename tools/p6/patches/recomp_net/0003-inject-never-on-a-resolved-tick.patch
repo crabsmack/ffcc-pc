@@ -1,0 +1,31 @@
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index fa255bd..ec23397 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -4010,8 +4010,25 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+          * corrupts the boot tick itself, and everything measured afterwards
+          * is of a session that was never valid. A validation knob must
+          * perturb the thing under test, not the premise of the test. */
++        /* ffcc-pc: never on a tick the watermark already resolved. A
++         * live re-run of such a tick (a follower whose episode aborted goes
++         * back to the load tick and admits forward again) holds every real
++         * row, and reconcile scans only past the watermark: an invention
++         * there is never compared again, and the peer confirms a row its
++         * owner never sent. Measured at 4 seats, 0 ms: seat 1 re-ran 5588..
++         * after "RB abort epoch=1394", injected at 5589, and confirmed it
++         * with slot 3 = 0040 (the others 0000); the timelines forked at 5590. */
++        const int inject_ok = !d->rb || d->sim > rnet_rb_resolved_through(d->rb);
++        if (d->force_invent_slot == slot && !inject_ok) {
++            rb_log_raw(d, "rbe: injected mispredict deferred slot=%d sim=%u "
++                          "— the tick is already resolved (a re-run); the real "
++                          "row is used, the seat's next row is injected\n",
++                       slot, (unsigned)d->sim);
++            d->force_invent_slot = -1;
++            d->force_mispredict_defer[slot] = 1;
++        }
+         if (d->force_mispredict_every > 0 && slot != local && d->boot_dig_settled &&
+-            d->quiesce == RNET_RB_QUIESCE_NONE &&
++            d->quiesce == RNET_RB_QUIESCE_NONE && inject_ok &&
+             d->force_mispredict_row[slot] != d->sim + 1u) {
+             /* Once per row: a stalled poll retries the same tick. */
+             d->force_mispredict_row[slot] = d->sim + 1u;

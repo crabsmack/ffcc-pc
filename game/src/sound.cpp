@@ -1,0 +1,1731 @@
+#include "ffcc/sound.h"
+
+#include "ffcc/RedSound/RedGlobals.h"
+#include "ffcc/RedSound/RedSound.h"
+#include "ffcc/color.h"
+#include "ffcc/game.h"
+#include "ffcc/graphic.h"
+#include "ffcc/gxfunc.h"
+#include "ffcc/linkage.h"
+#include "ffcc/memory.h"
+#include "ffcc/p_camera.h"
+#include "ffcc/system.h"
+#include <Runtime.PPCEABI.H/NMWException.h>
+#include "dolphin/ar.h"
+#include "dolphin/gx.h"
+#include "dolphin/mtx.h"
+#include "dolphin/os.h"
+#include <math.h>
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+#if TARGET_PC
+// port/sdk/port_sdk.h (the game does not include it): a busy-wait under cooperative fibers moves
+// virtual time to the next event (alarm or VI field), fires it and lets a thread it readied run.
+extern "C" void port_spin_wait(void);
+// port/p5/audio_listener.h: town_split's per-seat listener in calcVolumePan (inert unless it is on)
+extern "C" int port_snd_sim_on(void);
+extern "C" int port_snd_sim_volume(void* sound, void* se3D, int volumeS);
+#endif
+
+CSound Sound;
+#if TARGET_PC
+extern "C" void port_dm_format_swapped(const char* ext);
+// the sound formats' swap points (port/dm/sound_swap.h; tools/port/format_tests.py):
+//   .bgm, .sep, .seb  the driver's copies (CRedDriver::SetMusicData / SetSeSepData / SetSeBlockData and
+//                     the data forms of MusicPlay & co., SePlay; W11's header words, W14's entries);
+//                     LoadSe(void*) reads m_seNo big-endian before that
+//   .wd               the header chunk in place, CRedEntry::SetWaveData (header, offsets, tones);
+//                     LoadWave(void*) and SetWaveData(AUTO) read the header big-endian before that
+//   .str              StreamPlay's header copy and per-channel ADPCM copies (RedStream.cpp)
+//   the rest is bytes: track blocks, SE info records, the u8/s8 sequence operands and byte-wise
+//   delta times (RedMidiCtrl.cpp, RedExecute.cpp), the ADPCM bodies DMA'd to ARAM as read.
+//   .mrg (CCharaPcs::LoadMergeFile): its chunks through Get4; entries 0 (.chm + .chd), 1 (.tex),
+//        2 (.cha), 3 (.sep: LoadSe(void*)), 4 (.wd: LoadWave(void*)), 5 (.pdt: LoadMonsterPdt) all
+//        covered by their formats' swaps.
+static struct SoundFormatsSwapped {
+    SoundFormatsSwapped() {
+        port_dm_format_swapped(".bgm");
+        port_dm_format_swapped(".sep");
+        port_dm_format_swapped(".seb");
+        port_dm_format_swapped(".wd");
+        port_dm_format_swapped(".str");
+        port_dm_format_swapped(".mrg");
+    }
+} s_soundFormatsSwapped;
+#endif /* TARGET_PC */
+
+#if TARGET_PC
+inline void* operator new(size_t, void* ptr)
+#else
+inline void* operator new(unsigned long, void* ptr)
+#endif
+{
+    return ptr;
+}
+
+
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: TODO
+ * EN Address: 0x800DFEA0
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CSound::CSound()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800C8A1C
+ * PAL Size: 100b
+ * EN Address: 0x800DFE3C
+ * EN Size: 100b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CSound::~CSound()
+{
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 52b
+ * EN Address: 0x800DF41C
+ * EN Size: 96b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CSound::IsDebugPrint(int enabled)
+{
+    m_debugPrint = enabled;
+    m_redSound.ReportPrint(enabled != 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c810c
+ * PAL Size: 372b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Init()
+{
+    m_stage = Memory.CreateStage(0xA4000, "CSound", 0);
+
+    m_aramBuffer = new (m_stage, "sound.cpp", 0x2E) u8[0x80000];
+    m_streamBuffer = new (m_stage, "sound.cpp", 0x2F) u8[0x20000];
+
+    m_bgmMasterVolume = 0x7F;
+    m_seMasterVolume = 0x7F;
+    m_seMaxVolume = 0x7F;
+    m_curMusicVolume = 0x7F;
+    m_debugPrint = 0;
+
+    ARInit(0, 0);
+    ARQInit();
+
+    create(0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7f4c
+ * PAL Size: 448b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Quit()
+{
+    destroy();
+
+    if (m_streamBuffer != 0) {
+        delete[] m_streamBuffer;
+        m_streamBuffer = 0;
+    }
+
+    if (m_aramBuffer != 0) {
+        delete[] m_aramBuffer;
+        m_aramBuffer = 0;
+    }
+
+    Memory.DestroyStage(m_stage);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7f20
+ * PAL Size: 44b
+ * EN Address: 0x800DCCB8
+ * EN Size: 84b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetStereo(int stereo)
+{
+    m_redSound.SetSoundMode(stereo ? 0 : 1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7ef8
+ * PAL Size: 40b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetBgmMasterVolume(int volume)
+{
+    m_bgmMasterVolume = volume;
+    m_redSound.MusicMasterVolume(volume);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7ed0
+ * PAL Size: 40b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetSeMasterVolume(int volume)
+{
+    m_seMasterVolume = volume;
+    m_redSound.SeMasterVolume(volume);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline void CSound::create(int minMemoryMode)
+{
+    int streamHeapSize = (minMemoryMode != 0) ? 0x200000 : 0x800000;
+    int waveHeapSize = (minMemoryMode != 0) ? 0xE00000 : 0x800000;
+    m_redSound.Init(m_aramBuffer, 0x80000, waveHeapSize, streamHeapSize);
+
+    IsDebugPrint(m_debugPrint);
+
+    SetStereo(IsStereo());
+
+    SetBgmMasterVolume(m_bgmMasterVolume);
+    SetSeMasterVolume(m_seMasterVolume);
+
+    SetReverb(4, 0x40);
+
+    m_waveFile = 0;
+    m_streamFile = 0;
+    m_streamPlaying = 0;
+    memset(m_noFreeSeGroups, 0xFF, sizeof(m_noFreeSeGroups));
+    memset(m_noFreeWaves, 0xFF, sizeof(m_noFreeWaves));
+    m_pauseAllSe = 0;
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline void CSound::destroy()
+{
+    CancelLoadWaveASync();
+    StopStream();
+    StopAndFreeAllSe(1);
+    FreeBlock();
+    m_redSound.End();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7a28
+ * PAL Size: 1192b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Realloc(int isMinMemoryMode)
+{
+    destroy();
+    create(isMinMemoryMode);
+    if (isMinMemoryMode == 0) {
+        LoadBlock();
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+float CSound::GetPerformance()
+{
+    unsigned int programTime = m_redSound.GetProgramTime();
+    return 100.0f * ((float)(programTime / 0xF) / (float)(((OS_TIMER_CLOCK / 125000) * 0x8235) >> 3));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7924
+ * PAL Size: 112b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::PauseDiscError(int pause)
+{
+    if (m_pauseAllSe == 0) {
+        m_redSound.SePause(-1, static_cast<u32>(-pause | pause) >> 31);
+        m_redSound.StreamPause(-1, (-static_cast<u32>(pause) | static_cast<u32>(pause)) >> 31);
+    }
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+void CSound::CheckDriver(int mode)
+{
+    unsigned int oldPrint = m_debugPrint;
+    IsDebugPrint(1);
+    m_redSound.TestProcess(mode);
+    m_redSound.DisplayWaveInfo();
+    m_redSound.DisplaySePlayInfo();
+    IsDebugPrint(oldPrint);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7594
+ * PAL Size: 776b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Frame()
+{
+    loadWaveFrame();
+    CSe3D* se = m_seWork;
+    u32 i = 0;
+    do {
+        if (se->m_bits.m_active) {
+            int volume;
+            int pan;
+
+            calcVolumePan(se, volume, pan);
+
+            if (se->m_bits.m_paused) {
+                if (volume != 0) {
+                    if ((CFlat.m_debugFlags & CFlatRuntimeDebugFlag_Sound) != 0) {
+                        System.Printf("\x1B[32mEnvSePlay: %06d\n\x1B[0m", se->m_soundId);
+                    }
+
+                    se->m_playId = PlaySe(se->m_soundId, pan, volume, 0x1E);
+                    se->m_bits.m_paused = 0;
+                }
+            } else {
+                if (m_redSound.SePlayState(se->m_playId) == 0) {
+                    se->m_bits.m_active = 0;
+                } else {
+                    int playing = m_redSound.ReportSeLoop(se->m_playId);
+                    if ((playing != 0) &&
+                        (m_redSound.GetSeVolume(se->m_playId, REDSOUND_SE_VOLUME_QUERY_VALUE) == 0) &&
+                        (m_redSound.GetSeVolume(se->m_playId, REDSOUND_SE_VOLUME_QUERY_DELTA) == 0)) {
+                        if ((CFlat.m_debugFlags & CFlatRuntimeDebugFlag_Sound) != 0) {
+                            System.Printf("\x1B[32mEnvSeStop: %06d\n\x1B[0m", se->m_soundId);
+                        }
+                        m_redSound.SeStop(se->m_playId);
+                        se->m_bits.m_paused = 1;
+                        goto next;
+                    }
+
+                    if (static_cast<signed char>(se->m_pan) != pan) {
+                        ChangeSePan(se->m_playId, pan, 0x1E);
+                        se->m_pan = static_cast<unsigned char>(pan);
+                    }
+
+                    if (static_cast<signed char>(se->m_volume) != volume) {
+                        ChangeSeVolume(se->m_playId, volume, 0x1E);
+                        se->m_volume = static_cast<unsigned char>(volume);
+                    }
+                }
+            }
+        }
+next:
+        i++;
+        se++;
+    } while (i < 0x80);
+
+    int currentMusicVolume = m_curMusicVolume;
+    if (currentMusicVolume != m_seMaxVolume) {
+        if (currentMusicVolume < m_seMaxVolume) {
+            m_curMusicVolume = currentMusicVolume + 1;
+        } else {
+            m_curMusicVolume = currentMusicVolume - 1;
+        }
+    }
+
+    m_redSound.MusicVolume(-1, m_curMusicVolume, 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c7380
+ * PAL Size: 532b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Draw()
+{
+    Mtx cameraMatrix;
+    GXColor lineColor;
+    CameraPcs.GetViewMatrix(cameraMatrix);
+
+    _GXSetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_AND);
+    GXSetZCompLoc((u8)0);
+    _GXSetAlphaCompare(GX_GEQUAL, 1, GX_AOP_AND, GX_ALWAYS, 0);
+    GXSetZMode((u8)1, (_GXCompare)3, (u8)1);
+    GXSetCullMode((_GXCullMode)1);
+    GXSetNumTevStages((u8)1);
+    _GXSetTevOp(GX_TEVSTAGE0, GX_PASSCLR);
+    _GXSetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+    GXSetNumChans((u8)1);
+    GXSetChanCtrl((GXChannelID)0, 0, (GXColorSrc)0, (GXColorSrc)0, 0, (GXDiffuseFn)2, (GXAttnFn)1);
+    GXSetChanCtrl((GXChannelID)2, 0, (GXColorSrc)0, (GXColorSrc)0, 0, (GXDiffuseFn)2, (GXAttnFn)2);
+    GXClearVtxDesc();
+    GXSetVtxDesc(GX_VA_POS, GX_DIRECT);
+    GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
+
+    CSe3D* se = m_seWork;
+    for (u32 i = 0; i < 0x80; i++, se++) {
+        if (se->m_bits.m_active) {
+            Graphic.DrawSphere(cameraMatrix, &se->m_position, se->m_nearDistance, CColor(0xC0, 0xC0, 0xC0, 0x80));
+            Graphic.DrawSphere(cameraMatrix, &se->m_position, se->m_farDistance, CColor(0x80, 0x80, 0x80, 0x80));
+        }
+    }
+
+    lineColor.r = 0xFF;
+    lineColor.g = 0x80;
+    lineColor.b = 0;
+    lineColor.a = 0xFF;
+    GXSetChanMatColor((GXChannelID)4, lineColor);
+    GXLoadPosMtxImm(cameraMatrix, 0);
+
+    for (u32 i = 0; i < 8; i++) {
+        m_lines[i].Draw();
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c70e4
+ * PAL Size: 668b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::loadWaveFrame()
+{
+    CFile::CHandle*& waveFile = m_waveFile;
+    int& waveRemain = m_waveRemain;
+    int& waveOffset = m_waveOffset;
+    int& waveID = m_waveID;
+    int& waveState = m_waveState;
+    int& waveSyncMode = m_waveSyncMode;
+
+    if (waveFile != 0) {
+        if (waveState == 0) {
+            unsigned int readSize;
+            if ((unsigned int)waveRemain < 0x100000) {
+                readSize = (unsigned int)waveRemain;
+            } else {
+                readSize = 0x100000;
+            }
+
+            unsigned int curOffset = (unsigned int)waveOffset;
+            CFile::CHandle* handle = waveFile;
+            handle->SetReadSize(readSize, curOffset);
+            waveFile->ReadASync();
+
+            if (waveSyncMode != 0) {
+                waveFile->SyncCompleted();
+            }
+
+            waveRemain -= (int)readSize;
+            waveOffset += (int)readSize;
+            waveState = 1;
+        } else if (waveState == 1 && waveFile->IsCompleted()) {
+            m_redSound.SetWaveData(waveID, File.GetBuffer(), waveFile->GetReadSize());
+
+            Sound.WaitASync();
+
+            waveState = 0;
+            if (waveRemain == 0) {
+                waveFile->Close();
+                waveFile = 0;
+            } else {
+                waveFile->Reset();
+            }
+        }
+    }
+
+    bool streamPlaying = false;
+    int& isStreamEnabled = m_streamPlaying;
+    int& streamID = m_streamID;
+    if (isStreamEnabled != 0 && m_redSound.StreamPlayState(streamID) != 0) {
+        streamPlaying = true;
+    }
+
+    CFile::CHandle*& streamFile = m_streamFile;
+    if (streamPlaying && streamFile != 0) {
+        int& streamState = m_streamState;
+        int& streamRemain = m_streamRemain;
+        int& streamOffset = m_streamOffset;
+        unsigned int& streamHalf = m_streamHalf;
+
+        if (streamState == 0) {
+            int playPoint0;
+            int playPoint1;
+            m_redSound.GetStreamPlayPoint(streamID, &playPoint0, &playPoint1);
+            playPoint0 = static_cast<int>(static_cast<unsigned int>(playPoint0) >> 16);
+
+            if (static_cast<int>(streamHalf) != playPoint0) {
+                int readSize = (streamRemain < 0x10000) ? streamRemain : 0x10000;
+
+                if (readSize != 0) {
+                    unsigned int curOffset = (unsigned int)streamOffset;
+                    CFile::CHandle* handle = streamFile;
+                    handle->SetReadSize(readSize, curOffset);
+                    streamFile->ReadASync();
+
+                    streamOffset += readSize;
+                    streamRemain -= readSize;
+                    streamHalf = static_cast<unsigned int>(playPoint0);
+                    streamState = 1;
+                }
+            }
+        } else if (streamFile->IsCompleted()) {
+            memcpy(reinterpret_cast<u8*>(m_streamBuffer) + (1 - streamHalf) * 0x10000, File.GetBuffer(), 0x10000);
+            streamState = 0;
+
+            if (streamRemain == 0) {
+                streamFile->Close();
+                streamFile = 0;
+            } else {
+                streamFile->Reset();
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6fb0
+ * PAL Size: 308b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadWaveASync(int waveNo, int waveId, int syncMode)
+{
+    if (waveNo < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else if (m_redSound.ReentryWaveData(waveNo) == -1) {
+        CancelLoadWaveASync();
+
+        char wavePath[256];
+        sprintf(wavePath, "dvd/sound/wave/wave%04d.wd", waveNo);
+        m_waveFile = File.Open(wavePath, 0, CFile::PRI_LOW);
+        if (m_waveFile != 0) {
+            m_waveRemain = m_waveFile->GetLength();
+            m_waveOffset = 0;
+            m_waveState = 0;
+            m_waveID = waveId;
+            m_waveSyncMode = syncMode;
+
+            if (syncMode != 0) {
+                while (((u32)__cntlzw((u32)m_waveFile) >> 5) == 0) {
+                    loadWaveFrame();
+                }
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6f3c
+ * PAL Size: 116b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::CancelLoadWaveASync()
+{
+    CFile::CHandle*& handle = m_waveFile;
+    if (handle != 0) {
+        handle->Close();
+        handle = 0;
+        System.Printf("\x94\x67\x8C\x60\x83\x66\x81\x5B\x83\x5E\x82\xCC\x93\x5D\x91\x97\x92\x86\x82\xC9"
+            "\x83\x4C\x83\x83\x83\x93\x83\x5A\x83\x8B\x82\xB3\x82\xEA\x82\xDC\x82\xB5\x82\xBD"
+            "\x81\x42\n");
+    }
+    m_redSound.SetWaveData(-1, nullptr, 0);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6f2c
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CSound::IsLoadWaveASyncCompleted()
+{
+    return m_waveFile == 0 ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6e4c
+ * PAL Size: 224b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadBgm(int bgmId)
+{
+    if (bgmId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else if (m_redSound.ReentryMusicData(bgmId) == -1) {
+        char musicPath[256];
+        sprintf(musicPath, "dvd/sound/music/music%03d.bgm", bgmId);
+
+        CFile::CHandle* handle = File.Open(musicPath, 0, CFile::PRI_LOW);
+        if (handle != 0) {
+            handle->Read();
+            handle->SyncCompleted();
+            m_redSound.SetMusicData(File.GetBuffer());
+            handle->Close();
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6dcc
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::PlayBgm(int bgmId)
+{
+    if (bgmId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.MusicStop(-1);
+        m_redSound.SetMusicPhraseStop(REDSOUND_MUSIC_PHRASE_STOP_OFF);
+        m_redSound.MusicPlay(bgmId, 0x7F, 0);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6d4c
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::CrossPlayBgm(int bgmId, int crossFrames)
+{
+    if (bgmId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.SetMusicPhraseStop(REDSOUND_MUSIC_PHRASE_STOP_OFF);
+        m_redSound.MusicCrossPlay(bgmId, 0x7F, crossFrames);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6ce4
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::PlayNextBgm(int bgmId)
+{
+    if (bgmId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.MusicNextPlay(bgmId, 0x7F, 0);
+        m_redSound.SetMusicPhraseStop(REDSOUND_MUSIC_PHRASE_STOP_ON);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6cbc
+ * PAL Size: 40b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopBgm()
+{
+    m_redSound.MusicStop(-1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6c90
+ * PAL Size: 44b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::FadeOutBgm(int fadeFrames)
+{
+    m_redSound.MusicFadeOut(-1, fadeFrames);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6a20
+ * PAL Size: 624b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadBlock()
+{
+    char sePath[256];
+
+    LoadWaveASync(0, 0, 1);
+    LoadWaveASync(500, 1, 1);
+
+    for (int i = 0; i < 4; i++) {
+        sprintf(sePath, "dvd/sound/se/block/se%03d.seb", i);
+        CFile::CHandle* handle = File.Open(sePath, 0, CFile::PRI_LOW);
+        if (handle != 0) {
+            handle->Read();
+            handle->SyncCompleted();
+            m_redSound.SetSeBlockData(i, File.GetBuffer());
+            handle->Close();
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c69b8
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::FreeBlock()
+{
+    m_redSound.ClearWaveBank(500);
+    m_redSound.ClearWaveBank(0);
+    for (int i = 0; i < 4; i++) {
+        m_redSound.SetSeBlockData(i, 0);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c68a4
+ * PAL Size: 276b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadSe(int seId)
+{
+    if (seId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else if (m_redSound.ReentrySeSepData(seId) == -1) {
+        char sePath[264];
+        sprintf(sePath, "dvd/sound/se/sep/se%06d.sep", seId);
+        CFile::CHandle* handle = File.Open(sePath, 0, CFile::PRI_LOW);
+        if (handle != 0) {
+            handle->Read();
+            handle->SyncCompleted();
+            m_redSound.SetSeSepData(File.GetBuffer());
+            handle->Close();
+            if (static_cast<unsigned int>(System.m_execParam) >= 1U) {
+                System.Printf("\x1B[31mMerge: \x95\x88\x96\xCA\x82\xF0" "DVD\x82\xA9\x82\xE7\x93\xC7\x82\xDD\x8D\x9E"
+                    "\x82\xDD\x82\xDC\x82\xB5\x82\xBD\x81\x42%d\n\x1B[0m", seId);
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6850
+ * PAL Size: 84b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadSe(void* seData)
+{
+#if TARGET_PC
+    // the .sep header as read is big-endian (CRedDriver::SetSeSepData swaps its own copy)
+    if (m_redSound.ReentrySeSepData(static_cast<int>(__builtin_bswap32(static_cast<u32>(RedSeSepHeadFromData(seData)->m_seNo)))) == -1) {
+#else
+    if (m_redSound.ReentrySeSepData(RedSeSepHeadFromData(seData)->m_seNo) == -1) {
+#endif /* TARGET_PC */
+        m_redSound.SetSeSepData(seData);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c66bc
+ * PAL Size: 404b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadWave(int waveId)
+{
+    CFile::CHandle*& waveFile = m_waveFile;
+
+    if (waveId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        if (m_redSound.ReentryWaveData(waveId) == -1) {
+            if (waveId < 0) {
+                System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+            } else if (m_redSound.ReentryWaveData(waveId) == -1) {
+                if (waveFile != 0) {
+                    waveFile->Close();
+                    waveFile = 0;
+                    System.Printf("\x94\x67\x8C\x60\x83\x66\x81\x5B\x83\x5E\x82\xCC\x93\x5D\x91\x97\x92\x86\x82\xC9"
+                        "\x83\x4C\x83\x83\x83\x93\x83\x5A\x83\x8B\x82\xB3\x82\xEA\x82\xDC\x82\xB5\x82\xBD"
+                        "\x81\x42\n");
+                }
+
+                m_redSound.SetWaveData(-1, nullptr, 0);
+
+                char wavePath[260];
+                sprintf(wavePath, "dvd/sound/wave/wave%04d.wd", waveId);
+                waveFile = File.Open(wavePath, 0, CFile::PRI_LOW);
+
+                if (waveFile != 0) {
+                    m_waveRemain = waveFile->GetLength();
+                    m_waveOffset = 0;
+                    m_waveState = 0;
+                    m_waveID = -1;
+                    m_waveSyncMode = 1;
+                    while (((u32)__cntlzw((u32)waveFile) >> 5) == 0) {
+                        loadWaveFrame();
+                    }
+                }
+            }
+
+            if (static_cast<unsigned int>(System.m_execParam) >= 1U) {
+                System.Printf("\x1B[31mMerge: \x94\x67\x8C\x60\x82\xF0" "DVD\x82\xA9\x82\xE7\x93\xC7\x82\xDD\x8D\x9E"
+                    "\x82\xDD\x82\xDC\x82\xB5\x82\xBD\x81\x42%d\n\x1B[0m", waveId);
+            }
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6614
+ * PAL Size: 168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadWave(void* waveData)
+{
+    CFile::CHandle*& waveFile = m_waveFile;
+
+#if TARGET_PC
+    // the .wd header as read is big-endian (CRedEntry::SetWaveData swaps it on the wave thread)
+    if (m_redSound.ReentryWaveData(static_cast<short>(__builtin_bswap16(static_cast<u16>(RedWaveHeadFromData(waveData)->m_waveNo)))) == -1) {
+#else
+    if (m_redSound.ReentryWaveData(RedWaveHeadFromData(waveData)->m_waveNo) == -1) {
+#endif /* TARGET_PC */
+        if (waveFile != 0) {
+            waveFile->Close();
+            waveFile = 0;
+            System.Printf("\x94\x67\x8C\x60\x83\x66\x81\x5B\x83\x5E\x82\xCC\x93\x5D\x91\x97\x92\x86\x82\xC9"
+                "\x83\x4C\x83\x83\x83\x93\x83\x5A\x83\x8B\x82\xB3\x82\xEA\x82\xDC\x82\xB5\x82\xBD"
+                "\x81\x42\n");
+        }
+        m_redSound.SetWaveData(-1, nullptr, 0);
+        m_redSound.SetWaveData(-1, waveData, -1);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c65cc
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::FreeWave(int waveId)
+{
+    if (waveId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.ClearWaveData(waveId);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c64f0
+ * PAL Size: 220b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopAndFreeAllSe(int clearMode)
+{
+    if (clearMode != 0) {
+        m_redSound.SeStop(-1);
+        m_redSound.ClearSeSepData(-1);
+        m_redSound.ClearWaveData(-3);
+    } else {
+        m_redSound.SeStopMG(m_noFreeSeGroups[0], m_noFreeSeGroups[1], m_noFreeSeGroups[2],
+                            m_noFreeSeGroups[3]);
+        m_redSound.ClearSeSepDataMG(m_noFreeSeGroups[0], m_noFreeSeGroups[1], m_noFreeSeGroups[2],
+                                    m_noFreeSeGroups[3]);
+        m_redSound.ClearWaveDataM(m_noFreeWaves[0], m_noFreeWaves[1], m_noFreeWaves[2],
+                                  m_noFreeWaves[3]);
+    }
+
+    m_seCount = 10000000;
+    memset(m_seWork, 0, sizeof(m_seWork));
+    memset(m_noFreeSeGroups, 0xFF, sizeof(m_noFreeSeGroups));
+    memset(m_noFreeWaves, 0xFF, sizeof(m_noFreeWaves));
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c63b8
+ * PAL Size: 312b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+#if TARGET_PC
+extern "C" void port_snd_play_note(int seNo, int pan, int volume, void* caller);   // a discovery aid
+__attribute__((noinline))
+#endif /* TARGET_PC */
+int CSound::PlaySe(int seNo, int pan, int volume, int fadeFrames)
+{
+    int seId;
+#if TARGET_PC
+    port_snd_play_note(seNo, pan, volume, __builtin_return_address(0));
+#endif /* TARGET_PC */
+
+    if (seNo < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+        return -1;
+    } else if (seNo < 4000) {
+        seId = m_redSound.SePlay(seNo / 1000, seNo % 1000, pan, volume & ~((-fadeFrames | fadeFrames) >> 0x1F), 0);
+        if (fadeFrames != 0) {
+            m_redSound.SeVolume(seId, volume, fadeFrames);
+        }
+    } else {
+        seId = m_redSound.SePlay(-1, seNo, pan, volume & ~((-fadeFrames | fadeFrames) >> 0x1F), 0);
+        if (fadeFrames != 0) {
+            m_redSound.SeVolume(seId, volume, fadeFrames);
+        }
+    }
+
+    return seId;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6370
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopSe(int seId)
+{
+    if (seId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.SeStop(seId);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c6328
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::FadeOutSe(int seId, int fadeFrames)
+{
+    if (seId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.SeFadeOut(seId, fadeFrames);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CSound::ChangeSeVolume(int seId, int volume, int frames)
+{
+    if (seId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.SeVolume(seId, volume, frames);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CSound::ChangeSePan(int seId, int pan, int frames)
+{
+    if (seId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        m_redSound.SePan(seId, pan, frames);
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c601c
+ * PAL Size: 780b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::calcVolumePan(CSound::CSe3D* se3D, int& outVolume, int& outPan)
+{
+    float distScale;
+    float scaledDistSq;
+    float scaledFarSq;
+    float nearDist;
+    int lineHit;
+    int panX;
+    int clampedPanX;
+    float nearestDistance;
+    float nearestT;
+    Vec nearestPoint;
+
+    if (se3D->m_lineIndex >= 0) {
+        lineHit = m_lines[se3D->m_lineIndex].Calc(
+            &nearestPoint, &nearestDistance, (u32*)0, &nearestT, reinterpret_cast<Vec*>(&CameraPcs.m_target.x),
+            se3D->m_farDistance);
+        if (lineHit != 0) {
+            PSMTXMultVec(CameraPcs.GetViewMatrix(), &nearestPoint, &nearestPoint);
+            if (nearestDistance < se3D->m_nearDistance) {
+                outVolume = 0x7F;
+            } else {
+                nearDist = se3D->m_nearDistance;
+                outVolume = 0x7F - (int)(127.0f * ((nearestDistance - nearDist) / (se3D->m_farDistance - nearDist)));
+            }
+
+            panX = (int)nearestPoint.x;
+            if (panX < -0x38) {
+                clampedPanX = -0x38;
+            } else {
+                clampedPanX = 0x38;
+                if (panX <= 0x38) {
+                    clampedPanX = panX;
+                }
+            }
+            outPan = clampedPanX + 0x40;
+        } else {
+            outVolume = 0;
+            outPan = 0x40;
+        }
+    } else if ((0.0f == se3D->m_nearDistance) && (0.0f == se3D->m_farDistance)) {
+        outVolume = 0x7F;
+        outPan = 0x40;
+    } else {
+        distScale = 1.0f;
+        if (static_cast<int>(Game.m_gameWork.m_soundOptionFlag) != 0) {
+            switch (Game.m_gameWork.m_bossArtifactStageIndex) {
+            case 8:
+            case 0xE:
+                distScale = 5.0f;
+                break;
+            default:
+                distScale = 3.0f;
+                break;
+            }
+        }
+
+        PSMTXMultVec(CameraPcs.GetViewMatrix(), &se3D->m_position, &nearestPoint);
+        scaledDistSq = distScale * PSVECSquareDistance(reinterpret_cast<Vec*>(&CameraPcs.m_target.x), &se3D->m_position);
+        scaledFarSq = distScale * (se3D->m_farDistance * (se3D->m_farDistance * distScale));
+        if (scaledDistSq < scaledFarSq) {
+            float scaledNearSq = distScale * (se3D->m_nearDistance * (se3D->m_nearDistance * distScale));
+            if (scaledDistSq < scaledNearSq) {
+                outVolume = 0x7F;
+            } else {
+                outVolume = 0x7F - (int)(127.0f * ((scaledDistSq - scaledNearSq) / (scaledFarSq - scaledNearSq)));
+            }
+        } else {
+            outVolume = 0;
+        }
+
+        if (Game.m_currentMapId == 0x21) {
+            panX = (int)(nearestPoint.x / 2.5f);
+            if (panX < -0x38) {
+                clampedPanX = -0x38;
+            } else {
+                clampedPanX = 0x38;
+                if (panX <= 0x38) {
+                    clampedPanX = panX;
+                }
+            }
+            outPan = clampedPanX + 0x40;
+        } else {
+            panX = (int)nearestPoint.x;
+            if (panX < -0x38) {
+                clampedPanX = -0x38;
+            } else {
+                clampedPanX = 0x38;
+                if (panX <= 0x38) {
+                    clampedPanX = panX;
+                }
+            }
+            outPan = clampedPanX + 0x40;
+        }
+    }
+
+#if TARGET_PC
+    // town_split (sealed): the volume that starts and stops the sound is the loudest over the seats'
+    // listeners; the pan stays the shared camera's (port/p5/audio_listener.h)
+    if (port_snd_sim_on()) {
+        outVolume = port_snd_sim_volume(this, se3D, outVolume);
+    }
+#endif /* TARGET_PC */
+    if (outVolume > m_curMusicVolume) {
+        outVolume = m_curMusicVolume;
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline CSound::CSe3D* CSound::searchSe3D(int se3dHandle)
+{
+    CSe3D* se = m_seWork;
+    for (int i = 0; i < 128; i++, se++) {
+        if (se->m_bits.m_active && se->m_handle == se3dHandle) {
+            return se;
+        }
+    }
+    return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5e2c
+ * PAL Size: 496b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CSound::PlaySe3D(int soundId, Vec* pos, float nearDistance, float farDistance, int fadeFrames)
+{
+    CSe3D* se;
+    int loopCount;
+    int slot;
+    int volume;
+    int pan;
+
+    if (soundId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+        return -1;
+    }
+
+    se = m_seWork;
+
+    for (loopCount = 0x80; loopCount != 0; loopCount--, se++) {
+        if (se->m_bits.m_active) {
+            continue;
+        }
+
+        se->m_bits.m_active = 1;
+        se->m_bits.m_paused = 0;
+        se->m_soundId = soundId;
+        slot = m_seCount;
+        m_seCount = slot + 1;
+        se->m_handle = slot;
+
+        se->m_nearDistance = nearDistance;
+        se->m_farDistance = farDistance;
+        se->m_position = *pos;
+        se->m_lineIndex = -1;
+
+        calcVolumePan(se, volume, pan);
+        se->m_volume = static_cast<u8>(volume);
+        se->m_pan = static_cast<u8>(pan);
+        se->m_group = -1;
+
+        se->m_playId = PlaySe(soundId, pan, volume, fadeFrames);
+        return se->m_handle;
+    }
+
+    return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5c58
+ * PAL Size: 468b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CSound::PlaySe3DLine(int soundId, int lineIndex, float nearDistance, float farDistance, int fadeFrames)
+{
+    CSe3D* se;
+    int loopCount;
+    int slot;
+    int volume;
+    int pan;
+
+    if (soundId < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+        return -1;
+    }
+
+    se = m_seWork;
+
+    for (loopCount = 0x80; loopCount != 0; loopCount--, se++) {
+        if (se->m_bits.m_active) {
+            continue;
+        }
+
+        se->m_bits.m_active = 1;
+        se->m_bits.m_paused = 0;
+        se->m_soundId = soundId;
+        slot = m_seCount;
+        m_seCount = slot + 1;
+        se->m_handle = slot;
+
+        se->m_nearDistance = nearDistance;
+        se->m_farDistance = farDistance;
+        se->m_lineIndex = static_cast<s8>(lineIndex);
+
+        calcVolumePan(se, volume, pan);
+        se->m_volume = static_cast<u8>(volume);
+        se->m_pan = static_cast<u8>(pan);
+        se->m_group = -1;
+
+        se->m_playId = PlaySe(soundId, pan, volume, fadeFrames);
+        return se->m_handle;
+    }
+
+    return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5b7c
+ * PAL Size: 220b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetSe3DGroup(int se3dHandle, int group)
+{
+    if (se3dHandle < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        CSe3D* se = searchSe3D(se3dHandle);
+        if (se != 0) {
+            se->m_group = group;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5a08
+ * PAL Size: 372b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopSe3DGroup(int group)
+{
+    CSe3D* se = m_seWork;
+    for (u32 i = 0; i < 128; i++, se++) {
+        if (se->m_bits.m_active && se->m_group >= 0 && se->m_group == group) {
+            StopSe3D(se->m_handle);
+            se->m_bits.m_active = 0;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c58e8
+ * PAL Size: 288b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopSe3D(int se3dHandle)
+{
+    if (se3dHandle < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        CSe3D* se = searchSe3D(se3dHandle);
+        if (se != 0) {
+            StopSe(se->m_playId);
+            se->m_bits.m_active = 0;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c57c8
+ * PAL Size: 288b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::FadeOutSe3D(int se3dHandle, int fadeFrames)
+{
+    if (se3dHandle < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        CSe3D* se = searchSe3D(se3dHandle);
+        if (se != 0) {
+            FadeOutSe(se->m_playId, fadeFrames);
+            se->m_bits.m_active = 0;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c56d8
+ * PAL Size: 240b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::ChangeSe3DPos(int se3dHandle, Vec* position)
+{
+    if (se3dHandle < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        CSe3D* se = searchSe3D(se3dHandle);
+        if (se != 0) {
+            se->m_position = *position;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c55f0
+ * PAL Size: 232b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::ChangeSe3DPitch(int se3dHandle, int pitch, int frames)
+{
+    if (se3dHandle < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        CSe3D* se = searchSe3D(se3dHandle);
+        if (se != 0) {
+            m_redSound.SePitch(se->m_playId, pitch << 8, frames);
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c558c
+ * PAL Size: 100b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Clear3DLine(int lineIndex)
+{
+    if ((u32)lineIndex >= 8) {
+        System.Printf("CSound: \x83\x89\x83\x43\x83\x93\x82\xaa\x91\xbd\x82\xb7\x82\xac\x82\xdc\x82\xb7"
+            "\x81\x42\n");
+    }
+
+    m_lines[lineIndex].pointCount = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5508
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::Add3DLine(int lineIndex, Vec* position)
+{
+    if (m_lines[lineIndex].pointCount < 10) {
+        u32 pointCount = m_lines[lineIndex].pointCount;
+        m_lines[lineIndex].pointCount = pointCount + 1;
+        m_lines[lineIndex].points[pointCount] = *position;
+        m_lines[lineIndex].CalcBound();
+    } else {
+        System.Printf("CSound: \x83\x89\x83\x43\x83\x93\x82\xcc\x92\xb8\x93\x5F\x82\xaa\x91\xbd\x82\xb7"
+            "\x82\xac\x82\xdc\x82\xb7\x81\x42\n");
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c54ac
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetReverb(int reverb, int depth)
+{
+    m_redSound.SetReverb(1, reverb);
+    m_redSound.SetReverbDepth(1, depth, 0xF);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5318
+ * PAL Size: 404b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::LoadStream(int streamID)
+{
+    if (streamID < 0) {
+        System.Printf("Sound: -1\x82\xaa\x93\x6E\x82\xb3\x82\xea\x82\xdc\x82\xb5\x82\xbd\x81\x42\n");
+    } else {
+        bool isPlaying = false;
+
+        if (m_streamPlaying != 0) {
+            if (m_redSound.StreamPlayState(m_streamID) != 0) {
+                isPlaying = true;
+            }
+        }
+
+        if (isPlaying) {
+            m_redSound.StreamStop(m_streamID);
+        }
+
+        if (m_streamFile != 0) {
+            m_streamFile->Close();
+            m_streamFile = 0;
+        }
+
+        m_streamPlaying = 0;
+
+        char streamPath[252];
+        sprintf(streamPath, "dvd/sound/stream/str%04d.str", streamID);
+        m_streamFile = File.Open(streamPath, 0, CFile::PRI_LOW);
+        if (m_streamFile != 0) {
+            CFile::CHandle* streamFile = m_streamFile;
+            streamFile->SetReadSize(0x20000, 0);
+            m_streamFile->Read();
+            m_streamFile->SyncCompleted();
+            memcpy(m_streamBuffer, File.GetBuffer(), 0x20000);
+            m_streamOffset = 0x20000;
+            m_streamHalf = 0;
+            m_streamRemain = m_streamFile->GetLength() - 0x20000;
+            m_streamState = 0;
+            m_streamWaveID = streamID;
+            m_streamFile->Close();
+            m_streamFile = 0;
+        }
+    }
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800C51F8
+ * PAL Size: 288b
+ * EN Address: 0x800C4A80
+ * EN Size: 252b
+ * JP Address: 0x800C2934
+ * JP Size: 252b
+ */
+void CSound::PlayStreamASync()
+{
+    char streamPath[252];
+    sprintf(streamPath, "dvd/sound/stream/str%04d.str", m_streamWaveID);
+
+    m_streamFile = File.Open(streamPath, 0, CFile::PRI_LOW);
+    if (m_streamFile == 0) {
+        return;
+    }
+
+    int streamId = m_streamWaveID;
+    int volume;
+    switch (streamId) {
+    case 2:
+    case 3:
+    case 4:
+    case 6:
+        volume = 0x7f;
+#ifdef VERSION_GCCP01
+        if (streamId == 6) {
+            volume = 0x70;
+        }
+#endif
+        break;
+    case 1:
+    case 5:
+        int bgmVolume;
+        bgmVolume = m_bgmMasterVolume;
+        volume = bgmVolume;
+#ifdef VERSION_GCCP01
+        if (streamId == 1) {
+            volume = bgmVolume - (bgmVolume * 0x19) / 0x7f;
+        }
+#endif
+        break;
+    default:
+        volume = m_seMasterVolume;
+        break;
+    }
+#ifndef VERSION_GCCP01
+    if (streamId == 1) {
+        volume -= 0x19;
+    }
+    if (streamId == 6) {
+        volume -= 0x0f;
+    }
+#endif
+    void* streamBuffer = m_streamBuffer;
+    CRedSound* redSound = &m_redSound;
+    int streamNo = redSound->StreamPlay(streamBuffer, 0x20000, 0x40, volume < 0 ? 0 : (volume <= 0x7f ? volume : 0x7f));
+    m_streamID = streamNo;
+    m_streamPlaying = 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5164
+ * PAL Size: 148b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::StopStream()
+{
+    if (IsPlayStream()) {
+        m_redSound.StreamStop(m_streamID);
+    }
+
+    if (m_streamFile != 0) {
+        m_streamFile->Close();
+        m_streamFile = 0;
+    }
+    m_streamPlaying = 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5130
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::SetStreamVolume(int volume, int frames)
+{
+    m_redSound.StreamVolume(-1, volume, frames);
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline bool CSound::IsPlayStream()
+{
+    return m_streamPlaying != 0 && m_redSound.StreamPlayState(m_streamID) != 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c50c8
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::PauseAllSe(int pause)
+{
+    m_redSound.SePause(-1, static_cast<u32>(-pause | pause) >> 31);
+    m_redSound.StreamPause(-1, (-static_cast<u32>(pause) | static_cast<u32>(pause)) >> 31);
+    m_pauseAllSe = pause;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c5050
+ * PAL Size: 120b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::AddNoFreeSeGroup(int group)
+{
+    for (int i = 0; i < 4; i++) {
+        if (m_noFreeSeGroups[i] == -1) {
+            m_noFreeSeGroups[i] = static_cast<s16>(group);
+            return;
+        }
+    }
+
+    if ((unsigned int)System.m_execParam < 1) {
+        return;
+    }
+
+    System.Printf("\x82\xb1\x82\xea\x88\xc8\x8f\xe3noFreeSeGroup\x82\xf0\x92\xc7\x89\xc1\x82\xc5"
+        "\x82\xab\x82\xdc\x82\xb9\x82\xf1\x81\x42\n");
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x800c4fd8
+ * PAL Size: 120b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CSound::AddNoFreeWave(int wave)
+{
+    for (int i = 0; i < 4; i++) {
+        if (m_noFreeWaves[i] == -1) {
+            m_noFreeWaves[i] = static_cast<s16>(wave);
+            return;
+        }
+    }
+
+    if ((unsigned int)System.m_execParam < 1) {
+        return;
+    }
+
+    System.Printf("\x82\xb1\x82\xea\x88\xc8\x8f\xe3noFreeWaev\x82\xf0\x92\xc7\x89\xc1\x82\xc5"
+        "\x82\xab\x82\xdc\x82\xb9\x82\xf1\x81\x42\n");
+}
+
+/*
+ * --INFO--
+ * Address:	TODO
+ * Size:	TODO
+ */
+inline void CSound::WaitASync()
+{
+    while (m_redSound.ReportStandby(0) != 0) {
+#if TARGET_PC
+        // waits for RedSound's standby work, done on its own thread (on the console that thread
+        // runs off the AI/ARAM interrupts mid-spin); a fiber spinning here never yields
+        port_spin_wait();
+#endif
+    }
+}

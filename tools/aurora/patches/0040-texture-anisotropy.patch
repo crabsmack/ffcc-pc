@@ -1,0 +1,235 @@
+ffcc-pc patch 0040: a minimum anisotropy for the game's linear-filtered textures
+
+Why: anisotropic filtering as an option. Every mipmapped game
+texture asks for GX_LIN_MIP_LIN with GX_ANISO_1 (game/src/textureman.cpp CTexture::InitTexObj, and all
+15 GXInitTexObjLOD calls in game/src), and wgpu_aniso maps GX_ANISO_1 to 1, so the config's
+maxTextureAnisotropy (16) never applied: the port sampled every texture at anisotropy 1, and the
+floors and paths FFCC's high camera sees at a glancing angle blurred with distance
+. Measured (the dungeon
+corpus run to row 5,310, 2026-12-03): 8,294,567 texture binds, 2,778,187 GX_NEAR and 5,516,380
+GX_LINEAR, none mipmapped (InitTexObj mipmaps only m_maxLod > 1, and C4/C8 textures never): a
+trilinear-only minimum created no anisotropic sampler at all.
+
+What: aurora_set_texture_anisotropy(level) (new header include/aurora/anisotropy.h; 1 by default,
+upstream's behaviour). TextureBind::get_descriptor gives a texture max(level, what the game asked for)
+when it is sampled trilinear (GX_LIN_MIP_LIN, linear magnification) with mipmaps and without arbitrary
+mipmaps (levels that are an effect keep the GameCube's level of detail, as upstream already does for
+the game's own anisotropy), and gives `level` to a bilinear texture without mipmaps (GX_LINEAR
+minification and magnification) at its one level: the mipmap filter linear (WebGPU's rule above 1),
+the LOD still clamped to 0, so the anisotropic footprint is taken from the base level. A texture
+asking for nearest keeps it (WebGPU needs every filter linear above 1), and a replacement texture
+keeps upstream's sampling. Render-only by construction: the game's texture object in MEM1 still says GX_ANISO_1; only
+the host sampler differs (§4: an option must not write MEM1, or peers with different settings show
+different digests online). aurora_get_anisotropy_stats(): samplers created (and with anisotropy > 1),
+binds given anisotropy > 1, arbitrary-mip binds kept at 1, arbitrary-mip binds given it (0).
+
+
+
+diff --git a/include/aurora/anisotropy.h b/include/aurora/anisotropy.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/anisotropy.h
+@@ -0,0 +1,48 @@
++#ifndef AURORA_ANISOTROPY_H
++#define AURORA_ANISOTROPY_H
++
++/*
++ * ffcc-pc patch 0040: a minimum anisotropy for the game's linear-filtered textures, and its counters.
++ *
++ * aurora_set_texture_anisotropy(level): from now on, a texture sampled with GX_LIN_MIP_LIN and a linear
++ * magnification filter, with mipmaps and without arbitrary mipmaps (levels that are an effect, not a
++ * downscale), is sampled with max(level, the anisotropy the game asked for) (WebGPU: 1 to 16), and a
++ * texture without mipmaps sampled GX_LINEAR (minification and magnification; not a replacement) with
++ * `level` at its one level (the LOD clamped to 0, as before). 1 (the
++ * default) is upstream's behaviour: the game's GX_ANISO_1 samples at 1. Nothing the game wrote changes:
++ * the texture object in its memory still says GX_ANISO_1; only the host sampler differs.
++ *
++ * aurora_get_anisotropy_stats(): counts since start. samplers = host samplers created for GX textures;
++ * samplers_aniso = of those, created with an anisotropy above 1; binds_aniso = texture binds given an
++ * anisotropy above 1; arbitrary_kept = binds of arbitrary-mip textures left at 1 while a level above 1
++ * was set; arbitrary_given = binds of arbitrary-mip textures given an anisotropy above 1 (0 by
++ * construction: the check's invariant); binds, binds_mipped and binds_by_min say how many binds could
++ * take it at all (binds_mipped: the trilinear ones; a GX_LINEAR texture without mipmaps takes it too).
++ */
++#ifdef __cplusplus
++#include <cstdint>
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++typedef struct AuroraAnisotropyStats {
++  uint64_t samplers;
++  uint64_t samplers_aniso;
++  uint64_t binds_aniso;
++  uint64_t arbitrary_kept;
++  uint64_t arbitrary_given;
++  uint64_t binds;            /* texture binds (sampler descriptors computed for GX textures) */
++  uint64_t binds_mipped;     /* of those, with mipmaps enabled and not arbitrary */
++  uint64_t binds_by_min[8];  /* binds by the game's minification filter (GXTexFilter: NEAR .. LIN_MIP_LIN) */
++} AuroraAnisotropyStats;
++
++void aurora_set_texture_anisotropy(uint16_t level);
++uint16_t aurora_get_texture_anisotropy(void);
++void aurora_get_anisotropy_stats(AuroraAnisotropyStats* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/gfx/texture.cpp b/lib/gfx/texture.cpp
+--- a/lib/gfx/texture.cpp
++++ b/lib/gfx/texture.cpp
+@@ -4,11 +4,13 @@
+ #include "../internal.hpp"
+ #include "../webgpu/gpu.hpp"
+ #include "aurora/aurora.h"
++#include "aurora/anisotropy.h"
+ #include "texture.hpp"
+ #include "texture_convert.hpp"
+ #include "../gx/gx_fmt.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <utility>
+@@ -20,6 +22,18 @@
+ namespace aurora::gfx {
+ using webgpu::g_device;
+ using webgpu::g_queue;
++
++// ffcc-pc patch 0040 (aurora/anisotropy.h): the minimum anisotropy and its counters (the samplers'
++// counts are kept by sampler_ref, resource_cache.cpp)
++std::atomic<uint16_t> g_minAnisotropy{1};
++std::atomic<uint64_t> g_anisoBinds{0};
++std::atomic<uint64_t> g_anisoArbitraryKept{0};
++std::atomic<uint64_t> g_anisoArbitraryGiven{0};
++std::atomic<uint64_t> g_anisoBindsAll{0};
++std::atomic<uint64_t> g_anisoBindsMipped{0};
++std::atomic<uint64_t> g_anisoBindsByMin[8]{};
++extern std::atomic<uint64_t> g_samplersCreated;
++extern std::atomic<uint64_t> g_samplersAniso;
+ 
+ namespace {
+ constexpr Module Log{"aurora::gfx"};
+@@ -307,6 +321,12 @@
+   auto [minFilter, mipFilter] = wgpu_filter_mode(texObj.min_filter());
+   auto [magFilter, _] = wgpu_filter_mode(texObj.mag_filter());
+   const bool mipsEnabled = mipFilter != wgpu::MipmapFilterMode::Undefined;
++  // ffcc-pc patch 0040: what the binds could take
++  g_anisoBindsAll.fetch_add(1, std::memory_order_relaxed);
++  g_anisoBindsByMin[static_cast<u32>(texObj.min_filter()) & 7].fetch_add(1, std::memory_order_relaxed);
++  if (mipsEnabled && !(ref && ref->hasArbitraryMips)) {
++    g_anisoBindsMipped.fetch_add(1, std::memory_order_relaxed);
++  }
+   float minLod = texObj.min_lod();
+   float maxLod = texObj.max_lod();
+   u16 maxAnisotropy = wgpu_aniso(texObj.max_aniso());
+@@ -320,12 +340,40 @@
+     minLod = 0.f;
+     maxLod = 0.f;
+   }
++  // ffcc-pc patch 0040: the minimum anisotropy for the game's linear-filtered textures: trilinear ones
++  // with real mipmaps, and bilinear ones without (GX_LINEAR: every linear bind of the dungeon route,
++  // which mipmaps nothing), at their one level (the LOD stays clamped to 0). WebGPU needs every filter
++  // linear above 1, so a texture asking for nearest keeps the game's look; arbitrary mipmaps (an
++  // effect) and replacement textures keep upstream's sampling.
++  const u16 minAniso = g_minAnisotropy.load(std::memory_order_relaxed);
+-  if ((ref && ref->hasArbitraryMips) || !mipsEnabled) {
++  if (ref && ref->hasArbitraryMips) {
++    if (minAniso > 1 && mipsEnabled) {
++      g_anisoArbitraryKept.fetch_add(1, std::memory_order_relaxed);
++    }
+     maxAnisotropy = 1;
++  } else if (!mipsEnabled) {
++    maxAnisotropy = 1;
++    if (minAniso > 1 && !(ref && ref->isReplacement) && minFilter == wgpu::FilterMode::Linear &&
++        magFilter == wgpu::FilterMode::Linear) {
++      maxAnisotropy = minAniso;
++      mipFilter = wgpu::MipmapFilterMode::Linear;
++    }
+-  } else if (maxAnisotropy > 1) {
+-    magFilter = wgpu::FilterMode::Linear;
+-    minFilter = wgpu::FilterMode::Linear;
+-    mipFilter = wgpu::MipmapFilterMode::Linear;
++  } else {
++    if (minAniso > maxAnisotropy && minFilter == wgpu::FilterMode::Linear && magFilter == wgpu::FilterMode::Linear &&
++        mipFilter == wgpu::MipmapFilterMode::Linear) {
++      maxAnisotropy = minAniso;
++    }
++    if (maxAnisotropy > 1) {
++      magFilter = wgpu::FilterMode::Linear;
++      minFilter = wgpu::FilterMode::Linear;
++      mipFilter = wgpu::MipmapFilterMode::Linear;
++    }
++  }
++  if (maxAnisotropy > 1) {
++    g_anisoBinds.fetch_add(1, std::memory_order_relaxed);
++    if (ref && ref->hasArbitraryMips) {
++      g_anisoArbitraryGiven.fetch_add(1, std::memory_order_relaxed);
++    }
+   }
+   return {
+       .label = "Generated Filtering Sampler",
+@@ -341,3 +389,26 @@
+   };
+ }
+ } // namespace aurora::gfx
++
++// ffcc-pc patch 0040 (aurora/anisotropy.h)
++void aurora_set_texture_anisotropy(uint16_t level) {
++  aurora::gfx::g_minAnisotropy.store(std::clamp<uint16_t>(level, 1, 16), std::memory_order_relaxed);
++}
++
++uint16_t aurora_get_texture_anisotropy(void) { return aurora::gfx::g_minAnisotropy.load(std::memory_order_relaxed); }
++
++void aurora_get_anisotropy_stats(AuroraAnisotropyStats* out) {
++  if (out == nullptr) {
++    return;
++  }
++  out->samplers = aurora::gfx::g_samplersCreated.load(std::memory_order_relaxed);
++  out->samplers_aniso = aurora::gfx::g_samplersAniso.load(std::memory_order_relaxed);
++  out->binds_aniso = aurora::gfx::g_anisoBinds.load(std::memory_order_relaxed);
++  out->arbitrary_kept = aurora::gfx::g_anisoArbitraryKept.load(std::memory_order_relaxed);
++  out->arbitrary_given = aurora::gfx::g_anisoArbitraryGiven.load(std::memory_order_relaxed);
++  out->binds = aurora::gfx::g_anisoBindsAll.load(std::memory_order_relaxed);
++  out->binds_mipped = aurora::gfx::g_anisoBindsMipped.load(std::memory_order_relaxed);
++  for (int i = 0; i < 8; ++i) {
++    out->binds_by_min[i] = aurora::gfx::g_anisoBindsByMin[i].load(std::memory_order_relaxed);
++  }
++}
+diff --git a/lib/gfx/resource_cache.cpp b/lib/gfx/resource_cache.cpp
+--- a/lib/gfx/resource_cache.cpp
++++ b/lib/gfx/resource_cache.cpp
+@@ -4,6 +4,7 @@
+ #include "hash.hpp"
+ #include "../webgpu/gpu.hpp"
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <mutex>
+@@ -104,12 +105,21 @@
+   return it->second.bindGroup;
+ }
+ 
++// ffcc-pc patch 0040: read by aurora_get_anisotropy_stats (texture.cpp)
++std::atomic<uint64_t> g_samplersCreated{0};
++std::atomic<uint64_t> g_samplersAniso{0};
++
+ wgpu::Sampler sampler_ref(const wgpu::SamplerDescriptor& descriptor) {
+   const auto id = xxh3_hash(descriptor);
+   std::lock_guard lock{g_samplerCacheMutex};
+   auto it = g_cachedSamplers.find(id);
+   if (it == g_cachedSamplers.end()) {
+     it = g_cachedSamplers.try_emplace(id, webgpu::g_device.CreateSampler(&descriptor)).first;
++    // ffcc-pc patch 0040: the samplers' counts (aurora/anisotropy.h)
++    g_samplersCreated.fetch_add(1, std::memory_order_relaxed);
++    if (descriptor.maxAnisotropy > 1) {
++      g_samplersAniso.fetch_add(1, std::memory_order_relaxed);
++    }
+   }
+   return it->second;
+ }

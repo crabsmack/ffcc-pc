@@ -1,0 +1,140 @@
+ffcc-pc patch 0041: the area resampler only downscales, and the resamples' counts
+
+Why: a better downscale as an option. Aurora resamples
+the EFB into the present's viewport with g_Resampler, bilinear by default; with resolution=4x in a
+1080p window that is a 2-tap bilinear downscale of a 2560x1792 EFB, which drops most of the
+supersampling. Upstream has an area sampler
+(aurora_set_resampler(SAMPLER_AREA): every source pixel a target pixel covers, weighted by the covered
+area) that the port never called. Magnifying with it (an EFB smaller than the window, e.g. 1x in a
+1080p window) would draw blocks where bilinear smooths, so it should only downscale.
+
+What: resample_uniform takes the source's size (record_present passes the EFB's); with the area
+sampler set, a present whose source is smaller than its target on either axis is drawn bilinear, as
+upstream's default; at 1:1 both samplers are the identity. aurora_get_resample_stats() (new header
+include/aurora/resample_stats.h): present resamples recorded, drawn with the area sampler, and area
+asked but skipped (magnifying). Render-only: the present's resample reads the EFB after the game's frame,
+nothing goes back to the game.
+
+
+
+diff --git a/include/aurora/resample_stats.h b/include/aurora/resample_stats.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/resample_stats.h
+@@ -0,0 +1,34 @@
++#ifndef AURORA_RESAMPLE_STATS_H
++#define AURORA_RESAMPLE_STATS_H
++
++/*
++ * ffcc-pc patch 0041: the area resampler only downscales, and the present resamples' counts.
++ *
++ * aurora_set_resampler(SAMPLER_AREA) (upstream) box-filters the EFB into the present's viewport. Upstream
++ * runs it at any ratio; with this patch it runs only where the source is at least the target's size on
++ * both axes (a downscale: true supersampling, every covered source pixel weighted by its covered area),
++ * and a magnifying present keeps bilinear, as upstream's default draws it.
++ *
++ * aurora_get_resample_stats(): counts since start. passes = present resamples recorded; area = of those,
++ * drawn with the area sampler; area_skipped = the area sampler was set but the present magnified.
++ */
++#ifdef __cplusplus
++#include <cstdint>
++extern "C" {
++#else
++#include <stdint.h>
++#endif
++
++typedef struct AuroraResampleStats {
++  uint64_t passes;
++  uint64_t area;
++  uint64_t area_skipped;
++} AuroraResampleStats;
++
++void aurora_get_resample_stats(AuroraResampleStats* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/webgpu/gpu.hpp b/lib/webgpu/gpu.hpp
+--- a/lib/webgpu/gpu.hpp
++++ b/lib/webgpu/gpu.hpp
+@@ -76,7 +76,10 @@
+   float frameHeight = 0.f;
+   uint32_t padding = 0;
+ };
+-ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height) noexcept;
++// ffcc-pc patch 0041: with the source's size, the area sampler runs only when it downscales (the
++// source at least the target's size on both axes); else bilinear (aurora/resample_stats.h)
++ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height, uint32_t srcWidth = 0,
++                                      uint32_t srcHeight = 0) noexcept;
+ void resample(const wgpu::CommandEncoder& encoder, const TextureWithSampler& source,
+               const TextureWithSampler& destination, const wgpu::Buffer& uniforms, uint32_t offset);
+ wgpu::RenderPipeline copy_pipeline(wgpu::TextureFormat format, bool premultipliedAlpha = false);
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -15,6 +15,7 @@
+ #include <aurora/aurora.h>
+ #include <aurora/webgpu.hpp>
+ #include <aurora/gfx.h>
++#include <aurora/resample_stats.h>
+ #include <magic_enum.hpp>
+ #include <webgpu/webgpu_cpp.h>
+ 
+@@ -627,9 +628,26 @@
+   return g_device.CreateBindGroup(&bindGroupDescriptor);
+ }
+ 
+-ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height) noexcept {
++// ffcc-pc patch 0041 (aurora/resample_stats.h)
++static std::atomic<uint64_t> g_resamplePasses{0};
++static std::atomic<uint64_t> g_resampleArea{0};
++static std::atomic<uint64_t> g_resampleAreaSkipped{0};
++
++ResampleUniformBlock resample_uniform(uint32_t width, uint32_t height, uint32_t srcWidth, uint32_t srcHeight) noexcept {
++  auto sampler = g_Resampler.load(std::memory_order_acquire);
++  g_resamplePasses.fetch_add(1, std::memory_order_relaxed);
++  if (sampler == SAMPLER_AREA) {
++    // the area sampler is a box filter over the source pixels a target pixel covers: a true downscale;
++    // magnifying with it would draw blocks where bilinear (the upstream default) smooths
++    if (srcWidth != 0 && srcHeight != 0 && (srcWidth < width || srcHeight < height)) {
++      sampler = SAMPLER_BILINEAR;
++      g_resampleAreaSkipped.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      g_resampleArea.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
+   return {
+-      .samplerMode = sampler_mode(g_Resampler.load(std::memory_order_acquire)),
++      .samplerMode = sampler_mode(sampler),
+       .frameWidth = static_cast<float>(width),
+       .frameHeight = static_cast<float>(height),
+   };
+@@ -1090,3 +1108,13 @@
+   aurora::webgpu::g_vsyncEnabled.store(enabled, std::memory_order_release);
+   aurora::gfx::present::set_vsync(enabled);
+ }
++
++// ffcc-pc patch 0041
++void aurora_get_resample_stats(AuroraResampleStats* out) {
++  if (out == nullptr) {
++    return;
++  }
++  out->passes = aurora::webgpu::g_resamplePasses.load(std::memory_order_relaxed);
++  out->area = aurora::webgpu::g_resampleArea.load(std::memory_order_relaxed);
++  out->area_skipped = aurora::webgpu::g_resampleAreaSkipped.load(std::memory_order_relaxed);
++}
+diff --git a/lib/gfx/recording.cpp b/lib/gfx/recording.cpp
+--- a/lib/gfx/recording.cpp
++++ b/lib/gfx/recording.cpp
+@@ -639,7 +639,8 @@
+     source.sampler = destination.sampler;
+   }
+ 
+-  const auto uniform = push_uniform(webgpu::resample_uniform(width, height));
++  // ffcc-pc patch 0041: the source's size decides whether the area sampler downscales
++  const auto uniform = push_uniform(webgpu::resample_uniform(width, height, source.size.width, source.size.height));
+   const auto taskIndex = static_cast<uint32_t>(frame.resampleTasks.size());
+   frame.resampleTasks.push_back({
+       .source = std::move(source),

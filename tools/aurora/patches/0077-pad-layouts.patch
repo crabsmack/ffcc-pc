@@ -1,0 +1,21 @@
+ffcc-pc patch 0077: set_default_controller_bindings replaces the last ones it was given
+
+Why: the port has two controller layouts to start from (the option controls_layout) and the launcher switches between them.
+A default stayed for every control the next layout doesn't name, so nothing could bring a controller's own table back.
+
+diff --git a/lib/input/profiles.cpp b/lib/input/profiles.cpp
+--- a/lib/input/profiles.cpp
++++ b/lib/input/profiles.cpp
+@@ -767,11 +767,7 @@
+ 
+ void set_default_controller_bindings(std::vector<Binding> bindings) {
+   std::erase_if(bindings, [&](const auto& b) { return !accepts(ProfileTarget::controller(0), b.input); });
+-  std::erase_if(controllerDefaults, [&](const auto& old) {
+-    return std::ranges::any_of(bindings, [&](const auto& b) { return b.target == old.target; });
+-  });
+-
+-  controllerDefaults.insert(controllerDefaults.end(), bindings.begin(), bindings.end());
++  controllerDefaults = std::move(bindings); // ffcc-pc patch 0077
+   ++generation;
+ }
+ 

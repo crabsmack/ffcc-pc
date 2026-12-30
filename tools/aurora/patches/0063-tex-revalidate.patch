@@ -1,0 +1,376 @@
+ffcc-pc patch 0063: textures and palettes the CPU rewrites in place are uploaded again
+
+Why: upstream keys a loaded texture by its object's ID and data version and a TLUT by its object's, and
+GXInvalidateTexAll is a no-op. Data the game rewrote in memory after the first upload, through the same object,
+is never seen: measured Mog's CPU-painted fur drawn unpainted while Dolphin drew the paint, the game
+state trace-equal. On the console GXInvalidateTexAll drops TMEM's texture cache so the next draw
+reads memory again (the game calls it each frame in CGraphic::BeginFrame and after every CPU write to a
+texture), and GXLoadTlut copies the palette from memory at each load.
+
+What (aurora/tex_revalidate.h):
+- GXInvalidateTexAll writes the console's TX_INVALIDATE BP register (0x66), in stream order with the draws;
+  the command processor starts a new texture epoch there. A cached texture (by object) first bound in a new
+  epoch has its bytes hashed again (XXH3-128, as the content key) and is uploaded again only when they
+  changed; equal bytes keep the upload. Replacement textures keep upstream's keying.
+- each TLUT load folds a hash of the palette's bytes (XXH3-64 seeded with the object's version) into the
+  version the caches key on, so the same object loaded again with other bytes is another palette.
+- aurora_get_tex_revalidate_stats(): invalidates, checks and their bytes, stale uploads, TLUT loads and
+  changes, and up to 16 stale sites (address, size, format, count, first frame): the port's status.
+- the planted control AURORA_GX_PLANT_TEX_STALE (aurora/gx_plant.h): upstream's behaviour (no epoch, no
+  palette hash).
+
+
+
+diff --git a/include/aurora/gx_plant.h b/include/aurora/gx_plant.h
+--- a/include/aurora/gx_plant.h
++++ b/include/aurora/gx_plant.h
+@@ -18,6 +18,9 @@
+ #define AURORA_GX_PLANT_PIXEL_CENTER_HALF 0x2u
+ /* patch 0018: a TEV stage's indirect coordinate needs an enabled texture map (upstream) */
+ #define AURORA_GX_PLANT_IND_NEEDS_TEXMAP 0x4u
++/* patch 0063: GXInvalidateTexAll a no-op and a TLUT object's load not re-read (upstream): a texture or
++ * palette the CPU rewrote in place stays as first uploaded */
++#define AURORA_GX_PLANT_TEX_STALE 0x8u
+ 
+ void aurora_set_gx_plant(unsigned int flags);
+ unsigned int aurora_get_gx_plant(void);
+diff --git a/include/aurora/tex_revalidate.h b/include/aurora/tex_revalidate.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/tex_revalidate.h
+@@ -0,0 +1,52 @@
++#ifndef AURORA_TEX_REVALIDATE_H
++#define AURORA_TEX_REVALIDATE_H
++
++/*
++ * ffcc-pc patch 0063: textures and palettes the CPU rewrites in place.
++ *
++ * Upstream keys a loaded texture by its object's ID and data version (GXInitTexObj, GXInitTexObjData) and a
++ * TLUT by its object's, and GXInvalidateTexAll is a no-op, so data the game rewrote in memory after the
++ * first upload (a painted texture, a palette edited and loaded again) is never seen. On the console
++ * GXInvalidateTexAll drops the texture cache (TMEM) so the next draw reads memory again, and GXLoadTlut
++ * copies the palette from memory at each load. Here GXInvalidateTexAll's BP write (0x66) starts a new
++ * epoch: a cached texture first bound in a new epoch is hashed again and uploaded again only if its bytes
++ * changed; and each TLUT load folds a hash of the palette's bytes into its version.
++ *
++ * The counters below are since start (the FIFO thread writes them; read them when it is idle).
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define AURORA_TEX_REVALIDATE_SITES 16
++
++typedef struct AuroraTexStaleSite {
++  const void* data;          /* the texture's (or palette's) address in the game's memory */
++  unsigned int width;        /* texture: width; palette: entries */
++  unsigned int height;       /* texture: height; palette: 0 */
++  unsigned int format;       /* GXTexFmt, or GXTlutFmt for a palette */
++  unsigned int is_tlut;
++  unsigned long long count;  /* times its data was found changed */
++  unsigned long long first_frame;
++} AuroraTexStaleSite;
++
++typedef struct AuroraTexRevalidateStats {
++  unsigned long long invalidates;  /* GXInvalidateTexAll calls processed (counted under the plant too) */
++  unsigned long long checks;       /* cached textures hashed again in a new epoch */
++  unsigned long long check_bytes;  /* the bytes those hashes read */
++  unsigned long long stale;        /* of the checks: the data had changed, uploaded again */
++  unsigned long long tlut_loads;   /* TLUT loads processed */
++  unsigned long long tlut_changed; /* a cached TLUT object's palette built again: loaded with other bytes */
++  unsigned int plant;              /* AURORA_GX_PLANT_TEX_STALE was set */
++  unsigned int sites;              /* entries of site[] used */
++  AuroraTexStaleSite site[AURORA_TEX_REVALIDATE_SITES];
++} AuroraTexRevalidateStats;
++
++void aurora_get_tex_revalidate_stats(AuroraTexRevalidateStats* out);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/lib/dolphin/gx/GXTexture.cpp b/lib/dolphin/gx/GXTexture.cpp
+--- a/lib/dolphin/gx/GXTexture.cpp
++++ b/lib/dolphin/gx/GXTexture.cpp
+@@ -347,7 +347,10 @@
+ // TODO GXInvalidateTexRegion
+ 
+ void GXInvalidateTexAll() {
+-  // no-op?
++  // ffcc-pc patch 0063 (aurora/tex_revalidate.h): the console's TX_INVALIDATE BP write, in stream order with the
++  // draws; the command processor starts a new texture epoch there (regs.cpp bp_tex_invalidate)
++  GX_WRITE_RAS_REG(0x66001000);
++  __gx->bpSent = 1;
+ }
+ 
+ // TODO GXPreLoadEntireTexture
+diff --git a/lib/gx/command_processor.cpp b/lib/gx/command_processor.cpp
+--- a/lib/gx/command_processor.cpp
++++ b/lib/gx/command_processor.cpp
+@@ -734,7 +734,10 @@
+     const auto newFormat = static_cast<GXTlutFmt>(reader.read<u32>());
+     const u16 newNumEntries = reader.read<u16>();
+     const u32 newTlutObjId = reader.read<u32>();
+-    const u32 newTlutDataVersion = reader.read<u32>();
++    // ffcc-pc patch 0063: the palette's bytes at this load are part of its version (aurora/tex_revalidate.h)
++    const u32 newTlutDataVersion = texture::tlut_load_version(idx, newData, newNumEntries,
++                                                              static_cast<u32>(newFormat), newTlutObjId,
++                                                              reader.read<u32>());
+     const u8 newFlags = slot.flags & ~0x80u; // Reset no-cache flag
+     if (slot.data != newData || slot.format != newFormat || slot.numEntries != newNumEntries ||
+         slot.tlutObjId != newTlutObjId || slot.tlutDataVersion != newTlutDataVersion || slot.flags != newFlags) {
+diff --git a/lib/gx/regs.cpp b/lib/gx/regs.cpp
+--- a/lib/gx/regs.cpp
++++ b/lib/gx/regs.cpp
+@@ -293,6 +293,9 @@
+     slot.numEntries = static_cast<u16>(reg_get(value, 10, 10) + 1);
+   }
+ }
++
++// ffcc-pc patch 0063: TX_INVALIDATE (0x66, GXInvalidateTexAll): the texture cache's new epoch
++void bp_tex_invalidate(u8, u32) noexcept { texture::invalidate_tex_all(); }
+ 
+ // TEV color combiner stages (0xC0, 0xC2, ... 0xDE)
+ void bp_tev_color(u8 reg, u32 value) noexcept {
+@@ -550,6 +553,7 @@
+   regs[0x59] = {bp_scissor};
+   regs[0x64] = {}; // TLUT load address; bp_tlut_load reads from shadow
+   regs[0x65] = {bp_tlut_load, DirtyTextures, /* alwaysHandle */ true};
++  regs[0x66] = {bp_tex_invalidate, DirtyTextures, /* alwaysHandle */ true}; // ffcc-pc patch 0063
+   for (u32 base : {0x80u, 0xA0u}) {
+     for (u32 i = 0; i < 4; ++i) {
+       regs[base + 0x00 + i] = {bp_tex, DirtyTextures}; // Mode0
+diff --git a/lib/gx/texture.cpp b/lib/gx/texture.cpp
+--- a/lib/gx/texture.cpp
++++ b/lib/gx/texture.cpp
+@@ -13,11 +13,16 @@
+ #include <tracy/Tracy.hpp>
+ #include <xxhash.h>
+ 
++#include <aurora/gx_plant.h>
++#include <aurora/tex_revalidate.h>
++
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
++#include <mutex>
+ #include <optional>
+ #include <utility>
+ 
+@@ -52,6 +57,11 @@
+   u32 tlutDataVersion = 0;
+   uint64_t replacementId = 0;
+   uint64_t lastUsedFrame = 0;
++  // ffcc-pc patch 0063: the texture bytes' hash when uploaded (hashed: known; a replacement's is not) and the
++  // epoch they were last found equal in
++  XXH128_hash_t contentHash{};
++  bool hashed = false;
++  uint64_t epoch = 0;
+ };
+ 
+ struct CachedTlutTextureEntry {
+@@ -194,8 +204,59 @@
+   clear_texture_dependency(texObjId, entry.tlutObjId, entry.replacementId);
+ }
+ 
++// ffcc-pc patch 0063 (aurora/tex_revalidate.h): the texture epoch (GXInvalidateTexAll), the counters and the
++// stale sites. The FIFO thread writes them; the counters are atomics so the game thread can read them, the sites
++// under a mutex.
++uint64_t s_texEpoch = 1;
++struct RevalidateCounters {
++  std::atomic<uint64_t> invalidates{0}, checks{0}, checkBytes{0}, stale{0}, tlutLoads{0}, tlutChanged{0};
++};
++RevalidateCounters s_rv;
++std::mutex s_rvSitesMutex;
++AuroraTexStaleSite s_rvSites[AURORA_TEX_REVALIDATE_SITES]{};
++unsigned int s_rvSiteCount = 0;
++
++bool tex_stale_planted() noexcept { return (aurora_get_gx_plant() & AURORA_GX_PLANT_TEX_STALE) != 0; }
++
++void note_stale_site(const void* data, u32 width, u32 height, u32 format, bool isTlut) {
++  std::lock_guard lock{s_rvSitesMutex};
++  for (unsigned int i = 0; i < s_rvSiteCount; ++i) {
++    auto& s = s_rvSites[i];
++    if (s.data == data && s.width == width && s.height == height && s.format == format &&
++        s.is_tlut == (isTlut ? 1u : 0u)) {
++      ++s.count;
++      return;
++    }
++  }
++  if (s_rvSiteCount < AURORA_TEX_REVALIDATE_SITES) {
++    s_rvSites[s_rvSiteCount++] = {data, width, height, format, isTlut ? 1u : 0u, 1, s_frameCount};
++  }
++}
++
++// a cached texture first bound in a new epoch: its bytes hashed again; false when they changed (upload again)
++bool revalidate_entry(CachedTextureEntry& entry, const GXTexObj_& obj) {
++  if (!entry.hashed || entry.epoch == s_texEpoch) {
++    return true;
++  }
++  const size_t bytes = texture::texture_source_size(obj.format(), obj.width(), obj.height(), obj.mip_count());
++  if (bytes == 0 || !obj.has_data()) {
++    entry.epoch = s_texEpoch;
++    return true;
++  }
++  const XXH128_hash_t h = XXH3_128bits(obj.data, bytes);
++  s_rv.checks.fetch_add(1, std::memory_order_relaxed);
++  s_rv.checkBytes.fetch_add(bytes, std::memory_order_relaxed);
++  if (h.low64 == entry.contentHash.low64 && h.high64 == entry.contentHash.high64) {
++    entry.epoch = s_texEpoch;
++    return true;
++  }
++  s_rv.stale.fetch_add(1, std::memory_order_relaxed);
++  note_stale_site(obj.data, obj.width(), obj.height(), obj.format(), false);
++  return false;
++}
++
+ void store_cached_texture(const GXTexObj_& obj, gfx::TextureHandle handle, u32 tlutObjId = 0, u32 tlutDataVersion = 0,
+-                          uint64_t replacementId = 0) {
++                          uint64_t replacementId = 0, const XXH128_hash_t* contentHash = nullptr) {
+   if (obj.texObjId == 0) {
+     return;
+   }
+@@ -211,6 +272,9 @@
+   entry.tlutDataVersion = tlutDataVersion;
+   entry.replacementId = replacementId;
+   entry.lastUsedFrame = s_frameCount;
++  entry.hashed = contentHash != nullptr && replacementId == 0;   // ffcc-pc patch 0063
++  entry.contentHash = contentHash != nullptr ? *contentHash : XXH128_hash_t{};
++  entry.epoch = s_texEpoch;
+ 
+   if (tlutObjId != 0) {
+     auto& cache = s_tlutObjectCaches[tlutObjId];
+@@ -365,6 +429,10 @@
+     cache.lastUsedFrame = s_frameCount;
+     if (cache.tlutTexture.handle && cache.tlutTexture.tlutDataVersion == tlut.tlutDataVersion) {
+       return cache.tlutTexture.handle;
++    }
++    if (cache.tlutTexture.handle) {   // ffcc-pc patch 0063: a cached palette object built again (its bytes changed)
++      s_rv.tlutChanged.fetch_add(1, std::memory_order_relaxed);
++      note_stale_site(tlut.data, tlut.numEntries, 0, static_cast<u32>(tlut.format), true);
+     }
+     cache.dynamicPaletteTextures.clear();
+     for (const u32 texObjId : cache.staticTextureUsers) {
+@@ -581,6 +649,34 @@
+ 
+ void invalidate_bindings() noexcept { s_pendingInvalidations.fetch_add(1, std::memory_order_release); }
+ 
++// ffcc-pc patch 0063 (aurora/tex_revalidate.h)
++void invalidate_tex_all() noexcept {
++  s_rv.invalidates.fetch_add(1, std::memory_order_relaxed);
++  if (tex_stale_planted()) {
++    return;   // the planted control: upstream's no-op
++  }
++  ++s_texEpoch;
++  invalidate_bindings();   // every bound texture resolved again, so the first bind in the epoch checks its bytes
++}
++
++u32 tlut_load_version(u8 idx, const void* data, u16 numEntries, u32 format, u32 tlutObjId, u32 version) noexcept {
++  s_rv.tlutLoads.fetch_add(1, std::memory_order_relaxed);
++  if (tex_stale_planted() || data == nullptr || numEntries == 0 || idx >= MaxTluts) {
++    return version;
++  }
++  // the console copies the palette from memory at each load: the same object loaded again with other bytes is
++  // another palette, so its bytes are part of the version the caches key on
++  const uint64_t h = XXH3_64bits_withSeed(data, tlut_source_size(numEntries), version);
++  u32 folded = static_cast<u32>(h ^ (h >> 32));
++  if (folded == 0) {
++    folded = 1;
++  }
++  // counted where a cached palette object is built again (get_tlut_texture): tlut_changed
++  (void)format;
++  (void)tlutObjId;
++  return folded;
++}
++
+ uint64_t current_bind_generation() noexcept {
+   apply_pending_invalidations();
+   return s_bindGeneration;
+@@ -611,7 +707,8 @@
+   if (obj.texObjId != 0) {
+     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+       auto& entry = it->second;
+-      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == 0) {
++      if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == 0 &&
++          revalidate_entry(entry, obj)) {   // ffcc-pc patch 0063
+         entry.lastUsedFrame = s_frameCount;
+         ++s_stats.objectHits;
+         return entry.handle;
+@@ -650,7 +747,7 @@
+     }
+   }
+   if (!obj.no_cache()) {
+-    store_cached_texture(obj, handle, 0, 0, replacementId);
++    store_cached_texture(obj, handle, 0, 0, replacementId, keys.has_value() ? &keys->contentKey.textureHash : nullptr);
+   }
+   return handle;
+ }
+@@ -662,7 +759,7 @@
+     if (const auto it = s_textureObjectCaches.find(obj.texObjId); it != s_textureObjectCaches.end()) {
+       auto& entry = it->second;
+       if (entry.handle && entry.texDataVersion == obj.texDataVersion && entry.tlutObjId == tlut.tlutObjId &&
+-          entry.tlutDataVersion == tlut.tlutDataVersion) {
++          entry.tlutDataVersion == tlut.tlutDataVersion && revalidate_entry(entry, obj)) {   // ffcc-pc patch 0063
+         entry.lastUsedFrame = s_frameCount;
+         if (auto tlutIt = s_tlutObjectCaches.find(tlut.tlutObjId); tlutIt != s_tlutObjectCaches.end()) {
+           tlutIt->second.lastUsedFrame = s_frameCount;
+@@ -706,7 +803,8 @@
+     }
+   }
+   if (!obj.no_cache() && !tlut.no_cache()) {
+-    store_cached_texture(obj, handle, tlut.tlutObjId, tlut.tlutDataVersion, replacementId);
++    store_cached_texture(obj, handle, tlut.tlutObjId, tlut.tlutDataVersion, replacementId,
++                         keys.has_value() ? &keys->contentKey.textureHash : nullptr);   // ffcc-pc patch 0063
+   }
+   return handle;
+ }
+@@ -771,6 +869,30 @@
+ }
+ } // namespace texture
+ 
++} // namespace aurora::gx
++
++// ffcc-pc patch 0063 (aurora/tex_revalidate.h)
++extern "C" void aurora_get_tex_revalidate_stats(AuroraTexRevalidateStats* out) {
++  using namespace aurora::gx;
++  if (out == nullptr) {
++    return;
++  }
++  *out = {};
++  out->invalidates = s_rv.invalidates.load(std::memory_order_relaxed);
++  out->checks = s_rv.checks.load(std::memory_order_relaxed);
++  out->check_bytes = s_rv.checkBytes.load(std::memory_order_relaxed);
++  out->stale = s_rv.stale.load(std::memory_order_relaxed);
++  out->tlut_loads = s_rv.tlutLoads.load(std::memory_order_relaxed);
++  out->tlut_changed = s_rv.tlutChanged.load(std::memory_order_relaxed);
++  out->plant = tex_stale_planted() ? 1u : 0u;
++  std::lock_guard lock{s_rvSitesMutex};
++  out->sites = s_rvSiteCount;
++  for (unsigned int i = 0; i < s_rvSiteCount; ++i) {
++    out->site[i] = s_rvSites[i];
++  }
++}
++
++namespace aurora::gx {
+ void evict_texture_object(u32 texObjId) noexcept {
+   if (const auto it = s_textureObjectCaches.find(texObjId); it != s_textureObjectCaches.end()) {
+     const CachedTextureEntry entry = it->second;
+diff --git a/lib/gx/texture.hpp b/lib/gx/texture.hpp
+--- a/lib/gx/texture.hpp
++++ b/lib/gx/texture.hpp
+@@ -44,6 +44,10 @@
+ void invalidate_replacement(uint64_t replacementId) noexcept;
+ void end_frame() noexcept;
+ void shutdown() noexcept;
++// ffcc-pc patch 0063 (aurora/tex_revalidate.h): GXInvalidateTexAll's BP write starts a new epoch (cached
++// textures hashed again when next bound); a TLUT load's version with its bytes' hash folded in
++void invalidate_tex_all() noexcept;
++u32 tlut_load_version(u8 idx, const void* data, u16 numEntries, u32 format, u32 tlutObjId, u32 version) noexcept;
+ 
+ GXState::CopyTextureRef resolve_copy_texture(const GXState::CopyTextureKey& key) noexcept;
+ 

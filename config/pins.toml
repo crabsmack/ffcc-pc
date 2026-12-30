@@ -1,0 +1,382 @@
+# Every pinned input of the port, in one place. A change here reruns every
+# check.
+
+[disc]
+# The USA disc (GCCE01). Every tool that reads the disc checks this first (tools/disccheck.py).
+sha1 = "3aced85176e0d3299fc86e06fece2fc25996e914"
+size = 1459978240
+env = "FFCC_ISO"
+
+[dol]
+# sys/main.dol inside that disc (tools/disc.py dol), the S1 scan's reference and the decomp's input
+sha1 = "ba57add3e93ea97b0a93ed77037173217bc89eaa"
+
+[decomp]
+# zcanann/FFCC-Decomp (CC0), never edited in place; fetched by tools/decomp/gate.py into artifacts/
+repo = "https://github.com/zcanann/FFCC-Decomp"
+commit = "7e83f88e94bed4cda30c5b3d2168604f1c57cf3c"   # upstream main, 2026-11-25 (bump from cc13daa, 2026-12-05)
+version = "GCCE01"
+
+[decomp.inputs]
+# orig/GCCE01 files the decomp's USA build reads (its config.yml / tools/gba_project.py hashes)
+"orig/GCCE01/sys/main.dol" = { sha1 = "ba57add3e93ea97b0a93ed77037173217bc89eaa", disc = "sys/main.dol" }
+"orig/GCCE01/gba/ffcc_cli.bin" = { sha1 = "2d15c34bccdf3a10cccc4d083b7d91ae5e40671a", disc = "dvd/gba/ffcc_cli.bin" }
+"orig/GCCE01/gba/mgr00.bin" = { sha1 = "08c785380287242e976ca0ca7120c04e03b330c0", disc = "dvd/minigame/mgr/mgr00.bin" }
+
+[decomp.outputs]
+# each build output must equal its retail input byte for byte
+"build/GCCE01/main.dol" = "orig/GCCE01/sys/main.dol"
+"build/GCCE01/gba/cli/ffcc_cli.bin" = "orig/GCCE01/gba/ffcc_cli.bin"
+"build/GCCE01/gba/mgr/mgr00.bin" = "orig/GCCE01/gba/mgr00.bin"
+
+[port]
+# game/ = the pinned decomp's src/ and include/ minus these. Each is
+# data-bearing: a 256-byte main.dol window once its literals are decoded (`python -I
+# tools/datascan.py --tree <decomp>/src`, measured 2026-11-26 at the pin above), or DOL-derived
+# text or tables the USA DOL can't vouch for (excluded conservatively). They come from the pinned
+# checkout at build time and are edited only as patches. tools/port/vendor.py checks game/
+# against this list; tools/decomp/gate.py --tree game takes them from the pin.
+excluded = [
+    # the hex-literal scan: main.dol windows as hex literals
+    "src/ax/AXComp.c",               # __AXCompressorTable (3,360 u16, hex)
+    "src/ax/DSPCode.c",              # DSP microcode (hex)
+    "src/card/CARDUnlock.c",         # CardData, the card-unlock DSP code (352 bytes, hex)
+    "src/font_res_archive.inc",      # the game font, "Generated from GCCE01 main.dol" (hex, 435 KB)
+    "src/font_res_archive_us.inc",   # the game font, USA (hex, 435 KB)
+    "src/graphic_dbgfont.inc",       # the debug font texture (hex)
+    "src/joybus.cpp",                # s_CrcTbl (256 u16, hex)
+    "src/memorycard.cpp",            # s_CrcTable (CRC32, 256 u32, hex)
+    "src/menu_cmd.cpp",              # s_Unite, the item-combination recipes (hex)
+    "src/p_menu.cpp",                # colour/TLUT tables (hex)
+    "src/singmenu.cpp",              # s_ItemIcon (0x1F5 bytes, hex)
+    "src/THPSimple.cpp",             # VolumeTable (128 u16, hex)
+    # the literal-aware scan: further windows as decimals, floats or string tables
+    "src/axfx/chorus.c",             # resampling table (512 floats)
+    "src/exi/EXIBios.c",             # the SDK's EXI string table (one string with \0s)
+    "src/gba/GBAKey.c",              # GBA key DSP code (decimal bytes)
+    "src/MSL_C/PPCEABI/bare/H/e_rem_pio2.c",  # fdlibm's 2/pi table (hex words; public fdlibm, excluded by the rule)
+    "src/RedSound/RedExecute.cpp",   # pitch tables (t_TonePitch, t_FinePitch)
+    "src/RedSound/RedMidiCtrl.cpp",  # sine table (m_SignDataTable, decimals)
+    "src/memory.cpp",                # a 330-byte debug banner string (one literal over 256 bytes)
+    "src/p_map.cpp",                 # a multi-line LoadMap debug banner string (over 256 bytes)
+    "src/MenuUtil.cpp",              # menu text tables (French/other languages)
+    "src/wm_menu.cpp",               # world-map menu text and colour/float tables
+    "src/goout_str_data.inc",        # game text table
+    "src/goout_str_data_us.inc",     # game text table, USA
+    "src/singmenu_str_data_us.inc",  # game text table, USA
+    "src/wmm_str_data.inc",          # game text table
+    "src/wmm_str_data_us.inc",       # game text table, USA
+    "include/ffcc/pppsintbl.h",      # sine table (floats; computable, but a DOL window)
+    # conservative: DOL-derived text or tables no scan here can check (other releases' text)
+    "src/font_res_archive_jp.inc",   # the JP game font, "Generated from GCCJGC main.dol" (1.5 MB)
+    "src/singmenu_str_data.inc",     # game text table (non-USA build)
+    "src/shopmenu_str_data.inc",     # game text table (non-USA build; under 256 bytes per run)
+    "src/shopmenu_str_data_us.inc",  # game text table, USA (under 256 contiguous bytes)
+    "src/wmm_str_status_jp.inc",     # JP memory-card message table (Shift-JIS)
+    "src/file_jp.inc",               # JP build code with JP game text strings
+    "src/mes_jp.inc",                # JP build code with JP game text strings
+    "src/MenuUtil_jp.inc",           # JP build code with JP game text strings
+    "include/ffcc/cmake_jp.inc",     # JP name-entry character tables (Shift-JIS)
+    "include/ffcc/singmenu_jp.inc",  # JP menu text table (Shift-JIS)
+]
+
+[decomp.planted_edit]
+# the negative control: a one-constant change in a unit linked for USA must fail the gate
+file = "src/chunkfile.cpp"
+old = "header & 0x00FFFFFF"
+new = "header & 0x00FFFFFE"
+
+[toolchain]
+# The portable native toolchain (tools/toolchain.py; nothing installed system-wide): K1 built Aurora
+# with exactly these. LLVM is the official release tarball, verified
+# by SHA-256 and extracted (bin/ tools + lib/clang) into <artifacts>/toolchain/llvm-<version>/;
+# CMake and Ninja are PyPI wheels in a uv-managed venv <artifacts>/toolchain/venv. The MSVC CRT/STL
+# and Windows SDK are the installed VS 2022 ones clang finds by itself; toolchain.py reports which.
+llvm_version = "23.1.5"
+llvm_tarball = "clang+llvm-23.1.5-x86_64-pc-windows-msvc.tar.xz"
+llvm_url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/clang+llvm-23.1.5-x86_64-pc-windows-msvc.tar.xz"
+llvm_sha256 = "62fdada7f6fa2b73856486dfbbdba3d2c1882991621615bcb55c60207611c6d4"
+llvm_size = 901309624
+# where an already-downloaded copy may sit (P0's native probe kept it), searched before downloading
+llvm_search = ["toolchain/dl", "p0/native-probe/tools/dl"]
+# only what the builds need (identical binaries are hard links: clang++ = clang, llvm-lib = llvm-ar)
+llvm_bins = ["clang", "clang++", "lld-link", "llvm-nm", "llvm-lib", "llvm-ar", "llvm-rc", "llvm-mt"]
+cmake = "4.4.5"
+ninja = "1.13.2"
+target = "x86_64-pc-windows-msvc"
+
+[aurora]
+# encounter/aurora (MIT), the port's runtime: upstream pinned plus the ffcc-pc patch files in
+# tools/aurora/patches/ (no fork). Built by
+# tools/aurora/build.py into <artifacts>/aurora/keys/<key>/, keyed on commit + patches + toolchain +
+# options. K1 measured this commit.
+repo = "https://github.com/encounter/aurora"
+commit = "f77492f74b0a81895511220bafa6bdc7e8bb9734"   # main, 2026-11-05
+patches = "tools/aurora/patches"
+build_type = "RelWithDebInfo"
+cmake_options = [
+  "-DAURORA_ENABLE_TESTS=OFF",
+  "-DAURORA_ENABLE_EXAMPLES=OFF",
+]
+max_jobs = 12
+
+[aurora.packages]
+# Every archive Aurora's configure downloads, by SHA-256 (K1 risk 3: Aurora pins the versions of
+# Dawn, SDL3 and nod but not their hashes, nor abseil's or nlohmann_json's). build.py fetches the
+# three prebuilt binary packages itself (`url`), checks them before CMake sees them, and checks
+# every archive in _deps/ after configure: an archive missing here, or with another hash, fails
+# the build. Hashes measured on K1's configure (2026-11-26) of this commit; shared prebuilt
+# DLLs until P6.
+dawn_prebuilt = { file = "dawn-windows-amd64.tar.gz", sha256 = "42a7a295c87b2e8a36312e2f84a5823aac63325e8e1d271bc7ced6f83bfb075f", url = "https://github.com/encounter/dawn/releases/download/v20260807.225922/dawn-windows-amd64.tar.gz", cmake = "AURORA_DAWN_PACKAGE_URL" }
+sdl3_prebuilt = { file = "SDL3-windows-amd64.tar.gz", sha256 = "53fe83d1ed76a76873cd9e852ccfddb68aeef394650377de1de26741663031f9", url = "https://github.com/encounter/sdl3-build/releases/download/v3.4.20/SDL3-windows-amd64.tar.gz", cmake = "AURORA_SDL3_PACKAGE_URL" }
+nod_prebuilt = { file = "libnod-windows-x86_64.tar.gz", sha256 = "c9dfecf8e52066a5222f3cb1cad18d0740c958ce65bf60cb84e780a3856ed881", url = "https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/libnod-windows-x86_64.tar.gz", cmake = "AURORA_NOD_PACKAGE_URL" }
+abseil-cpp = { file = "20240722.0.tar.gz", sha256 = "f50e5ac311a81382da7fa75b97310e4b9006474f9560ac46f54a9967f07d4ae3" }
+nlohmann_json = { file = "json.tar.xz", sha256 = "42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa" }
+fmt = { file = "12.1.0.tar.gz", sha256 = "ea7de4299689e12b6dddd392f9896f08fb0777ac7168897a244a6d6085043fea" }
+freetype = { file = "freetype-2.14.3.tar.gz", sha256 = "e61b31ab26358b946e767ed7eb7f4bb2e507da1cfefeb7a8861ace7fd5c899a1" }
+imgui = { file = "v1.91.9b-docking.tar.gz", sha256 = "466fdef9b18de15f0bb6e288e3d00ffa3d82200ec458ce5e4f724a161d9528a5" }
+png = { file = "v1.6.58.tar.gz", sha256 = "a9d4df463d36a6e5f9c29bd6f4967312d17e996c1854f3511f833924eb1993cf" }
+sqlite3 = { file = "sqlite-amalgamation-3510300.zip", sha256 = "acb1e6f5d832484bf6d32b681e858c38add8b2acdfd42ac5df24b8afb46552b4" }
+tracy = { file = "v0.14.1.zip", sha256 = "908f3a2917fa86a247abfcf85dcf04bad1db6986a4d40f94b70512f3e9e98d5b" }
+xxhash = { file = "v0.8.3.tar.gz", sha256 = "aae608dfe8213dfd05d909a57718ef82f30722c392344583d3f39050c7f29a80" }
+zlib = { file = "2.3.3.tar.gz", sha256 = "f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1" }
+zstd = { file = "zstd-1.5.7.tar.gz", sha256 = "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3" }
+googletest = { file = "v1.17.0.tar.gz", sha256 = "65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c" }   # tests only (off)
+
+[mgba]
+# mgba-emu/mgba (MPL-2.0), the embedded GBA core of P3: the exact commit the oracle's integrated GBA uses (Dolphin 2609b's
+# Externals/mGBA/mgba submodule, 0.11-dev), so the port's GBA core is the oracle's. Fetched as
+# GitHub's tarball of the commit, checked by SHA-256 (tools/p3/mgba.py); built core-only, static.
+repo = "https://github.com/mgba-emu/mgba"
+commit = "0b40863f64d0940f333fa1c638e75f86f8a26a33"   # master 2025-11-04, "CMake: Bump minimum version to 3.12"
+sha256 = "9b59ed1422914f605ce912e9cafcd84d1c5b1bf9abcf0fef1b49e1d810f6f5e5"   # 15,332,312 bytes, measured 2026-11-30
+
+[gba_toolchain]
+# The decomp's GBA compilers per
+#  FFCC-Decomp gba/toolchain.md and its CI's gba-compilers job: cc1, cc1plus and gcc2-cpp from
+# pret/agbcc at `cxx_commit`, built by the decomp's own gba/tools/build_cc1plus.sh with Zig 0.13.0
+# under WSL (Linux and i386-Windows hosts); old_agbcc (the libraries' compiler: m4a, libc, libgcc)
+# from pret/agbcc's own `make -C gcc old` at `old_commit` (the decomp's CI copies it from its
+# private build container, revision unrecorded; da598c1 is the revision the decomp's README cites
+# for its libc sources). tools/p4/gba_toolchain.py: sources and Zig in <artifacts>/gba-toolchain/,
+# never in git.
+agbcc_repo = "https://github.com/pret/agbcc"
+cxx_commit = "476b5c86e5bc21311dfb14d0f043fbf5b870781d"   # "get it to compile": the 2.9-arm tree with gcc/cp
+old_commit = "da598c1d918402c42c0c0d7128ba14567f3175e9"   # pret/agbcc master, 2026-12-01
+zig_url = "https://ziglang.org/download/0.13.0/zig-linux-x86_64-0.13.0.tar.xz"
+zig_sha256 = "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea"   # the decomp's CI pin
+
+[gba_port]
+# game/gba/ = the pin's gba/src, gba/include and gba/lib (tools/p4/gba_vendor.py) minus the
+# data-bearing files below (windows of the disc's GBA images or of main.dol: tools/datascan.py),
+# which come from the pinned checkout at build time. port_files: new files of the port's GBA build
+# (never compiled by the decomp's build).
+excluded = [
+    # tools/datascan.py against the disc's GBA images: string-literal runs
+    # equal to 256 bytes of ffcc_cli.bin / mgr00.bin
+    "src/cli/main/msg.c",           # the client's message text (string runs = ffcc_cli.bin 0x22E7F)
+    "src/cli/main/msg_item.c",      # item names and descriptions (string runs = ffcc_cli.bin 0x20635)
+    "src/mgr/sintable.cpp",         # the minigame's sine table (= mgr00.bin 0xEE0E)
+    # and against main.dol: the CCITT CRC-16 table (the GameCube's JoyBus s_CrcTbl, as joybus.cpp)
+    "src/cli/main/link.c",          # sCrc16Table (hex = main.dol 0x1D5FBB)
+    # conservative, as [port] excluded's: the game's text and Nintendo's boot logo, below the scan's 256 bytes in a row
+    "src/cli/main/msg_sys.c",
+    "src/cli/main/msg_sys_us.inc",
+    "src/cli/main/msg_sys_jp.inc",
+    "src/cli/main/msg_monster.c",
+    "src/cli/main/msg_monster_us.inc",
+    "src/cli/main/msg_desc_us.inc",
+    "src/cli/main/msg_item_us.inc",
+    "src/cli/main/msg_item_jp.inc",
+    "src/cli/main/cmake_jp.inc",
+    "include/nintendo_logo.inc",
+    # the minigame's course, racers and settings (the port takes them from the disc's own image: gba_build.py)
+    "src/mgr/course.c",
+    "src/mgr/param.cpp",
+    "src/mgr/config.cpp",
+    # agbcc's GPL-2.0 compiler library and headers: only the decomp's own GBA build links the library
+    "lib/COPYING",
+    "lib/ginclude/float.h",
+    "lib/ginclude/iso646.h",
+    "lib/ginclude/limits.h",
+    "lib/ginclude/stdarg.h",
+    "lib/ginclude/stdbool.h",
+    "lib/ginclude/stddef.h",
+    "lib/ginclude/stdint.h",
+    "lib/libgcc/dp-bit.c",
+    "lib/libgcc/fp-bit.c",
+    "lib/libgcc/lib1thumb.asm",
+    "lib/libgcc/libgcc2.c",
+    "lib/libgcc/longlong.h",
+]
+port_files = []
+
+[wabt]
+# WebAssembly/wabt (Apache-2.0): its wasm2c translates the decomp's GBA programs compiled for
+# wasm32 into C for the port. A build tool, never
+# linked whole: only wasm2c's output and its runtime header are compiled in. The release's prebuilt
+# Windows binaries, checked by SHA-256 (tools/p4/wabt.py), in <artifacts>/p4/wabt/; the digest is
+# the one GitHub's release API lists for the asset (2026-12-01) and the download's measured one.
+version = "1.0.42"   # released 2026-09-15
+url = "https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-windows-x64.tar.gz"
+sha256 = "62f1eb2b51aa57cf0f0b8ba333bf2c72a049930aa9c5de01dcad271c4fe48c88"   # 6,519,558 bytes
+
+[gba_bios]
+# The GBA BIOS (boot ROM), optional and never supplied: your own dump goes to
+# <artifacts>/bios/gba_bios.bin (it gives the emulated GBAs their sound), never in git: datascan refuses a
+# tracked file with this SHA-1, .gitignore ignores *.bin and archives. Its size, SHA-1, MD5
+# and CRC32 are the retail GBA BIOS's well-known values.
+path = "bios/gba_bios.bin"   # under <artifacts>
+sha1 = "300c20df6731a33952ded8c436f7f186d25d3492"
+md5 = "a860e8c0b6d573d191e4ec7db1b1e4f6"
+crc32 = "81977335"
+sha256 = "fd2547724b505f487e6dcb29ec2ecff3af35a841a77ab2e85fd87350abd36570"
+size = 16384
+
+# --- P6 (online co-op by rollback): the netplay libraries (X-Men 2's integration
+# is the base design). Fetched as GitHub's tarball of each
+# commit, checked by SHA-256 and built by tools/p6/netlibs.py with the port's clang (static, /MD);
+# recomp-net and rbengine are linked into ffcc.exe (behind the default-off netplay switch), recomp-ui
+# and recomp-net-server are the lobby's (a separate host / server process, never linked).
+# Licences as read from each tree's LICENSE by netlibs.py. libjuice (ICE, MPL-2.0)
+# is not built (RNET_ENABLE_ICE=OFF), so not pinned.
+[recomp_net]
+# RetroPortingToolKit/recomp-net (MIT): session, rollback episode driver, input history, hash
+# confirmation, LAN / LAN hub transports, the link simulator (RNET_SIM_*). X-Men 2's submodule commit
+# .
+repo = "https://github.com/RetroPortingToolKit/recomp-net"
+commit = "2103d5eef111ce98846f017fb12d90f5cbe763e6"
+sha256 = "8c3cfdd380f62315c7050a9d573181d57966c381b975fcd6ba5fd67aa10484c7"   # 493,775 bytes, measured 2026-12-01
+
+[rbengine]
+# RetroPortingToolKit/rbengine (MIT): the tick-keyed snapshot ring (rbe_snap_ring) and mono_ms.
+# X-Men 2's submodule commit.
+repo = "https://github.com/RetroPortingToolKit/rbengine"
+commit = "2a03e73693acee0fb78076ea058642c931bef12e"
+sha256 = "f0cef60afbb69aee8fa69133b3c4a8c81dc8ad990629f31de333dc1032aeb6d8"   # 7,159 bytes, measured 2026-12-01
+
+[recomp_ui]
+# RetroPortingToolKit/recomp-ui: the launcher's netplay host and room callbacks (headless
+# first). X-Men 2's pin, master 7e884a2 (2026-10-08).
+repo = "https://github.com/RetroPortingToolKit/recomp-ui"
+commit = "7e884a227accea91ddb378671bd49aaeeea13371"
+sha256 = "2206cd9daf3743f4fea949719c774e0cdc6f5f30a8f8ca0ed5813400ffbc81c5"   # 4,944,371 bytes, measured 2026-12-01
+
+[recomp_net_server]
+# RetroPortingToolKit/recomp-net-server: the self-hostable lobby (run on loopback only).
+# X-Men 2's tested commit 987d2f8 ("server prevent abuse", 2026-10-02; no UDP relay since).
+repo = "https://github.com/RetroPortingToolKit/recomp-net-server"
+commit = "987d2f83ca63f94a9ffbab6ec569941366f03e05"
+sha256 = "3ee0c48d0e8ac8de294420a3246bbb86a1776fe301ba024cef978f2c16ad8ced"   # 1,152,600 bytes, measured 2026-12-01
+
+[rust_toolchain]
+# recomp-net-server is Rust. The official standalone release components (static.rust-lang.org),
+# extracted under <artifacts>/p6/rust/<version>/ by tools/p6/lobby.py, never installed system-wide;
+# MIT OR Apache-2.0. 1.99.1 (2026-10-13): the stable release when
+# pinned (2026-12-02). Each sha256 measured on download and equal to the published <url>.sha256.
+version = "1.99.1"
+target = "x86_64-pc-windows-msvc"
+
+[rust_toolchain.components.rustc]
+url = "https://static.rust-lang.org/dist/rustc-1.99.1-x86_64-pc-windows-msvc.tar.xz"
+sha256 = "7da83c2af1f209606b0160f25174d2867c7c7b73667c32c9e5fbcef4f5f45348"   # 77,075,164 bytes
+
+[rust_toolchain.components.rust-std]
+url = "https://static.rust-lang.org/dist/rust-std-1.99.1-x86_64-pc-windows-msvc.tar.xz"
+sha256 = "4fe09430ded40b8b3092b49f0a651178eb1f8154ef4d1f1a73f2a3595b2d956f"   # 23,619,148 bytes
+
+[rust_toolchain.components.cargo]
+url = "https://static.rust-lang.org/dist/cargo-1.99.1-x86_64-pc-windows-msvc.tar.xz"
+sha256 = "4adb46c3707dee790682f7769d86983841148111695f561c843c33daa2af0c9b"   # 9,881,184 bytes
+
+[secp256k1]
+# bitcoin-core/secp256k1 (MIT): the keys, signatures (BIP-340) and shared secret of the launcher's open game list
+# (port/online/relay_crypto.cpp). The release's source archive, checked by size and SHA-256 (equal to the digest GitHub's
+# release API lists) and unpacked by tools/p8/secp256k1.py; three C files compiled into ffcc.exe, unmodified, with only
+# the ecdh, extrakeys and schnorrsig modules. The release's .sig isn't checked (it needs the maintainers' keys).
+version = "0.8.0"   # released 2026-08-03
+url = "https://github.com/bitcoin-core/secp256k1/releases/download/v0.8.0/libsecp256k1-0.8.0.tar.gz"
+sha256 = "dd685546f9e717b9adde329acd5a4cd8083d40f710fdb0a603ee5a83f908132b"
+size = 2436784
+
+[debug]
+# port/debug: the null-read handler's x64 decoder. Chosen: our own table-driven
+# memory-operand locator (port/debug/x64mem.cpp), not a fetched one (Zydis was the alternative):
+# the handler re-runs the faulting instruction with its address register moved onto a read-only
+# zero page and single-steps it, so it needs only where ModRM/SIB are and which registers form
+# the address, never an instruction's length or semantics. Its forms are tested one by one
+# (tools/port/debug_tests.py groups decode and nullread). Nothing is fetched or vendored.
+decoder = "own: port/debug/x64mem.cpp"
+null_limit = 0x10000       # the null page: [0, 64 KiB), never mapped on Windows
+toolchain = "clang+llvm-23.1.5-x86_64-pc-windows-msvc"   # the P0/P1 portable clang + lld-link
+
+[p8_notices]
+# the licence notices no build input carries (tools/p8/notices.py fetches each from the
+# exact source the shipped binary was built from, checks the SHA-256 here, keeps it in
+# <artifacts>/p8/notices/). Sources:
+#  Dawn = encounter/dawn at the commit its release v20260807.225922 names (the [aurora.packages]
+# dawn_prebuilt); DXC = dxcompiler.dll's ProductVersion "1.9.0.1 (13730886)"; dxil.dll 1.8.2502.11 =
+# Microsoft's binary from DXC release v1.8.2502, whose zip carries its terms (LICENSE-MS.txt);
+# nod = the [aurora.packages] nod_prebuilt's tag (Cargo.toml: MIT OR Apache-2.0); WABT = the [wabt] pin.
+dawn = { file = "Dawn-LICENSE", component = "Dawn", url = "https://raw.githubusercontent.com/encounter/dawn/1155e0ed531126f33a1279afa029349651ca1c93/LICENSE", sha256 = "0493f897193af1796d5054659f45ec7d4c5af648fa67a99f01d30e55cc805abc" }
+dxc = { file = "DXC-LICENSE.TXT", component = "DirectX Shader Compiler", url = "https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/13730886e6a9019e4e0823746470f3ab75341d6b/LICENSE.TXT", sha256 = "27a49e35d1da96eba18fba54bc882667ff0ff8c0254f16f2b6e165d605ba7df8" }
+dxc_third_party = { file = "DXC-ThirdPartyNotices.txt", component = "DirectX Shader Compiler", url = "https://raw.githubusercontent.com/microsoft/DirectXShaderCompiler/13730886e6a9019e4e0823746470f3ab75341d6b/ThirdPartyNotices.txt", sha256 = "19512a5d0a015ef16d167272c164da49a604614a786206212a80ad486ed0be6d" }
+dxil = { file = "dxil.dll-LICENSE-MS.txt", component = "dxil.dll", url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.8.2502/dxc_2025_02_20.zip", member = "LICENSE-MS.txt", zip_sha256 = "70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85", sha256 = "734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963" }
+nod_mit = { file = "nod-LICENSE-MIT", component = "nod", url = "https://raw.githubusercontent.com/encounter/nod/v2.0.0-alpha.12/LICENSE-MIT", sha256 = "544ffe9befaefa6b59ab1fdde58789069ba7c1b65432bdea273a16b2117909b7" }
+nod_apache = { file = "nod-LICENSE-APACHE", component = "nod", url = "https://raw.githubusercontent.com/encounter/nod/v2.0.0-alpha.12/LICENSE-APACHE", sha256 = "fd363f1eb5135402a2e66f4a6173e6eff06daabe79d150acd7c669d33b985b4e" }
+wabt = { file = "WABT-LICENSE", component = "WABT", url = "https://raw.githubusercontent.com/WebAssembly/wabt/1.0.42/LICENSE", sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30" }
+
+[msvc_redist]
+# the MSVC runtime shipped app-local beside ffcc.exe (the exe, Dawn, DXC and SDL3 import
+# VCRUNTIME140, VCRUNTIME140_1, MSVCP140, MSVCP140_ATOMIC_WAIT). Taken from the CRT redist VSIX
+# tools/dolphin/fetch_msvc.py extracted (VS 18.12.1's toolset 14.51, its redist 14.51.36231: newer
+# than every toolset that built a shipped binary, as the runtime must be); each DLL's SHA-256 below.
+dir = "msvc/v1451/VC/Redist/MSVC/14.51.36231/x64/Microsoft.VC145.CRT"   # under <artifacts>
+version = "14.51.36231"
+[msvc_redist.dlls]   # every one a shipped binary imports; package.py refuses an import not listed
+"vcruntime140.dll" = "d1f4225df2cd877dbf130d5668a021dce3f94118455ff5ec952061c30afc9ce7"
+"vcruntime140_1.dll" = "a7146c08f89fe5b04541ab507cdb59ff7b44534d4ba3c668a426c6450a03434e"
+"msvcp140.dll" = "7c26614e1d733892c2deac7e245ce115504b1d80592dd0a01b08e3e5a55f89ca"
+"msvcp140_atomic_wait.dll" = "3d0cbfaa1bf3eecf5a3f4491d2960ee803cb994f30292c6adc4a07c498f60e2b"
+
+[linux]
+# the Linux build environment (Ubuntu 24.04, glibc 2.39).
+# A dedicated WSL distro imported from Ubuntu's own base image (tools/linux/env.py), never one
+# you already have: `distro` lives in <artifacts>/linux/wsl/<distro>/ and goes with
+# `wsl --unregister <distro>`. apt reads the Ubuntu archive as it stood at `apt_snapshot`
+# (snapshot.ubuntu.com, signed by Ubuntu's archive key), so a rebuilt environment gets the same
+# package versions. The compiler is the same LLVM release as Windows ([toolchain]), its Linux
+# tarball, in the distro at /opt/ffcc/llvm-<version>/ (libstdc++ and glibc from the base).
+distro = "ffcc-noble"
+ubuntu_base_url = "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz"
+ubuntu_base_sha256 = "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86"   # the release's SHA256SUMS
+apt_snapshot = "20261201T000000Z"
+apt_packages = [
+  "ca-certificates", "python3", "cmake", "ninja-build", "pkg-config", "make", "patch", "zstd", "xz-utils", "file",
+  "binutils", "libc6-dev", "libstdc++-13-dev", "libgcc-13-dev",
+  # SDL3 3.4.20 built from source (noble has no SDL3): its video, audio and input backends
+  "libx11-dev", "libxext-dev", "libxrandr-dev", "libxcursor-dev", "libxi-dev", "libxss-dev", "libxtst-dev",
+  "libxfixes-dev", "libxkbcommon-dev", "libwayland-dev", "wayland-protocols", "libegl-dev", "libgl-dev",
+  "libdrm-dev", "libgbm-dev", "libdecor-0-dev", "libasound2-dev", "libpulse-dev", "libpipewire-0.3-dev",
+  "libdbus-1-dev", "libudev-dev",
+  # the headless run: the Vulkan loader and Mesa's llvmpipe (WSL has no GPU Vulkan driver)
+  "libvulkan1", "mesa-vulkan-drivers", "vulkan-tools",
+]
+llvm_tarball = "LLVM-23.1.5-Linux-X64.tar.zst"
+llvm_url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-Linux-X64.tar.zst"
+llvm_sha256 = "c3107384835f788768f614db610e87fba7077f125ca950eb02a78bab0a308065"   # GitHub's release digest
+# Test tools in the distro, not build inputs (nothing of them is linked or shipped):
+# Wine for P8's online tests (tools/p8/online_wine.sh), from the same apt snapshot.
+# Versions read with dpkg -l.
+test_packages = ["wine64=9.0~repack-4build3", "libwine=9.0~repack-4build3"]
+llvm_size = 1198896522
+
+[linux.packages]
+# The Linux prebuilts and sources Aurora's configure would fetch itself (tools/linux/build.py fetches them,
+# checks the SHA-256 and hands CMake a local file): the same Dawn and nod releases as Windows'
+# [aurora.packages], their Linux assets, and SDL3 at the Windows pin's version (3.4.20) built from its
+# release source (Ubuntu 24.04 has no SDL3). Digests: GitHub's release API, 2026-12-02 (Dawn and nod
+# equal to K1's measured downloads). The other archives (abseil, fmt, ...) are [aurora.packages]' own.
+dawn_prebuilt = { file = "dawn-linux-x86_64.tar.gz", sha256 = "2a4523426ab9b3a8970b4e151c3b005304ad37c2c01bcff80c78fffe486fc768", size = 9891520, url = "https://github.com/encounter/dawn/releases/download/v20260807.225922/dawn-linux-x86_64.tar.gz", cmake = "AURORA_DAWN_PACKAGE_URL" }
+nod_prebuilt = { file = "libnod-linux-x86_64.tar.gz", sha256 = "920adb1d2386c8728e0521f8d52809057c04bd46913433a0000ee0931d08d69f", size = 8401649, url = "https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/libnod-linux-x86_64.tar.gz", cmake = "AURORA_NOD_PACKAGE_URL" }
+sdl3_source = { file = "SDL3-3.4.20.tar.gz", sha256 = "f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f", size = 15656494, url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz", cmake = "FETCHCONTENT_SOURCE_DIR_SDL" }

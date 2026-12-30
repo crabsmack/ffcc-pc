@@ -1,0 +1,29 @@
+#ifndef _FFCC_CGCHARAOBJ_H_
+#define _FFCC_CGCHARAOBJ_H_
+
+#include "ffcc/charaobj.h"
+#include "ffcc/color.h"
+#include "ffcc/vector.h"
+
+#include <dolphin/gx.h>
+
+class CGObject;
+class CGPrgObj;
+class CGPartyObj;
+class CCombi2Set;
+class CCombi2;
+class PPPIFPARAM;
+class CFont;
+class CGObjWork;
+struct Vec;
+class CFlatRuntime2;
+
+class CHairSet
+{
+public:
+    CVector m_vec0;
+    CVector m_vec1;
+    CColor m_colors[2];
+};
+
+#endif // _FFCC_CGCHARAOBJ_H_

@@ -1,0 +1,171 @@
+ffcc-pc patch 0029: after a peer refused our episode for want of its own rows, no new tick runs until its rows reach our tip
+
+Why (ffcc-pc, 2026-12-24): an episode's span ends at its initiator's tip. A peer more than its input
+delay behind that tip has not sampled its own rows for the end of the span and must refuse it ("follow refused ... no
+local row at tick=1602 (our sim=1600)"). A peer that stays that far behind (a seat at 6-9 ticks/s, the other at its
+prediction limit) refused every retry, because each retry's span ended at the initiator's new tip; after 10 refusals
+the snapshot ring let go of the tick ("correction LOST") and the timelines forked.
+
+What: when a NACK for our own episode comes from a seat whose rows, as received here, do not reach the episode's
+target, the initiator runs no new tick until every peer's rows reach its tip, then opens the episode at once, through
+the cooldown and the back-off. At most RB_RETRY_HOLD_TRIES (4) holds of one tick, RB_RETRY_HOLD_MS (5 s) each; after
+that, and for a refusal for any other reason, the older rules apply. The seat furthest behind never holds (every other
+seat's rows are past its tip), so two seats cannot wait for each other. RB_RETRY_HOLD=0: off (the control).
+diff --git a/src/rollback/rnet_rb_driver.c b/src/rollback/rnet_rb_driver.c
+index ae4834e..e06a7fb 100644
+--- a/src/rollback/rnet_rb_driver.c
++++ b/src/rollback/rnet_rb_driver.c
+@@ -97,6 +97,12 @@ struct RNetRbDriver {
+     uint32_t         early_commit_epoch;
+     int              tiphold_fix;
+     uint32_t         n_tiphold_fix, n_early_commit;
++    /* ffcc-pc patch 0029 (see rb_retry_hold): the owed tick (+ 1) whose episode
++     * a peer refused for want of its own rows; no new tick runs until its rows
++     * reach our tip, then the episode opens at once. RB_RETRY_HOLD=0: off. */
++    int              retry_hold;
++    uint32_t         retry_hold_tick, retry_hold_tries, retry_hold_ms;
++    uint32_t         n_retry_hold;
+     /* Baseline digest exchange. Both sides must digest the SAME tick, and a
+      * peer's digest routinely arrives before we have loaded our own baseline
+      * snapshot, so it is buffered until ours exists. */
+@@ -1923,6 +1929,7 @@ int rnet_rb_driver_start(RNetRbDriver *d, const RNetRbDriverConfig *cfg, const R
+     }
+     d->force_boot_fork = rb_env_int(d, "FORCE_BOOT_FORK", 0, 0, 1);
+     d->tiphold_fix = rb_env_int(d, "TIPHOLD_FIX", 1, 0, 1);   /* ffcc-pc patch 0023 */
++    d->retry_hold = rb_env_int(d, "RETRY_HOLD", 1, 0, 1);   /* ffcc-pc patch 0029 */
+     /* ffcc-pc patch 0015 (see rb_request_missing_frame_commits) */
+     d->boot_commit_request = rb_env_int(d, "BOOT_COMMIT_REQUEST", 1, 0, 1);
+     d->drop_commit_tick = rb_env_int(d, "DROP_COMMIT", -1, 0, 0x3fffffff);
+@@ -2807,6 +2814,89 @@ static int rb_tip_extend(RNetRbDriver *d, uint32_t tick, int slot, int notify_pe
+ 
+ static int rb_epoch_is_early(const RNetRbDriver *d, uint32_t epoch);
+ 
++/* ── ffcc-pc patch 0029: a retry waits for the peers' rows ───────────── */
++
++/* The span of our episode ends at our tip. A peer more than its input delay
++ * behind that has not sampled its rows for the end of it and must refuse
++ * ("no local row"), and a peer that stays that far behind refuses every retry
++ * while we run on, until the snapshot ring lets go of the owed tick and the
++ * correction is LOST. Measured: one seat at 6-9
++ * ticks/s, the other at its prediction limit: 10 refusals, then the fork. So
++ * after such a refusal we run no new tick until every peer's rows reach our
++ * tip, and open the episode then. Bounded: RB_RETRY_HOLD_TRIES holds of one
++ * tick, RB_RETRY_HOLD_MS each; then the older rules apply. */
++#define RB_RETRY_HOLD_TRIES 4u
++#define RB_RETRY_HOLD_MS 5000u
++
++static int rb_peer_rows_reach(RNetRbDriver *d, int slot, uint32_t tick)
++{
++    RNetSession *s = rb_session(d);
++    rnet_u32 tip;
++    if (!s || slot < 0 || !rnet_session_remote_tip(s, slot, &tip))
++        return 1;
++    return (int32_t)(tip - rnet_sched_wire_for_sim(tick)) >= 0;
++}
++
++static int rb_peers_rows_reach(RNetRbDriver *d, uint32_t tick)
++{
++    uint32_t mask = rb_expect_mask(d);
++    int sl, slots = rb_slot_count(d), loc = rb_local_slot(d);
++    for (sl = 0; sl < slots; ++sl)
++        if (sl != loc && (mask & (1u << sl)) && !rb_peer_rows_reach(d, sl, tick))
++            return 0;
++    return 1;
++}
++
++/* A NACK from `from` for our own open episode, before it is aborted. */
++static void rb_retry_hold_note(RNetRbDriver *d, int from)
++{
++    uint32_t t1 = d->corr.mismatch_tick + 1u;
++    int seat = rb_bit_slot(rb_from_bit(d, from));
++    if (!d->retry_hold || !d->corr.initiator || !d->corr.mismatch_tick ||
++        d->quiesce != RNET_RB_QUIESCE_NONE ||
++        rb_peer_rows_reach(d, seat, d->corr.target_tick))
++        return;   /* refused for another reason: the older rules */
++    if (d->retry_hold_tick != t1) {
++        d->retry_hold_tick = t1;
++        d->retry_hold_tries = 0u;
++    }
++    if (d->retry_hold_tries >= RB_RETRY_HOLD_TRIES)
++        return;
++    d->retry_hold_tries++;
++    d->n_retry_hold++;
++    d->retry_hold_ms = rb_now(d) | 1u;
++    rb_log(d, "RB retry hold tick=%u — seat %d has no rows up to our tip %u yet; "
++              "no new tick until every peer's rows reach it (try %u)\n",
++           (unsigned)(t1 - 1u), seat, (unsigned)(d->sim ? d->sim - 1u : 0u),
++           (unsigned)d->retry_hold_tries);
++}
++
++/* 0: no hold; 1: holding (admit nothing new); 2: the peers' rows reach our tip,
++ * open the owed episode now, through the cooldown and the back-off. */
++static int rb_retry_hold(RNetRbDriver *d)
++{
++    uint32_t t;
++    int s;
++    if (!d->retry_hold_ms)
++        return 0;
++    if (!rb_owed_first(d, &t, &s) || t + 1u != d->retry_hold_tick || !d->sim ||
++        d->quiesce != RNET_RB_QUIESCE_NONE) {
++        d->retry_hold_ms = 0u;   /* corrected by a peer's episode, or gone */
++        return 0;
++    }
++    if (d->stage != kRbIdle || d->defer_valid)
++        return 0;
++    if (rb_peers_rows_reach(d, d->sim - 1u))
++        return 2;
++    if ((int32_t)(rb_now(d) - d->retry_hold_ms) >= (int32_t)RB_RETRY_HOLD_MS) {
++        rb_log(d, "RB retry hold of tick=%u given up after %u ms\n",
++               (unsigned)t, (unsigned)RB_RETRY_HOLD_MS);
++        d->retry_hold_ms = 0u;
++        return 0;
++    }
++    return 1;
++}
++
+ /* A SEAL_ROWS chunk for a peer epoch that has not opened here yet (see
+  * early_seal). Sanitized on arrival, like every row. */
+ static void rb_early_seal_hold(RNetRbDriver *d, uint32_t epoch, uint32_t base,
+@@ -3908,6 +3998,7 @@ static void rb_drain_wire(RNetRbDriver *d)
+                 /* c carries the follower's confirmed frontier: demote to a
+                  * mutually provable tick instead of guessing load-1. */
+                 rnet_rb_demote_resolved_through(d->rb, c);
++                rb_retry_hold_note(d, from);   /* ffcc-pc patch 0029 */
+                 rb_episode_abort(d, RNET_RB_ABORT_CLASS_REALIGN, "peer NACK");
+             }
+             break;
+@@ -4286,7 +4377,10 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+      * it is retried through the cooldown, and a refused urgent retry backs off
+      * by two ticks, not thirty. */
+     int urgent = 0, urgent_wait = 0;
++    const int hold = rb_retry_hold(d);   /* ffcc-pc patch 0029 */
+     d->owed_urgent = 0;
++    if (hold == 1)
++        return;   /* the owed episode waits for the peers' rows, and we run no tick */
+     if (d->stage == kRbIdle && d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
+         uint32_t t0;
+         int s0;
+@@ -4321,6 +4415,11 @@ static void rb_reconcile_wire(RNetRbDriver *d)
+     }
+     /* A correction owed from an episode that did not commit comes first: it is
+      * the oldest thing wrong with our timeline. */
++    if (hold == 2) {
++        urgent = 1;   /* through the cooldown, now that no peer lacks a row */
++        urgent_wait = 0;
++        d->retry_hold_ms = 0u;
++    }
+     if (d->stage == kRbIdle && (!rb_cooldown_active(d) || urgent) &&
+         (d->sim >= d->owed_retry_after || urgent) && !urgent_wait &&
+         d->quiesce == RNET_RB_QUIESCE_NONE && !d->defer_valid) {
+@@ -4794,6 +4893,11 @@ RNetRbAdmit rnet_rb_driver_poll_admit(RNetRbDriver *d)
+         return RNET_RB_ADMIT_STALL;
+     }
+ 
++    if (rb_retry_hold(d) == 1) {   /* ffcc-pc patch 0029 */
++        d->stall_tag = "retry_hold";
++        return RNET_RB_ADMIT_STALL;
++    }
++
+     memset(&st, 0, sizeof(st));
+     rnet_session_get_stats(s, &st);
+     rb_stats_slowest_tip(d, s, &st);

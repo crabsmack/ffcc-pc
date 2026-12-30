@@ -1,0 +1,499 @@
+ffcc-pc patch 0010: ImGui textures updated in place, a nearest-neighbour image draw, ImGui headless
+
+Why: the corner panes (small panes on
+the main window, one per player) draw each embedded GBA's 240x160 screen in a corner of the window, re-uploaded every GBA
+frame and scaled by an integer (2x at 1080p, 4x at 4K) pixel for pixel. f77492f's
+aurora_imgui_add_texture makes a new texture per call and keeps it (lib/imgui.cpp)
+, ImGui's WebGPU backend samples every image with one linear
+sampler (so a 2x or 4x quad blends neighbouring texels), and ImGui only starts with an SDL window,
+never headless, where the port's tests run.
+
+What:
+- aurora_imgui_update_texture(id, w, h, rgba8): one RGBA8Unorm texture per id, re-uploaded in
+  place on the render worker's queue (like enqueue_texture_upload, so it lands before any frame
+  ended after the call), by Queue::WriteTexture of a copy of the pixels; 0 creates it. Measured
+  (perf.py --pane-delta dungeon at 4K, four panes re-uploaded at every present): the
+  add_texture path (a mapped staging buffer, an encoder and a submit per upload) cost 1.34 ms of
+  mean busy time a logic frame (p99 +2.24 ms).
+- aurora_imgui_add_image_nearest(list, id, x, y, w, h): an ImGui draw callback that, inside the
+  ImGui pass, draws the texture into that pixel rect with its own pipeline (a viewport-filling
+  triangle, textureLoad of floor(uv * size): no sampler, no blending, alpha written 1), followed by
+  ImDrawCallback_ResetRenderState; a rect not wholly inside the target draws nothing. freeze()
+  now copies each callback's stored data with the frozen frame (CloneOutput keeps the commands but
+  not the draw list's callback buffer, which the next frame reuses while the worker renders).
+- Headless with an imGuiInitCallback (the app asking for ImGui), ImGui is created and its frames
+  begun and frozen as with a window (lib/aurora.cpp); without the callback nothing changes. A
+  headless frame's ImGui output is drawn only when a present is rendered for a readback (0011).
+
+
+
+diff --git a/include/aurora/imgui.h b/include/aurora/imgui.h
+--- a/include/aurora/imgui.h
++++ b/include/aurora/imgui.h
+@@ -13,6 +13,23 @@
+ 
+ ImTextureID aurora_imgui_add_texture(uint32_t width, uint32_t height, const void* rgba8);
+ 
++/*
++ * ffcc-pc patch 0010. Uploads width x height RGBA8 pixels (tight rows) into the texture `texture`
++ * in place and returns its id; 0 (or an id of another size) makes a new texture first. The upload
++ * is queued on the render worker, so every frame ended after this call samples the new pixels.
++ */
++ImTextureID aurora_imgui_update_texture(ImTextureID texture, uint32_t width, uint32_t height, const void* rgba8);
++
++/*
++ * ffcc-pc patch 0010. Draws `texture` into the rect (x, y, width, height), in the present
++ * target's pixels, by nearest neighbour (textureLoad of floor(uv * size); alpha ignored, written
++ * opaque; no blending): an integer multiple of the texture's size gives its exact pixel-replicated
++ * scale. A rect not wholly inside the target draws nothing. Queued on `list` (e.g.
++ * ImGui::GetBackgroundDrawList()) between ImGui's frame begin and end, as a draw callback.
++ */
++void aurora_imgui_add_image_nearest(ImDrawList* list, ImTextureID texture, float x, float y, float width,
++                                    float height);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/lib/aurora.cpp b/lib/aurora.cpp
+--- a/lib/aurora.cpp
++++ b/lib/aurora.cpp
+@@ -99,8 +99,15 @@
+ #ifdef AURORA_ENABLE_GX
+ bool g_imguiFrame = false;
+ 
++// ffcc-pc patch 0010: headless (no present target), ImGui still runs when the app passes an
++// imGuiInitCallback: its frames are begun and frozen as with a window, and drawn when a present
++// is rendered for a readback (patch 0011). Without the callback nothing changes.
++bool headless_imgui() noexcept {
++  return window::surface_type() == AURORA_SURFACE_HEADLESS && g_config.imGuiInitCallback != nullptr;
++}
++
+ void initialize_ui(const AuroraWindowSize& size) {
+-  if (gfx::xfb_target() == gfx::InvalidPresentTarget) {
++  if (gfx::xfb_target() == gfx::InvalidPresentTarget && !headless_imgui()) {
+     return;
+   }
+ 
+@@ -112,6 +119,9 @@
+     imgui::initialize();
+   }
+ 
++  if (gfx::xfb_target() == gfx::InvalidPresentTarget) {
++    return;
++  }
+ #ifdef AURORA_ENABLE_RMLUI
+   if (!rmlui::is_initialized()) {
+     rmlui::initialize(size);
+@@ -282,7 +292,7 @@
+ 
+   const auto size = window::get_window_size();
+   initialize_ui(size);
+-  g_imguiFrame = gfx::efb::applied_state().xfb.state && imgui::is_initialized();
++  g_imguiFrame = (gfx::efb::applied_state().xfb.state || headless_imgui()) && imgui::is_initialized();
+   if (g_imguiFrame) {
+     imgui::new_frame(size);
+   }
+diff --git a/lib/imgui.cpp b/lib/imgui.cpp
+--- a/lib/imgui.cpp
++++ b/lib/imgui.cpp
+@@ -1,12 +1,14 @@
+ #include "imgui.hpp"
+ #include <SDL3/SDL_timer.h>
+ 
++#include <algorithm>
+ #include <cstddef>
+ #include <cmath>
+ #include <cstring>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -37,6 +39,26 @@
+ 
+ std::vector<SDL_Texture*> g_sdlTextures;
+ std::vector<wgpu::Texture> g_wgpuTextures;
++
++// ffcc-pc patch 0010: textures updated in place (one per id, re-uploaded by update_texture) and
++// the nearest-sampled image draw (an ImGui draw callback on the render worker)
++struct UpdatableTexture {
++  wgpu::Texture texture;
++  uint32_t width = 0;
++  uint32_t height = 0;
++};
++std::mutex g_updatableMutex;
++std::unordered_map<ImTextureID, UpdatableTexture> g_updatable;
++
++struct NearestImage {
++  WGPUTextureView view;
++  float x, y, w, h;   // the target's pixels
++};
++wgpu::RenderPipeline g_nearestPipeline;   // render worker only
++wgpu::BindGroupLayout g_nearestLayout;
++std::unordered_map<WGPUTextureView, wgpu::BindGroup> g_nearestBindGroups;
++float g_renderTargetWidth = 0.f;   // the pass being rendered (render(), under g_rendererMutex)
++float g_renderTargetHeight = 0.f;
+ 
+ wgpu::Buffer create_texture_upload_buffer(uint32_t width, uint32_t height, const uint8_t* data,
+                                           uint32_t copyBytesPerRow) {
+@@ -79,6 +101,215 @@
+   });
+ }
+ 
++// One RGBA8 upload of `data` into `texture` on the render worker's queue: it lands before any
++// frame recorded after this call (the worker runs its items in order).
++void upload_rgba8(const wgpu::Texture& texture, uint32_t width, uint32_t height, const uint8_t* data) {
++  const wgpu::Extent3D size{
++      .width = width,
++      .height = height,
++      .depthOrArrayLayers = 1,
++  };
++  const wgpu::TexelCopyTextureInfo dstView{
++      .texture = texture,
++  };
++  const uint32_t copyBytesPerRow = AURORA_ALIGN(width * 4, 256);
++  const wgpu::TexelCopyBufferLayout dataLayout{
++      .bytesPerRow = copyBytesPerRow,
++      .rowsPerImage = height,
++  };
++  enqueue_texture_upload(create_texture_upload_buffer(width, height, data, copyBytesPerRow), dstView, dataLayout,
++                         size);
++}
++
++// The in-place update's upload: the pixels copied once on the caller's thread, written by
++// Queue::WriteTexture on the render worker (in its item order, so before any frame ended after
++// the call). No staging buffer, encoder or submit of its own per upload (the pane delta:
++// four panes re-uploaded at every present cost ~1.3 ms a logic frame through upload_rgba8).
++void write_rgba8(const wgpu::Texture& texture, uint32_t width, uint32_t height, const uint8_t* data) {
++  std::vector<uint8_t> pixels(data, data + static_cast<size_t>(width) * height * 4);
++  gfx::render_worker::enqueue_work([texture, width, height, pixels = std::move(pixels)] {
++    const wgpu::TexelCopyTextureInfo dst{
++        .texture = texture,
++    };
++    const wgpu::TexelCopyBufferLayout layout{
++        .bytesPerRow = width * 4,
++        .rowsPerImage = height,
++    };
++    const wgpu::Extent3D size{
++        .width = width,
++        .height = height,
++        .depthOrArrayLayers = 1,
++    };
++    webgpu::g_queue.WriteTexture(&dst, pixels.data(), pixels.size(), &layout, &size);
++  });
++}
++
++wgpu::Texture create_rgba8_texture(uint32_t width, uint32_t height, wgpu::TextureView& view) {
++  const wgpu::TextureDescriptor textureDescriptor{
++      .label = "imgui texture",
++      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
++      .dimension = wgpu::TextureDimension::e2D,
++      .size = {.width = width, .height = height, .depthOrArrayLayers = 1},
++      .format = wgpu::TextureFormat::RGBA8Unorm,
++      .mipLevelCount = 1,
++      .sampleCount = 1,
++  };
++  constexpr wgpu::TextureViewDescriptor textureViewDescriptor{
++      .label = "imgui texture view",
++      .format = wgpu::TextureFormat::RGBA8Unorm,
++      .dimension = wgpu::TextureViewDimension::e2D,
++      .mipLevelCount = WGPU_MIP_LEVEL_COUNT_UNDEFINED,
++      .arrayLayerCount = WGPU_ARRAY_LAYER_COUNT_UNDEFINED,
++  };
++  auto texture = webgpu::g_device.CreateTexture(&textureDescriptor);
++  view = texture.CreateView(&textureViewDescriptor);
++  return texture;
++}
++
++// The nearest image's pipeline: a viewport-filling triangle; each target pixel takes the texel
++// floor(uv * size) with textureLoad (no sampler, no filtering, no blending: alpha is ignored and
++// written 1). With the viewport an integer multiple of the texture, every pixel center falls a
++// quarter texel or more inside its texel, so the result is the exact nearest-neighbour scale.
++void ensure_nearest_pipeline() {
++  if (g_nearestPipeline) {
++    return;
++  }
++  wgpu::ShaderSourceWGSL sourceDescriptor{};
++  sourceDescriptor.code = R"""(
++@group(0) @binding(0)
++var image: texture_2d<f32>;
++
++struct VertexOutput {
++    @builtin(position) pos: vec4<f32>,
++    @location(0) uv: vec2<f32>,
++};
++
++var<private> pos: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
++    vec2(-1.0, 1.0),
++    vec2(-1.0, -3.0),
++    vec2(3.0, 1.0),
++);
++var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
++    vec2(0.0, 0.0),
++    vec2(0.0, 2.0),
++    vec2(2.0, 0.0),
++);
++
++@vertex
++fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
++    var out: VertexOutput;
++    out.pos = vec4<f32>(pos[vtxIdx], 0.0, 1.0);
++    out.uv = uvs[vtxIdx];
++    return out;
++}
++
++@fragment
++fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
++    let size = textureDimensions(image);
++    let texel = min(vec2<u32>(in.uv * vec2<f32>(size)), size - vec2<u32>(1u, 1u));
++    return vec4<f32>(textureLoad(image, texel, 0).rgb, 1.0);
++}
++)""";
++  const wgpu::ShaderModuleDescriptor moduleDescriptor{
++      .nextInChain = &sourceDescriptor,
++      .label = "ImGui nearest image module",
++  };
++  auto module = webgpu::g_device.CreateShaderModule(&moduleDescriptor);
++  const wgpu::BindGroupLayoutEntry entry{
++      .binding = 0,
++      .visibility = wgpu::ShaderStage::Fragment,
++      .texture =
++          wgpu::TextureBindingLayout{
++              .sampleType = wgpu::TextureSampleType::Float,
++              .viewDimension = wgpu::TextureViewDimension::e2D,
++          },
++  };
++  const wgpu::BindGroupLayoutDescriptor layoutDescriptor{
++      .label = "ImGui nearest image bind group layout",
++      .entryCount = 1,
++      .entries = &entry,
++  };
++  g_nearestLayout = webgpu::g_device.CreateBindGroupLayout(&layoutDescriptor);
++  const wgpu::PipelineLayoutDescriptor pipelineLayoutDescriptor{
++      .label = "ImGui nearest image pipeline layout",
++      .bindGroupLayoutCount = 1,
++      .bindGroupLayouts = &g_nearestLayout,
++  };
++  auto pipelineLayout = webgpu::g_device.CreatePipelineLayout(&pipelineLayoutDescriptor);
++  const wgpu::ColorTargetState colorTarget{
++      .format = webgpu::g_efbFormat,
++      .writeMask = wgpu::ColorWriteMask::All,
++  };
++  const wgpu::FragmentState fragmentState{
++      .module = module,
++      .entryPoint = "fs_main",
++      .targetCount = 1,
++      .targets = &colorTarget,
++  };
++  const wgpu::RenderPipelineDescriptor pipelineDescriptor{
++      .label = "ImGui nearest image pipeline",
++      .layout = pipelineLayout,
++      .vertex =
++          wgpu::VertexState{
++              .module = module,
++              .entryPoint = "vs_main",
++          },
++      .primitive =
++          wgpu::PrimitiveState{
++              .topology = wgpu::PrimitiveTopology::TriangleList,
++          },
++      .multisample =
++          wgpu::MultisampleState{
++              .count = 1,
++              .mask = UINT32_MAX,
++          },
++      .fragment = &fragmentState,
++  };
++  g_nearestPipeline = webgpu::g_device.CreateRenderPipeline(&pipelineDescriptor);
++}
++
++// The draw callback (render worker, inside ImGui_ImplWGPU_RenderDrawData). The rect is clamped
++// to the pass; a rect wholly outside it draws nothing. ImGui's own state comes back with the
++// ImDrawCallback_ResetRenderState that add_image_nearest queues after this one.
++void nearest_callback(const ImDrawList*, const ImDrawCmd* cmd) {
++  const auto* rs = static_cast<ImGui_ImplWGPU_RenderState*>(ImGui::GetPlatformIO().Renderer_RenderState);
++  if (rs == nullptr || cmd->UserCallbackData == nullptr || cmd->UserCallbackDataSize != sizeof(NearestImage)) {
++    return;
++  }
++  NearestImage image;
++  std::memcpy(&image, cmd->UserCallbackData, sizeof image);
++  const float x0 = std::max(image.x, 0.f);
++  const float y0 = std::max(image.y, 0.f);
++  const float x1 = std::min(image.x + image.w, g_renderTargetWidth);
++  const float y1 = std::min(image.y + image.h, g_renderTargetHeight);
++  if (image.view == nullptr || x1 <= x0 || y1 <= y0 || x0 != image.x || y0 != image.y ||
++      x1 != image.x + image.w || y1 != image.y + image.h) {
++    return;   // only whole images inside the target: a clipped one would be rescaled
++  }
++  ensure_nearest_pipeline();
++  auto& bindGroup = g_nearestBindGroups[image.view];
++  if (!bindGroup) {
++    const wgpu::BindGroupEntry entry{
++        .binding = 0,
++        .textureView = wgpu::TextureView{image.view},
++    };
++    const wgpu::BindGroupDescriptor descriptor{
++        .label = "ImGui nearest image bind group",
++        .layout = g_nearestLayout,
++        .entryCount = 1,
++        .entries = &entry,
++    };
++    bindGroup = webgpu::g_device.CreateBindGroup(&descriptor);
++  }
++  WGPURenderPassEncoder pass = rs->RenderPassEncoder;
++  wgpuRenderPassEncoderSetPipeline(pass, g_nearestPipeline.Get());
++  wgpuRenderPassEncoderSetBindGroup(pass, 0, bindGroup.Get(), 0, nullptr);
++  wgpuRenderPassEncoderSetViewport(pass, image.x, image.y, image.w, image.h, 0.f, 1.f);
++  wgpuRenderPassEncoderSetScissorRect(pass, static_cast<uint32_t>(image.x), static_cast<uint32_t>(image.y),
++                                      static_cast<uint32_t>(image.w), static_cast<uint32_t>(image.h));
++  wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
++}
++
+ bool g_cursorManaged = false;
+ } // namespace
+ 
+@@ -86,6 +317,7 @@
+   ImDrawData drawData;
+   std::vector<std::unique_ptr<ImDrawList>> drawLists;
+   std::vector<wgpu::TextureView> textures;
++  std::vector<std::vector<char>> callbackData;   // ffcc-pc patch 0010: the callbacks' own copies
+ };
+ 
+ void create_context() noexcept {
+@@ -141,6 +373,13 @@
+   }
+   g_sdlTextures.clear();
+   g_wgpuTextures.clear();
++  {
++    std::lock_guard lock{g_updatableMutex};
++    g_updatable.clear();
++  }
++  g_nearestBindGroups.clear();
++  g_nearestPipeline = {};
++  g_nearestLayout = {};
+ }
+ 
+ void set_cursor_managed(bool managed) noexcept {
+@@ -240,6 +479,16 @@
+         }
+       }
+     }
++    // ffcc-pc patch 0010: CloneOutput keeps the commands, not the draw list's callback data
++    // buffer, which the next frame reuses while the worker may still render this one: each
++    // callback's stored data is copied with the frozen frame
++    for (auto& cmd : frozen->drawLists.back()->CmdBuffer) {
++      if (cmd.UserCallback && cmd.UserCallbackDataSize > 0 && cmd.UserCallbackData) {
++        const auto* bytes = static_cast<const char*>(cmd.UserCallbackData);
++        auto& copy = frozen->callbackData.emplace_back(bytes, bytes + cmd.UserCallbackDataSize);
++        cmd.UserCallbackData = copy.data();
++      }
++    }
+   }
+   return DrawData{std::move(frozen)};
+ }
+@@ -261,6 +510,8 @@
+     SDL_RenderPresent(renderer);
+   } else {
+     std::lock_guard lock{g_rendererMutex};
++    g_renderTargetWidth = data->DisplaySize.x * data->FramebufferScale.x;
++    g_renderTargetHeight = data->DisplaySize.y * data->FramebufferScale.y;
+     pass.PushDebugGroup("Aurora: Dear Imgui");
+     ImGui_ImplWGPU_RenderDrawData(data, pass.Get());
+     pass.PopDebugGroup();
+@@ -275,43 +526,44 @@
+     g_sdlTextures.push_back(texture);
+     return reinterpret_cast<ImTextureID>(texture);
+   }
+-  const wgpu::Extent3D size{
+-      .width = width,
+-      .height = height,
+-      .depthOrArrayLayers = 1,
+-  };
+-  const wgpu::TextureDescriptor textureDescriptor{
+-      .label = "imgui texture",
+-      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
+-      .dimension = wgpu::TextureDimension::e2D,
+-      .size = size,
+-      .format = wgpu::TextureFormat::RGBA8Unorm,
+-      .mipLevelCount = 1,
+-      .sampleCount = 1,
+-  };
+-  constexpr wgpu::TextureViewDescriptor textureViewDescriptor{
+-      .label = "imgui texture view",
+-      .format = wgpu::TextureFormat::RGBA8Unorm,
+-      .dimension = wgpu::TextureViewDimension::e2D,
+-      .mipLevelCount = WGPU_MIP_LEVEL_COUNT_UNDEFINED,
+-      .arrayLayerCount = WGPU_ARRAY_LAYER_COUNT_UNDEFINED,
+-  };
+-  auto texture = webgpu::g_device.CreateTexture(&textureDescriptor);
+-  auto textureView = texture.CreateView(&textureViewDescriptor);
+-  {
+-    const wgpu::TexelCopyTextureInfo dstView{
+-        .texture = texture,
+-    };
+-    const uint32_t copyBytesPerRow = AURORA_ALIGN(width * 4, 256);
+-    const wgpu::TexelCopyBufferLayout dataLayout{
+-        .bytesPerRow = copyBytesPerRow,
+-        .rowsPerImage = height,
+-    };
+-    enqueue_texture_upload(create_texture_upload_buffer(width, height, data, copyBytesPerRow), dstView, dataLayout,
+-                           size);
+-  }
++  wgpu::TextureView textureView;
++  auto texture = create_rgba8_texture(width, height, textureView);
++  upload_rgba8(texture, width, height, data);
+   g_wgpuTextures.push_back(texture);
+   return reinterpret_cast<ImTextureID>(textureView.MoveToCHandle());
++}
++
++ImTextureID update_texture(ImTextureID id, uint32_t width, uint32_t height, const uint8_t* data) noexcept {
++  if (width == 0 || height == 0 || data == nullptr) {
++    return id;
++  }
++  if (SDL_Renderer* renderer = window::get_sdl_renderer()) {
++    if (id == 0) {
++      return add_texture(width, height, data);
++    }
++    SDL_UpdateTexture(reinterpret_cast<SDL_Texture*>(id), nullptr, data, static_cast<int>(width * 4));
++    return id;
++  }
++  std::lock_guard lock{g_updatableMutex};
++  auto it = id != 0 ? g_updatable.find(id) : g_updatable.end();
++  if (it == g_updatable.end() || it->second.width != width || it->second.height != height) {
++    wgpu::TextureView textureView;
++    auto texture = create_rgba8_texture(width, height, textureView);
++    g_wgpuTextures.push_back(texture);
++    id = reinterpret_cast<ImTextureID>(textureView.MoveToCHandle());
++    it = g_updatable.insert_or_assign(id, UpdatableTexture{texture, width, height}).first;
++  }
++  write_rgba8(it->second.texture, width, height, data);
++  return id;
++}
++
++void add_image_nearest(ImDrawList* list, ImTextureID id, float x, float y, float w, float h) noexcept {
++  if (list == nullptr || id == 0 || g_useSdlRenderer || !(w > 0.f) || !(h > 0.f)) {
++    return;
++  }
++  NearestImage image{reinterpret_cast<WGPUTextureView>(id), x, y, w, h};
++  list->AddCallback(&nearest_callback, &image, sizeof image);
++  list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+ }
+ } // namespace aurora::imgui
+ 
+@@ -320,4 +572,13 @@
+ ImTextureID aurora_imgui_add_texture(uint32_t width, uint32_t height, const void* rgba8) {
+   return aurora::imgui::add_texture(width, height, static_cast<const uint8_t*>(rgba8));
+ }
+-}
++
++ImTextureID aurora_imgui_update_texture(ImTextureID texture, uint32_t width, uint32_t height, const void* rgba8) {
++  return aurora::imgui::update_texture(texture, width, height, static_cast<const uint8_t*>(rgba8));
++}
++
++void aurora_imgui_add_image_nearest(ImDrawList* list, ImTextureID texture, float x, float y, float width,
++                                    float height) {
++  aurora::imgui::add_image_nearest(list, texture, x, y, width, height);
++}
++}

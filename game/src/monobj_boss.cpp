@@ -1,0 +1,2717 @@
+#include "ffcc/monobj_boss.h"
+#include "ffcc/prgobj.h"
+#include "ffcc/charaobj.h"
+#include "ffcc/partyobj.h"
+#include "ffcc/itemobj.h"
+#include "ffcc/linkage.h"
+#include "ffcc/math.h"
+#include "ffcc/game.h"
+#include "ffcc/vector.h"
+#include "ffcc/cflat_runtime2.h"
+
+#include <math.h>
+#include <string.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdio.h>
+#include <PowerPC_EABI_Support/Msl/MSL_C/MSL_Common/stdlib.h>
+
+extern char SoundBuffer[];
+extern "C" Vec gGoblinKingTeleportPoints[] = {
+    {-1.5f, -5.989999771118164f, -44.279998779296875f},
+    {-85.16000366210938f, -5.949999809265137f, 41.400001525878906f},
+    {83.87999725341797f, -5.739999771118164f, 43.209999084472656f},
+    {-1.6399999856948853f, 13.739999771118164f, -141.4499969482422f},
+};
+
+extern "C" Vec gLichTeleportPoints[] = {
+    {0.0f, 25.360000610351562f, -137.0f},
+    {0.0f, 0.0f, -38.0f},
+    {-132.0f, 0.0f, -38.0f},
+    {132.0f, 0.0f, -38.0f},
+};
+
+STATIC_ASSERT(offsetof(LichBossWork, m_lichFlags) == 0x10);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_rotObjects) == 0x38);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_objs) == 0x68);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_coreIndex) == 0x78);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_coreFlags) == 0x7C);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_coreMode) == 0x80);
+STATIC_ASSERT(offsetof(MeteoParasiteCBossWork, m_coreWait) == 0x84);
+STATIC_ASSERT(sizeof(MeteoParasiteCBossWork) == sizeof(CGMonObj::m_boss));
+
+struct TetsukyojinBossWork {
+    int m_hitCount;
+    Vec m_attackVec;
+};
+
+struct GoblinKingBossWork {
+    int m_teleportIndex;
+    Vec m_teleportVec;
+};
+
+struct OrcKingBossWork {
+    int m_active;
+    int m_timer;
+};
+
+struct LKShooterBossWork {
+    u8 m_pad00[0x08];
+    int m_stunTimer;
+    int m_leftCooldown;
+    int m_rightCooldown;
+    union {
+        u8 m_flags;
+        struct {
+            s8 m_bit80 : 1;
+            s8 m_bit40 : 1;
+            s8 m_bit20 : 1;
+            u8 m_rest : 5;
+        } bits;
+    };
+};
+
+struct SawBossWork {
+    float m_angle;
+    float m_wavePhase;
+    int m_cooldown;
+    u8 m_pad0C[0x08];
+    union {
+        u8 m_flags;
+        struct {
+            s8 m_bit80 : 1;
+            s8 m_rest : 7;
+        } bits;
+    };
+};
+STATIC_ASSERT(offsetof(SawBossWork, m_cooldown) == 0x08);
+STATIC_ASSERT(offsetof(SawBossWork, m_flags) == 0x14);
+
+struct GolemBossWork {
+    u8 m_pad00[0x10];
+    float m_moveAngle;
+};
+STATIC_ASSERT(offsetof(GolemBossWork, m_moveAngle) == 0x10);
+
+struct GiantCrabBossWork {
+    int m_damaged;
+    int m_step;
+    Vec m_moveTarget;
+};
+STATIC_ASSERT(offsetof(GiantCrabBossWork, m_step) == 0x04);
+STATIC_ASSERT(offsetof(GiantCrabBossWork, m_moveTarget) == 0x08);
+
+
+/*
+ * --INFO--
+ * PAL Address: UNUSED
+ * PAL Size: 336b
+ * EN Address: 0x80153F3C
+ * EN Size: 292b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+inline void CGMonObj::suikomiSub(CGObject* target, float zOffset)
+{
+	float dx = m_worldPosition.x - target->m_worldPosition.x;
+	float dz = zOffset + (m_worldPosition.z - target->m_worldPosition.z);
+	float distSq = dx * dx + dz * dz;
+	float dist = sqrtf(distSq);
+
+	if (0.0f < dist) {
+		float accel = 1.0f / dist * (0.25f * (dist / MON_FRAMES(45.0f, 37.5f)));
+		int frames = abs(MON_FRAMES(45, 37) - m_stateFrame);
+		dx *= accel;
+		dz *= accel;
+		target->m_groundHitOffset.x += dx;
+		target->m_groundHitOffset.z += dz;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012e5dc
+ * PAL Size: 992b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::suikomi(int endFrame, float zOffset)
+{
+	if (m_stateFrame == 0) {
+		playSe3D(0xdec0, 0x32, 0x1c2, 0, 0);
+#if TARGET_PC
+		for (int i = 0; i < port_max_players(); i++) {
+			CGPartyObj* party = PortPartyObj(i);
+#else
+		for (int i = 0; i < 4; i++) {
+			CGPartyObj* party = Game.m_partyObjArr[i];
+#endif /* TARGET_PC */
+			if (party != 0) {
+				CFlat.ResetParticleWork(0x26, m_particleSlots[10]);
+				CFlat.SetParticleWorkTrace(this);
+				CFlat.SetParticleWorkBind(party);
+				CFlat.PutParticleWork();
+			}
+		}
+	}
+
+	if (m_stateFrame <= endFrame) {
+#if TARGET_PC
+		for (int i = 0; i < port_max_players(); i++) {
+			CGPartyObj* party = PortPartyObj(i);
+#else
+		for (int i = 0; i < 4; i++) {
+			CGPartyObj* party = Game.m_partyObjArr[i];
+#endif /* TARGET_PC */
+			if (party != 0) {
+				suikomiSub(party, zOffset);
+			}
+		}
+
+		CGObject* chalice = Game.m_chaliceObject;
+		if ((chalice != 0) && (reinterpret_cast<CGItemObj*>(chalice)->m_owner == 0)) {
+			suikomiSub(chalice, zOffset);
+		}
+
+		if (m_stateFrame == endFrame) {
+			endPSlotBit(0x400);
+		}
+	}
+
+	statAttack();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012e9bc
+ * PAL Size: 1360b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::teleport(
+	int mode, int animId, int startFrame, int blendEndFrame, int seStart, int seEnd, int particleStart, int particleBlend, int particleEnd,
+	Vec* teleportPoints, int& teleportIndex, Vec& startPos
+)
+{
+	const int blendStartFrame = startFrame + MON_FRAMES(10, 8);
+	const int blendEndPlusFrame = blendEndFrame + MON_FRAMES(10, 8);
+	const int blendFrameCount = blendEndFrame - blendStartFrame;
+
+	if (m_stateFrame == 0) {
+		int pdtNo;
+		m_bgColMask &= 0xFFF3FFFC;
+		m_weaponNodeFlagBits.m_unk10 = 0;
+		m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = 0.0f;
+
+		reqAnim(animId, 0, 0);
+		playSe3D(seStart, 0x32, 0x1C2, 0, 0);
+
+			pdtNo = m_charaModelHandle->GetPdtId();
+		putParticle(particleStart | (pdtNo << 8), m_particleSlots[10], this, 1.0f, 0);
+
+		if (mode == 0) {
+			pdtNo = m_charaModelHandle->GetPdtId();
+			putParticle(particleBlend | (pdtNo << 8), m_particleSlots[10], &m_worldPosition, 1.0f, 0);
+		} else {
+			pdtNo = m_charaModelHandle->GetPdtId();
+			putParticle(particleBlend | (pdtNo << 8), m_particleSlots[10], this, 1.0f, 0);
+		}
+	}
+
+
+	if (m_stateFrame <= blendStartFrame) {
+		if (startFrame <= m_stateFrame) {
+			const float angle = 1.5707964f * (static_cast<float>(m_stateFrame - startFrame) / static_cast<float>(MON_FRAMES(10, 8)));
+			const float wave = static_cast<float>(cos(angle));
+			m_rotationZ = wave;
+			m_rotationX = wave;
+			m_rotationY = 1.0f + static_cast<float>(sin(angle));
+		}
+	} else {
+		if (m_stateFrame <= blendEndFrame) {
+			if (m_stateFrame == blendStartFrame + 1) {
+				int nextIndex;
+				do {
+					nextIndex = Math.Rand(4);
+				} while (nextIndex == teleportIndex);
+
+				teleportIndex = nextIndex;
+				startPos = m_worldPosition;
+
+				if (mode == 1) {
+					m_displayFlags &= 0xFFFFFFFE;
+				}
+			}
+
+			const float ratio = static_cast<float>(m_stateFrame - blendStartFrame) / static_cast<float>(blendFrameCount);
+			float blend = static_cast<float>(cos(3.1415927f * ratio));
+			blend = 0.5f * (1.0f + blend);
+			m_worldPosition = CVector(m_worldPosition) * blend +
+				CVector(teleportPoints[teleportIndex]) * (1.0f - blend);
+
+			if (mode == 1 && m_stateFrame == blendEndFrame - MON_FRAMES(0x32, 0x2A)) {
+				int pdtNo = m_charaModelHandle->GetPdtId();
+				putParticle(particleEnd | (pdtNo << 8), m_particleSlots[10], &teleportPoints[teleportIndex], 1.0f, 0);
+				playSe3D(seEnd, 0x32, 0x1C2, 0, 0);
+			}
+		} else if (m_stateFrame <= blendEndPlusFrame) {
+			if (m_stateFrame == blendEndFrame + 1) {
+				if (mode == 0) {
+					int pdtNo = m_charaModelHandle->GetPdtId();
+					putParticle(particleEnd | (pdtNo << 8), m_particleSlots[10], &m_worldPosition, 1.0f, 0);
+					playSe3D(seEnd, 0x32, 0x1C2, 0, 0);
+				}
+
+				m_bgColMask |= 3;
+				m_weaponNodeFlagBits.m_unk10 = 1;
+				m_groundHitOffset.x = m_groundHitOffset.y = m_groundHitOffset.z = 0.0f;
+
+				if (mode == 1) {
+					m_displayFlags |= 1;
+				}
+			}
+
+			const float angle = 1.5707964f * (1.0f - static_cast<float>(m_stateFrame - blendEndFrame) / static_cast<float>(MON_FRAMES(10, 8)));
+			const float wave = static_cast<float>(cos(angle));
+			m_rotationZ = wave;
+			m_rotationX = wave;
+			m_rotationY = 1.0f + static_cast<float>(sin(angle));
+
+			if (m_stateFrame == blendEndPlusFrame) {
+				m_bgColMask |= 0xC0000;
+				setAttackAfter(m_itemId);
+			}
+		}
+	}
+}
+#undef object
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012ef0c
+ * PAL Size: 136b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncLastBoss()
+{
+	int nextState = -1;
+
+	if (m_actionBranch == 2) {
+		reinterpret_cast<LastBossWork*>(m_boss)->m_phaseTimer += 1;
+		if (reinterpret_cast<LastBossWork*>(m_boss)->m_phaseTimer >= 10) {
+			m_actionBranch = 3;
+			nextState = 0x65;
+			m_unk6C8 = 0;
+			m_bgColMask &= 0xFFF7FFFF;
+			reinterpret_cast<LastBossWork*>(m_boss)->m_phaseTimer = 0;
+		}
+	}
+
+	if (nextState != -1) {
+		changeStat(nextState, 0, 0);
+	} else {
+		logicFuncDefault();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012ef94
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncLastBoss(int)
+{
+	return (m_actionBranch != 0) ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012efa8
+ * PAL Size: 1088b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncLastBoss()
+{
+	Mtx nodeMtx;
+	m_charaModelHandle->m_model->CalcNodeWorldMatrix(nodeMtx, reinterpret_cast<LastBossWork*>(m_boss)->m_node);
+
+	Vec* bossPos = &reinterpret_cast<LastBossWork*>(m_boss)->m_targetPosition;
+	bossPos->x = nodeMtx[0][3];
+	bossPos->y = nodeMtx[1][3];
+	bossPos->z = nodeMtx[2][3];
+
+	const int state = m_lastStateId;
+
+	switch (state) {
+	case 100:
+		if (m_stateFrame == 0) {
+			damageDelete();
+			m_bgColMask &= 0xFFF7FFFF;
+			reqAnim(0x18, 0, 0);
+
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x10, 0, this, 1.0f, 0);
+			playSe3D(0x12912, 0x32, 0x96, 0, 0);
+		} else if (m_stateFrame == MON_FRAMES(0x96, 0x7D)) {
+			m_bodyEllipsoidRadius = 90.0f;
+		} else if (isLoopAnim() != 0) {
+			m_bgColMask |= 0x80000;
+			SetAnimSlot(0x12, 0);
+			SetAnimSlot(0x14, 1);
+			SetAnimSlot(0x16, 4);
+			changeStat(0, 0, 0);
+			m_actionBranch = 2;
+		}
+		return;
+	case 0x65:
+		if (m_stateFrame == 0) {
+			m_bgColMask &= 0xFFF7FFFF;
+			reqAnim(0x19, 0, 0);
+
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x11, 0, this, 1.0f, 0);
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x12, 0, this, 1.0f, 0);
+			playSe3D(0x12913, 0x32, 0x96, 0, 0);
+		} else if (m_stateFrame == MON_FRAMES(0x32, 0x29)) {
+			m_bodyEllipsoidRadius = 25.0f;
+		} else if (isLoopAnim() != 0) {
+			m_bgColMask |= 0x80000;
+			changeStat(0, 0, 0);
+			SetAnimSlot(0x13, 0);
+			SetAnimSlot(0x15, 1);
+			SetAnimSlot(0x17, 4);
+			m_actionBranch = 0;
+		}
+		return;
+	case 0x66:
+		if (m_stateFrame == 0) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 5, m_particleSlots[10], this, 1.0f, 0x12902);
+		} else if (m_stateFrame == MON_FRAMES(0x5A, 0x4B)) {
+			for (int i = 0; i < 4; i++) {
+				if (reinterpret_cast<LastBossWork*>(m_boss)->m_capsules[i] != 0) {
+					CGItemObj* capsule = reinterpret_cast<LastBossWork*>(m_boss)->m_capsules[i];
+					if (capsule->m_lastStateId == 0x24) {
+						if (fabs(getTargetRot(capsule)) < 0.7853982f) {
+							reinterpret_cast<LastBossWork*>(m_boss)->m_capsules[i]->changeStat(0x25, 0, 0);
+						}
+					}
+				}
+			}
+		} else if (m_stateFrame == MON_FRAMES(240, 200)) {
+			for (int i = 0; i < 4; i++) {
+				CGItemObj* capsule = reinterpret_cast<LastBossWork*>(m_boss)->m_capsules[i];
+				if (capsule != 0) {
+					if (capsule->m_lastStateId == 0x25) {
+						if (capsule->m_lastStateId == 0x25) {
+							capsule->changeStat(0x24, 0, 0);
+						}
+					}
+				}
+			}
+			endPSlotBit(0x400);
+		}
+
+		statAttack();
+		return;
+	default:
+		return;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f3e8
+ * PAL Size: 152b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncLastBoss()
+{
+	switch (m_lastStateId) {
+	case 0x66: {
+		LastBossWork* work = reinterpret_cast<LastBossWork*>(m_boss);
+		for (int i = 0; i < 4; i++) {
+			CGItemObj* capsule = work->m_capsules[i];
+			if (capsule != 0) {
+				if (capsule->m_lastStateId == 0x25) {
+					capsule->changeStat(0x24, 0, 0);
+				}
+			}
+		}
+		endPSlotBit(0x400);
+		break;
+	}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f480
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncLastBoss(int stat)
+{
+	switch (stat) {
+	case 0x66:
+		setActionParam(-7);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f4b0
+ * PAL Size: 132b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncLastBoss()
+{
+	LastBossWork* work = reinterpret_cast<LastBossWork*>(m_boss);
+	if (work->m_phaseTimer >= 100 && m_actionBranch == 0) {
+		m_actionBranch = 1;
+		m_unk6C8 = 0;
+		changeStat(100, 0, 0);
+		m_bgColMask &= 0xFFF7FFFF;
+		work->m_phaseTimer = 0;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f534
+ * PAL Size: 100b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::initFinishedFuncLastBoss()
+{
+	initFinishedFuncDefault();
+	reinterpret_cast<LastBossWork*>(m_boss)->m_boss = this;
+
+	int nodeIndex = m_charaModelHandle->m_model->SearchNode("c_item");
+	CChara::CModel* model = m_charaModelHandle->m_model;
+	reinterpret_cast<LastBossWork*>(m_boss)->m_node = model->m_nodes + nodeIndex;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f598
+ * PAL Size: 172b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncRamoe()
+{
+	switch (m_lastStateId) {
+	case 100:
+		if (m_stateFrame == MON_FRAMES(0x46, 0x3A)) {
+#if TARGET_PC
+			// GC: `(u32*)((char*)&Game + 4)[0xC5D0 / 4 + i - 1]`, i.e. Game.m_monObjects[i] (GC 0xC5D0);
+			// the raw offsets and 4-byte slots don't hold on x64
+			for (int i = 1; i < 0x40; i++) {
+				CGMonObj* monObj = reinterpret_cast<CGMonObj*>(Game.m_monObjects[i]);
+#else
+			unsigned int* scriptWork = reinterpret_cast<unsigned int*>(reinterpret_cast<char*>(&Game) + 4);
+			for (int i = 1; i < 0x40; i++, scriptWork++) {
+				CGMonObj* monObj = reinterpret_cast<CGMonObj*>(scriptWork[0xC5D0 / 4]);
+#endif /* TARGET_PC */
+				CGPrgObj* monPrg = reinterpret_cast<CGPrgObj*>(monObj);
+				if (monObj != 0 && monPrg->m_lastStateId == 9 && monPrg->m_subState == 2) {
+					monObj->setRepop(0);
+				}
+			}
+		}
+		statAttack();
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f644
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncRamoe()
+{
+	return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f648
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncRamoe(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-9);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f678
+ * PAL Size: 308b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncRamoe()
+{
+	int activeCount = 0;
+	int nextState = -1;
+
+	for (int i = 1; i < 0x40; i++) {
+		CGPrgObj* monObj = reinterpret_cast<CGPrgObj*>(Game.m_monObjects[i]);
+		if (monObj != 0 && (monObj->m_lastStateId != 9 || monObj->m_subState != 2)) {
+			activeCount++;
+		}
+	}
+
+	if (activeCount == 0 && static_cast<unsigned int>(Math.Rand(3)) == 0) {
+		nextState = 100;
+	}
+
+	if (nextState != -1) {
+		changeStat(nextState, 0, 0);
+	} else {
+		logicFuncDefault();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f7ac
+ * PAL Size: 196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncDuct()
+{
+	int slot = m_scriptHandle->m_baseDataIndex - 0x8E;
+	putParticle((m_charaModelHandle->GetPdtId() << 8) | 2, 0, this, 1.0f, 0);
+
+	if (m_scriptHandle->m_hp == 0) {
+		MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+		CChara::CModel* model = work->m_objs[0]->m_charaModelHandle->m_model;
+		int dispIndex = model->GetDispIndex(work->m_nodes[slot + 2]);
+		model->m_meshVisibleMask &= ~(1 << dispIndex);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f870
+ * PAL Size: 76b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::initFinishedFuncDuct()
+{
+	initFinishedFuncDefault();
+	MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+	const int slot = m_scriptHandle->m_baseDataIndex - 0x8E;
+	work->m_rotObjects[slot] = this;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f8bc
+ * PAL Size: 200b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::aiAddDuct(int& seq)
+{
+	if (static_cast<unsigned int>(Math.Rand(300)) == 0) {
+		aiTarget();
+		aiSeq(-14, seq, 0, 1, 100, -1);
+		aiSeq(-13, seq, 1, 0, 100, -1);
+		playSe3D(Math.Rand(3) + 0x11D40, 0x32, 0x96, 0, 0);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012f984
+ * PAL Size: 156b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::attackCheckFuncMeteoParasite(int)
+{
+	int scriptState = m_scriptHandle->m_baseDataIndex;
+
+	switch (scriptState) {
+	case 0x85:
+		return -2;
+	case 0x86:
+		if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex == 1 && m_actionBranch == 1) {
+			return -1;
+		}
+		return -2;
+	case 0x87:
+		if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex == 2 && m_actionBranch < 2) {
+			return -1;
+		}
+		return -2;
+	default:
+		return -1;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012fa20
+ * PAL Size: 176b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncMeteoParasite()
+{
+	MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+	int nextState = -1;
+
+	if (work->bits.m_meteo3) {
+		nextState = 0x68;
+	} else {
+		switch (m_scriptHandle->m_baseDataIndex) {
+		case 0x87:
+			if (work->m_coreIndex == 2 && m_actionBranch < 2) {
+				if (work->m_objs[3]->m_lastStateId >= 100 || work->bits.m_bit80) {
+					return;
+				}
+			}
+			break;
+		}
+	}
+
+	if (nextState != -1) {
+		changeStat(nextState, 0, 0);
+		return;
+	}
+
+	logicFuncDefault();
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012fad0
+ * PAL Size: 504b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncMeteoParasite()
+{
+	int scriptKind = m_scriptHandle->m_baseDataIndex;
+
+	switch (m_lastStateId) {
+	case 100:
+		if (m_stateFrame == 0) {
+			reqAnim(10, 0, 0);
+		} else if (isLoopAnim() != 0) {
+			SetAnimSlot(0xB, 0);
+			changeStat(0, 0, 0);
+		}
+		break;
+	case 0x66:
+		if (m_stateFrame == 0) {
+			reqAnim(0xC, 0, 0);
+		} else if (isLoopAnim() != 0) {
+			SetAnimSlot(0, 0);
+			changeStat(0, 0, 0);
+		}
+		break;
+	case 0x65:
+		if (m_stateFrame == 0) {
+			reqAnim(0xD, 0, 0);
+		} else if (isLoopAnim() != 0) {
+			SetAnimSlot(0xE, 0);
+			changeStat(0, 0, 0);
+		}
+		break;
+	case 0x68:
+		break;
+	}
+
+	switch (scriptKind) {
+	case 0x87:
+		switch (m_lastStateId) {
+		case 0x67: {
+			int frame = m_stateFrame;
+			if (frame >= MON_FRAMES(0x1E, 0x19) && frame < MON_FRAMES(0x3C, 0x32)) {
+				if (frame == MON_FRAMES(0x1E, 0x19)) {
+					playSe3D(0x11D5B, 0x32, 0x96, 0, 0);
+				}
+				if (m_stateFrame % 3 == 0) {
+					putParticleFromItem(m_itemId, 2, m_particleSlots[0], 0);
+				}
+			}
+			statAttack();
+			break;
+		}
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012fcc8
+ * PAL Size: 796b
+ * EN Address: 0x80152868
+ * EN Size: 592b
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::alwaysFuncMeteoParasite()
+{
+	const int scriptKind = m_scriptHandle->m_baseDataIndex;
+
+	switch (scriptKind) {
+	case 0x85:
+		if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_meteo3 == 0) {
+			static float aaa = 0.0f;
+
+			PSMTXRotRad(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_nodes[0]->m_localRuntimeMtx, 'x',
+			            aaa);
+			PSMTXRotRad(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_nodes[1]->m_localRuntimeMtx, 'x',
+			            -aaa);
+
+			MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+			for (int i = 0; i < 12; i++) {
+				work->m_rotObjects[i]->m_rotTargetY = 2.0f * (3.1415927f * static_cast<float>(i + 3)) / 12.0f + aaa;
+			}
+
+			aaa += 0.01f;
+		}
+		break;
+	}
+
+	switch (scriptKind) {
+	case 0x85:
+	case 0x86:
+	case 0x87:
+		if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex == scriptKind - 0x85 &&
+		    reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 != 0) {
+			if (la(this) != 0) {
+				if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreMode == 0) {
+					changeStat(100, 0, 0);
+					m_actionBranch = 0;
+				}
+				if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreMode == 2) {
+					changeStat(0x65, 0, 0);
+					m_actionBranch = 2;
+				}
+				if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreMode == 1) {
+					changeStat(0x66, 0, 0);
+					m_actionBranch = 1;
+				}
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 = 0;
+			}
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8012ffe4
+ * PAL Size: 104b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncMeteoParasite(int stat)
+{
+	switch (m_scriptHandle->m_baseDataIndex) {
+	case 0x87:
+		switch (stat) {
+		case 0x67: {
+			CGMonObj* meteoC = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_objs[3];
+			if (meteoC->m_actionBranch == 1) {
+				setActionParam(-13);
+			} else {
+				setActionParam(-14);
+			}
+			break;
+		}
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013004c
+ * PAL Size: 444b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::initFinishedFuncMeteoParasite()
+{
+	initFinishedFuncDefault();
+
+	const int scriptKind = m_scriptHandle->m_baseDataIndex;
+	switch (scriptKind) {
+	case 0x85: {
+		int nodeIndex = m_charaModelHandle->m_model->SearchNode("to_a_obj");
+		CChara::CNode* node = m_charaModelHandle->m_model->m_nodes + nodeIndex;
+		reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_nodes[0] = node;
+		node->SetCalcLocal(0);
+
+		nodeIndex = m_charaModelHandle->m_model->SearchNode("to_b_obj");
+		CChara::CNode** nodes = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_nodes;
+		nodes[1] = m_charaModelHandle->m_model->m_nodes + nodeIndex;
+		nodes[1]->SetCalcLocal(0);
+
+		char nodeName[256];
+		for (int i = 0; i < 12; i++) {
+			sprintf(nodeName, "to%02d_obj", i + 1);
+			nodeIndex = m_charaModelHandle->m_model->SearchNode(nodeName);
+			nodes[i + 2] = m_charaModelHandle->m_model->m_nodes + nodeIndex;
+			if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_meteo3 != 0) {
+				int dispIndex = m_charaModelHandle->m_model->GetDispIndex(nodes[i + 2]);
+				m_charaModelHandle->m_model->m_meshVisibleMask &= ~(1 << dispIndex);
+			}
+		}
+		break;
+	}
+	}
+
+	MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+	int objIndex = scriptKind - 0x85;
+	work->m_objs[objIndex] = this;
+
+	if (work->bits.m_meteo3 != 0) {
+		SetAnimSlot(scriptKind == 0x87 ? 0x0D : 0x0E, 0);
+		reqAnim(0, 1, 0);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130208
+ * PAL Size: 28b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::attackCheckFuncMeteoParasiteC(int)
+{
+	if (m_actionBranch != 1) {
+		return -2;
+	}
+	return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130224
+ * PAL Size: 144b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncMeteoParasiteC()
+{
+	int nextState = -1;
+	MeteoParasiteCBossWork* work = reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss);
+	if (work->bits.m_meteo3 != 0) {
+		nextState = 0x68;
+	} else {
+		work->m_wait = (work->m_wait - 1) & ~((work->m_wait - 1) >> 31);
+		if (m_actionBranch == 0) {
+			if (work->m_wait == 0) {
+				nextState = 0x65;
+			} else {
+				return;
+			}
+		}
+	}
+	if (nextState != -1) {
+		changeStat(nextState, 0, 0);
+	} else {
+		logicFuncDefault();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801302b8
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncMeteoParasiteC(int)
+{
+	return reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801302c8
+ * PAL Size: 1008b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncMeteoParasiteC()
+{
+	switch (m_lastStateId) {
+	case 0x65:
+		if (m_subState == 0) {
+			if (m_subFrame == 0) {
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 = 1;
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreMode = 0;
+			} else if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 == 0) {
+				addSubStat();
+			}
+		} else if (m_subState == 1) {
+			if (m_subFrame == 0) {
+				reqAnim(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex + 0x16, 0, 0);
+				playSe3D(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex * 2 + 0x11D35, 0x32, 0x96, 0, 0);
+			} else if (isLoopAnim() != 0) {
+				SetAnimSlot(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex + 0x19, 0);
+				changeStat(0, 0, 0);
+				m_actionBranch = 1;
+				m_bgColMask |= 0x80000;
+			}
+		}
+		break;
+	case 0x67: {
+		int subState = m_subState;
+		if (subState == 0) {
+			if (m_subFrame == 0) {
+				damageDelete();
+				reqAnim(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex * 3 + 0x1C, 0, 0);
+			} else if (isLoopAnim() != 0) {
+				changeSubStat(1);
+			}
+		} else if (subState == 1) {
+			if (m_subFrame == 0) {
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 = 1;
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreMode = 1;
+				reqAnim(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex * 3 + 0x1D, 1, 0);
+			} else if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_bit80 == 0) {
+				changeSubStat(2);
+			}
+		} else if (subState == 2) {
+			if (m_subFrame == 0) {
+				reqAnim(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex * 3 + 0x1E, 0, 0);
+				playSe3D(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex * 2 + 0x11D34, 0x32, 0x96, 0, 0);
+			} else if (isLoopAnim() != 0) {
+				SetAnimSlot(0, 0);
+				changeStat(0, 0, 0);
+				m_actionBranch = 0;
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreWait = MON_FRAMES(0x1C2, 0x177);
+				m_unk6C8 = 0;
+			}
+		}
+		break;
+	}
+	case 0x66:
+		if (m_stateFrame == 0) {
+			damageDelete();
+			reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)
+			    ->m_objs[reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex]
+			    ->changeStat(0x65, 0, 0);
+			reqAnim(reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex + 0x25, 0, 0);
+			CFlat.m_bossState++;
+			CFlat.m_gameFlagBits.m_flagBit5 = 1;
+		} else if (isLoopAnim() != 0) {
+			SetAnimSlot(0, 0);
+			changeStat(0, 0, 0);
+			m_actionBranch = 0;
+			reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreWait = MON_FRAMES(0x1C2, 0x177);
+			reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex++;
+			if (3 <= reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex) {
+				reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex = 0;
+			}
+			m_unk6C8 = 0;
+		}
+		break;
+	case 0x68:
+		if (m_stateFrame == 0) {
+			reqAnim(0x35, 1, 0);
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801306b8
+ * PAL Size: 284b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncMeteoParasiteC()
+{
+	if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_meteo3 == 0) {
+		if (((reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex == 0) &&
+		     (m_scriptHandle->m_hp <
+		      ((m_scriptHandle->m_maxHp * 2) / 3))) ||
+		    ((reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreIndex == 1) &&
+		     (m_scriptHandle->m_hp <
+		      (m_scriptHandle->m_maxHp / 3)))) {
+			reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreDamage = 0;
+			changeStat(0x66, 0, 0);
+			m_bgColMask &= 0xFFF7FFFF;
+		} else if (reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreDamage >= 0x32) {
+			reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_coreDamage = 0;
+			changeStat(0x67, 0, 0);
+			m_bgColMask &= 0xFFF7FFFF;
+		}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801307d4
+ * PAL Size: 196b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::initFinishedFuncMeteoParasiteC()
+{
+	initFinishedFuncDefault();
+	reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_objs[3] = this;
+
+	if (strcmp(Game.m_currentScriptName, "meteo_3") == 0) {
+		reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->bits.m_meteo3 = 1;
+		reinterpret_cast<MeteoParasiteCBossWork*>(CGMonObj::m_boss)->m_index = 3;
+		m_scriptHandle->m_hp = 1;
+		SetAnimSlot(0x35, 0);
+		reqAnim(0x35, 1, 0);
+		PlayAnim(0x35, 1, 0, -1, -1, 0);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130898
+ * PAL Size: 336b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncMolbol()
+{
+	int state = m_lastStateId;
+
+	switch (state) {
+	case 100:
+		suikomi(MON_FRAMES(100, 0x53), 0.0f);
+		break;
+	case 0x65:
+		if (m_stateFrame == 0 || m_stateFrame == MON_FRAMES(7, 5) || m_stateFrame == MON_FRAMES(12, 10)) {
+#if TARGET_PC
+			CVector pos(PortPartyObj(m_targetPartyIndex)->m_worldPosition);
+#else
+			CVector pos(Game.m_partyObjArr[m_targetPartyIndex]->m_worldPosition);
+#endif /* TARGET_PC */
+			pos.x += Math.RandFPM(static_cast<float>((m_stateFrame == 0) ? 0 : 40));
+			pos.z += Math.RandFPM(static_cast<float>((m_stateFrame == 0) ? 0 : 40));
+			putParticleFromItem(m_itemId, 3, m_particleSlots[0], reinterpret_cast<Vec*>(&pos));
+		}
+		statAttack();
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801309e8
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncMolbol()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(0x400);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130a1c
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncMolbol(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-13);
+		break;
+	case 101:
+		setActionParam(-14);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130a64
+ * PAL Size: 100b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncWifeLamia()
+{
+	if (m_scriptHandle->m_hp <= 1) {
+		ClearAllSta();
+		m_bgColMask &= 0xFFF7FFFF;
+		changeStat(100, 0, 0);
+		m_actionBranch = 1;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130ac8
+ * PAL Size: 300b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncWifeLamia()
+{
+	switch (m_lastStateId) {
+	case 100:
+		if (m_subState == 0) {
+			if (m_subFrame == 0) {
+				m_moveWork.Clear();
+				m_moveWork.m_flags = 0x10022;
+
+				m_moveWork.m_targetPos = CVector(-172.0f, 3.41f, -73.0f);
+				m_moveWork.m_speed = 2.5f;
+				m_moveWork.m_range = m_bodyEllipsoidRadius;
+			}
+			moveFrame();
+			if ((m_moveWork.m_stateFlags & 1) != 0) {
+				addSubStat();
+			}
+		} else if (m_subState == 1) {
+			if (m_subFrame == 0) {
+				reqAnim(0x1A, 0, 0);
+			} else if (isLoopAnim() != 0) {
+				addSubStat();
+			}
+		} else if (m_subState == 2 && m_subFrame == 0) {
+			reqAnim(0x1B, 1, 0);
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130bf4
+ * PAL Size: 76b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncGigasLoad(int)
+{
+	if (((Game.m_monObjects[1] != 0) &&
+	     (1 < reinterpret_cast<CMonWork*>(Game.m_monObjects[1]->m_scriptHandle)->m_hp)) &&
+	    (CFlat.m_bossState == 1)) {
+		return 0;
+	}
+	return 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130c40
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::tgtFuncGigasLoad(int)
+{
+	aiTargetAttackRomMon(0x3B);
+	if (m_targetPartyIndex < 0) {
+		aiTarget();
+	}
+	return m_targetPartyIndex;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130c88
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncGigasLoad()
+{
+	switch (m_actionBranch) {
+	case 0:
+		changeStat(4, 0, 0);
+		m_actionBranch = 1;
+		CFlat.m_bossState = 1;
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130ce4
+ * PAL Size: 28b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncTetsukyojin(int)
+{
+	if (m_actionBranch >= 1) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80130d00
+ * PAL Size: 1184b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncTetsukyojin()
+{
+	Vec attackVec;
+	CFlatRuntime::CStack stack[3];
+	switch (m_lastStateId) {
+	case 100:
+		if (m_stateFrame == 0) {
+#if TARGET_PC
+			CVector partyPos(PortPartyObj(m_targetPartyIndex)->m_worldPosition);
+#else
+			CVector partyPos(Game.m_partyObjArr[m_targetPartyIndex]->m_worldPosition);
+#endif /* TARGET_PC */
+			CVector attackDir(-partyPos.x, -partyPos.y, -partyPos.z);
+			attackVec.x = attackDir.x;
+			attackVec.y = attackDir.y;
+			attackVec.z = attackDir.z;
+			attackVec.y = 0.0f;
+
+			if (PSVECMag(&attackVec) < 0.001f) {
+				CVector fallback(0.0f, 0.0f, -1.0f);
+				attackVec.x = fallback.x;
+				attackVec.y = fallback.y;
+				attackVec.z = fallback.z;
+			}
+
+			PSVECNormalize(&attackVec, &attackVec);
+			PSVECScale(&attackVec, &attackVec, 130.0f - m_capsuleHalfHeight);
+			reinterpret_cast<TetsukyojinBossWork*>(CGMonObj::m_boss)->m_attackVec = attackVec;
+
+			CVector delta = reinterpret_cast<CVector&>(attackVec) - m_worldPosition;
+			attackVec.x = delta.x;
+			attackVec.y = delta.y;
+			attackVec.z = delta.z;
+			float distance = PSVECDistance(&attackVec, &m_worldPosition);
+			float cappedDistance = 300.0f;
+			if (distance < cappedDistance) {
+				cappedDistance = distance;
+			}
+
+			m_moveWork.Clear();
+			m_moveWork.m_flags = 0x2114;
+			m_moveWork.m_targetPos = attackVec;
+			m_moveWork.m_speed = 2.0f;
+			m_moveWork.m_limitFrame = static_cast<int>(cappedDistance / 2.0f);
+			m_moveWork.m_changeStat = 0x67;
+		}
+		moveFrame();
+		break;
+	case 0x67:
+		if (m_stateFrame == MON_FRAMES(0x14, 0x10)) {
+			m_moveWork.Clear();
+			m_moveWork.m_flags = 0x2410;
+
+			m_moveWork.m_targetPos = -CVector(reinterpret_cast<TetsukyojinBossWork*>(CGMonObj::m_boss)->m_attackVec);
+			m_moveWork.m_speed = 2.5f;
+			m_moveWork.m_limitFrame =
+			    static_cast<int>((2.0f * (130.0f - m_capsuleHalfHeight)) / 2.5f);
+		}
+		if (m_stateFrame >= MON_FRAMES(0x14, 0x10)) {
+			moveFrame();
+		}
+		statAttack();
+		break;
+	case 0x65:
+		if ((CFlat.m_bossState != 0) && (m_stateFrame == MON_FRAMES(0x2D, 0x25))) {
+			int flatCount = CFlat.m_bossState;
+			if (flatCount >= 1) {
+				if (((flatCount == 1) && (reinterpret_cast<TetsukyojinBossWork*>(CGMonObj::m_boss)->m_hitCount >= 0x14)) ||
+				    ((flatCount > 1) && (reinterpret_cast<TetsukyojinBossWork*>(CGMonObj::m_boss)->m_hitCount >= 5))) {
+					reinterpret_cast<TetsukyojinBossWork*>(CGMonObj::m_boss)->m_hitCount = 0;
+					DispCharaParts(1);
+
+					int pdtNo = m_charaModelHandle->GetPdtId();
+					putParticle((pdtNo << 8) | 0x2D, 0, reinterpret_cast<CGObject*>(this), 1.0f, 0x101E4);
+
+					if (m_actionBranch == 0) {
+						CFlat.m_bossState = CFlat.m_bossState - 1;
+					}
+					m_actionBranch = 1;
+					m_unk6C8 = 0;
+				}
+			} else {
+				CFlat.m_bossState = 0;
+			}
+		}
+		statAttack();
+		break;
+	case 0x66:
+		if (CFlat.m_bossState >= 1) {
+			if ((m_actionBranch == 1) && (m_stateFrame == 0)) {
+				m_bgColMask &= 0xFFF3FFFD;
+				m_actionBranch = 2;
+				CFlat.m_bossSubState = 1;
+				stack[0].m_word = 10;
+				stack[1].m_word = 0;
+				stack[2].m_word = 0;
+				CFlat.SystemCall(0, 1, 9, 3, stack, 0);
+			}
+
+			if (CFlat.m_bossSubState == 0) {
+				m_actionBranch = 0;
+				m_unk6C8 = 0;
+				changeStat(0, 0, 0);
+			}
+		} else {
+			changeStat(0, 0, 0);
+		}
+		break;
+	}
+}
+/*
+ * --INFO--
+ * PAL Address: 0x801311a0
+ * PAL Size: 92b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncTetsukyojin()
+{
+	switch (m_lastStateId) {
+	case 0x66:
+		m_bgColMask |= 0xC0002;
+		break;
+	case 100:
+	case 0x67:
+		moveCancel();
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801311fc
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncTetsukyojin(int stat)
+{
+	switch (stat) {
+	case 0x67:
+		setActionParam(-12);
+		break;
+	case 0x65:
+		setActionParam(-14);
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->m_lichTeleportIndex++;
+		break;
+	case -0xD:
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->m_lichTeleportIndex++;
+		break;
+	default:
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013127c
+ * PAL Size: 24b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncLich(int)
+{
+	return (CFlat.m_bossState & 2) ? 0 : 1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131294
+ * PAL Size: 652b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncLich()
+{
+	if (((CFlat.m_bossState & 1) == 0) && (reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit80 != 0)) {
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit80 = 0;
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit40 = 1;
+		m_unk6C8 = 0;
+		playSe3D(0x1157C, 0x32, 0x96, 0, 0);
+	} else if (((CFlat.m_bossState & 1) != 0) && (reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit80 == 0)) {
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit80 = 1;
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit40 = 1;
+		m_unk6C8 = 0;
+		playSe3D(0x1157D, 0x32, 0x96, 0, 0);
+	}
+
+	if (reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit40 != 0) {
+		endPSlotBit(0x800);
+		if (reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit80 != 0) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x1D, m_particleSlots[11], reinterpret_cast<CGObject*>(this), 1.0f, 0);
+		}
+		reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->lichBits.m_lichBit40 = 0;
+	}
+
+	switch (m_lastStateId) {
+	case 100:
+		teleport(1, 0x0E, MON_FRAMES(0x32, 0x29), MON_FRAMES(0x78, 100), 0x11578, 0x11579, 0x2D, 0x2B, 0x2C, gLichTeleportPoints,
+		         reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->m_lichTeleportIndex,
+		         reinterpret_cast<LichBossWork*>(CGMonObj::m_boss)->m_lichTeleportVec);
+		break;
+	case 0x65:
+		if (m_stateFrame == 0 && CFlat.m_bossState == 3) {
+			changeStat(0, 0, 0);
+		} else {
+			statAttack();
+			if (m_stateFrame == MON_FRAMES(0x32, 0x29)) {
+				CFlatRuntime::CStack stack[3];
+				stack[0].m_word = 10;
+				stack[1].m_word = 1;
+				stack[2].m_word = 0;
+				CFlat.SystemCall(0, 1, 9, 3, stack, 0);
+			}
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131520
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncLich()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(0x400);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131554
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncLich(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-10);
+		break;
+	case 101:
+		setActionParam(-14);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013159c
+ * PAL Size: 56b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncCaveWorm()
+{
+	switch (m_lastStateId) {
+	case 100:
+		suikomi(MON_FRAMES(0x82, 0x6C), 190.0f);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801315d4
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncCaveWorm()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(0x400);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131608
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncCaveWorm(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-8);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131638
+ * PAL Size: 20b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncDragonZombie(int)
+{
+	return (m_actionBranch != 0) ? 1 : 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013164c
+ * PAL Size: 172b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncDragonZombie()
+{
+	switch (m_lastStateId) {
+	case 100:
+		statAttack();
+		break;
+	case 0x65:
+		if (m_stateFrame == 0) {
+			reqAnim(0xF, 0, 0);
+			playSe3D(0x987A, 0x32, 0x96, 0, 0);
+		}
+		if (isLoopAnim() != 0) {
+			changeStat(0, 0, 0);
+		}
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801316f8
+ * PAL Size: 256b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncDragonZombie()
+{
+	switch (m_lastStateId) {
+	case 100:
+		SetAnimSlot(0x0E, 0);
+		SetAnimSlot(0x13, 4);
+		SetAnimSlot(0x16, 0x1A);
+		SetAnimSlot(0x17, 0x1B);
+		SetAnimSlot(0x18, 0x1C);
+		m_actionBranch = 1;
+		return;
+	case 4:
+	case 0x65:
+		SetAnimSlot(0, 0);
+		SetAnimSlot(4, 4);
+		SetAnimSlot(0x1A, 0x1A);
+		SetAnimSlot(0x1B, 0x1B);
+		SetAnimSlot(0x1C, 0x1C);
+		m_actionBranch = 0;
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801317f8
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncDragonZombie(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-11);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131828
+ * PAL Size: 340b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::attackCheckFuncLKShooter(int)
+{
+	LKShooterBossWork* work = reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss);
+
+	if (work->m_stunTimer == 0) {
+		if (work->bits.m_bit40 == 0 && (CFlat.m_bossState & 2) == 0) {
+			const CVector& left = CVector(-100.0f, 0.0f, -110.0f);
+			if (PSVECDistance(reinterpret_cast<Vec*>(const_cast<CVector*>(&left)), &m_worldPosition) < 200.0f &&
+			    reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->m_leftCooldown == 0) {
+				reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->m_leftCooldown = 300;
+				work->bits.m_bit40 = 1;
+				m_actionBranch = 2;
+				return 100;
+			}
+		}
+		if (work->bits.m_bit20 == 0 && (CFlat.m_bossState & 1) == 0) {
+			const CVector& right = CVector(110.0f, 0.0f, 110.0f);
+			if (PSVECDistance(reinterpret_cast<Vec*>(const_cast<CVector*>(&right)), &m_worldPosition) < 200.0f &&
+			    reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->m_rightCooldown == 0) {
+				work->bits.m_bit20 = 1;
+				m_actionBranch = 1;
+				return 100;
+			}
+		}
+	}
+	return -1;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013197c
+ * PAL Size: 604b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncLKShooter()
+{
+
+	LKShooterBossWork* work = reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss);
+	int cooldown0 = work->m_leftCooldown - 1;
+	work->m_leftCooldown = cooldown0 & ~(cooldown0 >> 31);
+	int cooldown1 = work->m_rightCooldown - 1;
+	work->m_rightCooldown = cooldown1 & ~(cooldown1 >> 31);
+
+	const int state = m_lastStateId;
+	switch (state) {
+	case 100:
+		m_unk63CBits.m_bit80 = 1;
+		if (m_stateFrame == 0) {
+			m_moveWork.Clear();
+			m_moveWork.m_flags = 0x322;
+
+			const CVector* targetPos;
+#if TARGET_PC
+			// named temporaries: the original took &CVector(...) and read it after the statement
+			const CVector targetA(110.0f, 0.0f, 110.0f);
+			const CVector targetB(-100.0f, 0.0f, -110.0f);
+			if (m_actionBranch == 1) {
+				targetPos = &targetA;
+			} else {
+				targetPos = &targetB;
+			}
+#else
+			if (m_actionBranch == 1) {
+				targetPos = &CVector(110.0f, 0.0f, 110.0f);
+			} else {
+				targetPos = &CVector(-100.0f, 0.0f, -110.0f);
+			}
+#endif /* TARGET_PC */
+			m_moveWork.m_targetPos.x = targetPos->x;
+			m_moveWork.m_targetPos.y = targetPos->y;
+			m_moveWork.m_targetPos.z = targetPos->z;
+			m_moveWork.m_range = 1.5f;
+			m_moveWork.m_changeStat = 0x65;
+		}
+
+		moveFrame();
+		if ((reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->bits.m_bit80 != 0) ||
+		    ((m_actionBranch == 1) && ((CFlat.m_bossState & 1) != 0)) ||
+		    ((m_actionBranch == 2) && ((CFlat.m_bossState & 2) != 0))) {
+			changeStat(0, 0, 0);
+		}
+		return;
+
+	case 0x65:
+		if (m_stateFrame == 0) {
+			reqAnim(-1, 0, 0);
+			rotTarget(m_targetPartyIndex, 180.0f);
+		}
+		if ((reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->bits.m_bit80 != 0) ||
+#if TARGET_PC
+		    (PortPartyDistance(PortPartyRank(0)) < 30.0f)) {
+#else
+		    (m_partyDistance[m_partyRank[0]] < 30.0f)) {
+#endif /* TARGET_PC */
+			changeStat(0, 0, 0);
+		}
+		return;
+	}
+
+	if (m_actionBranch == 1) {
+		m_actionBranch = 0;
+		reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->bits.m_bit20 = 0;
+		work->m_rightCooldown = MON_FRAMES(0x12C, 0xFA);
+	}
+	if (m_actionBranch == 2) {
+		m_actionBranch = 0;
+		reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->bits.m_bit40 = 0;
+		work->m_leftCooldown = MON_FRAMES(0x12C, 0xFA);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131bd8
+ * PAL Size: 76b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::attackedFuncSaw()
+{
+	if (m_lastStateId == 100) {
+		addSubStat();
+		reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->bits.m_bit80 = 1;
+		reinterpret_cast<LKShooterBossWork*>(CGMonObj::m_boss)->m_stunTimer = MON_FRAMES(0x12C, 0xFA);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131c24
+ * PAL Size: 224b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::moveFrameFuncSaw()
+{
+	const float wave = 0.25f * (1.0f + sinf(reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_wavePhase)) + 0.5f;
+	m_moveWork.m_targetPos.x = wave * (80.0f * sinf(reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_angle));
+	m_moveWork.m_targetPos.z = wave * (130.0f * cosf(reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_angle));
+	reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_angle += 0.0005f * (0.5f - (wave - 0.5f)) + 0.01f;
+	reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_wavePhase += 0.025f;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131d04
+ * PAL Size: 212b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncSaw()
+{
+	int bossState = CFlat.m_bossState;
+
+	if (bossState == 0 && reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->bits.m_bit80 != 0) {
+		reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->bits.m_bit80 = 0;
+	}
+
+	if (bossState != 0 && reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->bits.m_bit80 == 0) {
+		if (m_lastStateId != 100) {
+			changeStat(100, 0, 0);
+		}
+	} else {
+		if (m_lastStateId == 100 && m_subState == 1) {
+			addSubStat();
+		}
+	}
+	int& cooldown = reinterpret_cast<SawBossWork*>(CGMonObj::m_boss)->m_cooldown;
+	cooldown = (cooldown - 1) & ~((cooldown - 1) >> 31);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80131dd8
+ * PAL Size: 560b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncSaw()
+{
+	switch (m_lastStateId) {
+	case 100:
+		m_unk63CBits.m_bit80 = 1;
+
+		if (m_subState == 0) {
+			if (m_subFrame == 0) {
+				reqAnim(10, 0, 0);
+
+				putParticle(m_charaModelHandle->GetPdtId() << 8, m_particleSlots[0], reinterpret_cast<CGObject*>(this), 1.0f, 0x1C52C);
+				playSe3D(0x1C52B, 0x32, 0x96, 0, 0);
+				m_moveWork.Clear();
+				m_moveWork.m_flags = 0x1402;
+			} else if (isLoopAnim() != 0) {
+				addSubStat();
+			}
+		} else if (m_subState == 1) {
+#ifdef VERSION_GCCP01
+			if (m_subFrame == 0) {
+				m_itemId = 0x495;
+				reqAnim(1, 1, 0);
+			}
+
+			if (m_subFrame == 0x19) {
+				resetIgnoreHit();
+				enableAttackCol(1, 0, 0);
+				m_unk6C0 = 0;
+			}
+
+			if (m_subFrame > 0x19 && m_unk6C0 != 0) {
+				addSubStat();
+			}
+#else
+			if (m_subFrame == 0) {
+				m_itemId = 0x495;
+				enableAttackCol(1, 0, 0);
+				reqAnim(1, 1, 0);
+			}
+
+			if (m_subFrame == 0x1E) {
+				resetIgnoreHit();
+			}
+
+			if (m_unk6C0 != 0) {
+				addSubStat();
+			}
+#endif
+		} else if (m_subState == 2) {
+			if (m_subFrame == 0) {
+				enableAttackCol(0, 0, 0);
+				m_unk6C0 = 0;
+				reqAnim(0xB, 0, 0);
+				endPSlotBit(1);
+				playSe3D(0x1C52D, 0x32, 0x96, 0, 0);
+			} else if (isLoopAnim() != 0) {
+				changeStat(0, 0, 0);
+			}
+		}
+
+		moveFrame();
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132008
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncSaw()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(1);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013203c
+ * PAL Size: 16b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncGoblinKing(int)
+{
+	return CFlat.m_bossState;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013204c
+ * PAL Size: 128b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncGoblinKing()
+{
+	switch (m_lastStateId) {
+	case 100:
+		teleport(0, 0xd, MON_FRAMES(0xA, 8), MON_FRAMES(0x50, 0x42), 0xa03e, 0xa03f, 3, 4, 5, gGoblinKingTeleportPoints,
+		         reinterpret_cast<GoblinKingBossWork*>(CGMonObj::m_boss)->m_teleportIndex,
+		         reinterpret_cast<GoblinKingBossWork*>(CGMonObj::m_boss)->m_teleportVec);
+		break;
+	}
+	return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801320cc
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncGoblinKing()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(0x400);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132100
+ * PAL Size: 88b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncOrcKing(int)
+{
+	if (m_scriptHandle->m_hp < m_scriptHandle->m_maxHp / 5) {
+		return 2;
+	}
+	return calcBranchFuncDefault(1);
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132158
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::moveCancelFuncOrcKing()
+{
+	return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013215c
+ * PAL Size: 4b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::moveFrameFuncOrcKing()
+{
+	return;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132160
+ * PAL Size: 380b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::alwaysFuncOrcKing()
+{
+	if (reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_active == 0) {
+		return;
+	}
+
+	if (reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_timer == 0x3C) {
+		m_charaModelHandle->ChangeTexture(1, 0x39, 1, 0xFFFFFFFF, 0);
+		putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x1D, m_particleSlots[11], reinterpret_cast<CGObject*>(this), 1.0f, 0);
+	} else if (reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_timer == 300 && Game.m_gameWork.m_gameOverFlag == 0) {
+		CGMonObj* monObj = CFlat.FindGMonObjFirst();
+		while (monObj != 0) {
+			reinterpret_cast<CGCharaObj*>(monObj)->addHp(-reinterpret_cast<CGObject*>(monObj)->m_scriptHandle->m_maxHp, 0);
+			monObj = CFlat.FindGMonObjNext(monObj);
+		}
+		playSe3D(0x8CBF, 0x32, 0x96, 0, 0);
+		reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_active = 0;
+		CFlat.m_bossState = 1;
+	}
+
+	if (reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_active != 0) {
+		reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_timer += 1;
+	}
+}
+/*
+ * --INFO--
+ * PAL Address: 0x801322dc
+ * PAL Size: 604b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncOrcKing()
+{
+	switch (m_lastStateId) {
+	case 100:
+		if (m_actionBranch == 0) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x18, m_particleSlots[10], this, 1.0f, 0x8CC0);
+			reqAnim(0xF, 0, 0);
+			SetAnimSlot(0x10, 0);
+			SetAnimSlot(0x15, 4);
+		} else if (m_actionBranch == 0x96) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x19, m_particleSlots[11], this, 1.0f, 0x8CC1);
+		} else if (m_actionBranch == 300) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x1A, m_particleSlots[11], this, 1.0f, 0x8CC2);
+		} else if (m_actionBranch == 0x1C2) {
+			putParticle((m_charaModelHandle->GetPdtId() << 8) | 0x1B, m_particleSlots[11], this, 1.0f, 0x8CC3);
+		} else if (m_actionBranch == 600) {
+			endPSlotBit(0xC00);
+			m_bgColMask &= 0xFFF7FFFF;
+			changeStat(-9, 0, 0);
+			SetAnimSlot(0, 0);
+
+			CGMonObj* monObj = CFlat.FindGMonObjFirst();
+			while (monObj != 0) {
+				if (monObj != this) {
+					reinterpret_cast<CGCharaObj*>(monObj)->addHp(-reinterpret_cast<CGObject*>(monObj)->m_scriptHandle->m_maxHp, 0);
+				}
+				monObj = CFlat.FindGMonObjNext(monObj);
+			}
+			reinterpret_cast<OrcKingBossWork*>(CGMonObj::m_boss)->m_active = 1;
+		}
+
+		m_actionBranch = m_actionBranch + 1;
+		break;
+	}
+}
+/*
+ * --INFO--
+ * PAL Address: 0x80132538
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncOrcKing()
+{
+	switch (m_lastStateId) {
+	case 100:
+		endPSlotBit(0xC00);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013256c
+ * PAL Size: 148b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncArmstrong()
+{
+	switch (m_lastStateId) {
+	case 100:
+		if (m_stateFrame == 0) {
+			enableDamageCol(0);
+		} else if (m_stateFrame == MON_FRAMES(0x32, 0x29)) {
+			enableDamageCol(1);
+		}
+		statAttack();
+		break;
+	case 0x65:
+	case 0x66:
+	case 0x67:
+	case 0x68:
+		frameStatFuncGiantCrab();
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132600
+ * PAL Size: 64b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::cancelStatFuncArmstrong()
+{
+	switch (m_lastStateId) {
+	case 100:
+		enableDamageCol(1);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132640
+ * PAL Size: 48b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncArmstrong(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-14);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132670
+ * PAL Size: 700b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncGolem()
+{
+	int state = m_lastStateId;
+
+	switch (state) {
+	case 100:
+		if (m_stateFrame == 0) {
+			playSe3D(0xFA17, 0x32, 0x96, 0, 0);
+		} else if (m_stateFrame == MON_FRAMES(0x18, 0x14)) {
+			DispCharaParts(1);
+			playSe3D(0xFA18, 0x32, 0x96, 0, 0);
+			m_actionBranch = 1;
+		}
+		statAttack();
+		return;
+	case 0x65: {
+		int frame = m_stateFrame;
+		if (frame == 0) {
+			playSe3D(0xFA1A, 0x32, 0x96, 0, 0);
+		} else if (frame == MON_FRAMES(5, 4)) {
+			DispCharaParts(3);
+			m_actionBranch = 0;
+		} else if (frame == MON_FRAMES(7, 5)) {
+			DispCharaParts(7);
+		}
+		statAttack();
+		return;
+	}
+	case 0x67:
+		if (m_stateFrame != MON_FRAMES(0x3C, 0x32)) {
+			return;
+		}
+		changeStat(0, 0, 0);
+		return;
+	case 0x66:
+	case 0x68: {
+		int frame = m_stateFrame;
+		if ((frame == MON_FRAMES(0x19, 0x14)) ||
+		    (m_stateFlags0Bits.unk1 != 0) ||
+		    ((state == 0x66) &&
+#if TARGET_PC
+		     (PortPartyDistance(m_targetPartyIndex) <
+#else
+		     (m_partyDistance[m_targetPartyIndex] <
+#endif /* TARGET_PC */
+		      2.0f * m_bodyEllipsoidRadius))) {
+#if TARGET_PC
+			m_rotTargetY = getTargetRot(PortPartyObj(m_targetPartyIndex));
+#else
+			m_rotTargetY = getTargetRot(Game.m_partyObjArr[m_targetPartyIndex]);
+#endif /* TARGET_PC */
+			setAttackAfter(m_itemId);
+		} else {
+			if (frame == 0) {
+				float turnOffset;
+				switch (state) {
+				case 0x66:
+					turnOffset = 0.0f;
+					break;
+				case 0x68:
+					turnOffset = 3.1415927f;
+					break;
+				}
+				reqAnim(1, 1, 0);
+#if TARGET_PC
+				m_rotTargetY = getTargetRot(PortPartyObj(m_targetPartyIndex));
+#else
+				m_rotTargetY = getTargetRot(Game.m_partyObjArr[m_targetPartyIndex]);
+#endif /* TARGET_PC */
+				reinterpret_cast<GolemBossWork*>(m_boss)->m_moveAngle = m_rotTargetY + turnOffset;
+			}
+			unsigned short scriptScale =
+			    m_scriptHandle->m_romWork->m_moveSpeed;
+			float moveSpeed =
+			    m_pushScale *
+			    (0.01f * static_cast<float>(scriptScale) + 1.0e-7f);
+			moveVectorHRot(reinterpret_cast<GolemBossWork*>(m_boss)->m_moveAngle, 0.0f,
+			               moveSpeed, 1);
+		}
+		break;
+	}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013292c
+ * PAL Size: 64b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncGolem(int)
+{
+	if (m_actionBranch == 1) {
+		return 2;
+	}
+
+	if (m_scriptHandle->m_hp < m_scriptHandle->m_maxHp / 2) {
+		return 1;
+	}
+	return 0;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x8013296c
+ * PAL Size: 72b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::changeStatFuncGolem(int stat)
+{
+	switch (stat) {
+	case 100:
+		setActionParam(-10);
+		break;
+	case 101:
+		setActionParam(-9);
+		break;
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801329b4
+ * PAL Size: 52b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncGolem()
+{
+	if (m_scriptHandle->m_hp == 0) {
+		DispCharaParts(7);
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x801329e8
+ * PAL Size: 1168b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::frameStatFuncGiantCrab()
+{
+	int state = m_lastStateId;
+
+	switch (state) {
+	case 100: {
+		if (m_stateFrame == 0) {
+			int soundStep = reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_step;
+			switch (soundStep) {
+			case 0:
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.x = 40.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.y = 0.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.z = -40.0f;
+				break;
+			case 1:
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.x = 40.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.y = 0.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.z = 40.0f;
+				break;
+			case 2:
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.x = -50.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.y = 0.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.z = -40.0f;
+				break;
+			case 3:
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.x = -50.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.y = 0.0f;
+				reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget.z = 40.0f;
+				break;
+			}
+
+			reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_step = (reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_step + 1) % 4;
+			reqAnim(0xc, 0, 0);
+
+			putParticle(
+				(m_charaModelHandle->GetPdtId() << 8) | 6, 0,
+				this, 1.0f, 0);
+			putParticle(
+				(m_charaModelHandle->GetPdtId() << 8) | 7, 0,
+				this, 1.0f, 0);
+		}
+
+		int frame = m_stateFrame;
+		if (frame >= MON_FRAMES(0x28, 0x21)) {
+			if (frame == MON_FRAMES(0x28, 0x21)) {
+				playSe3D(0x4e30, 0x32, 0x1c2, 0, 0);
+			} else if (frame == MON_FRAMES(0x3C, 0x32)) {
+				playSe3D(0x4e35, 0x32, 0x1c2, 0, 0);
+			}
+
+			m_bgColMask &= 0xfff7fffd;
+			Vec* moveDir = &reinterpret_cast<GiantCrabBossWork*>(m_boss)->m_moveTarget;
+			float moveScale = PSVECDistance(moveDir, &m_worldPosition);
+			moveScale /= MON_FRAMES(20.0f, 16.0f);
+			Move(moveDir, moveScale, MON_FRAMES(0x14, 0x10), 1, 0, 0, 0);
+
+			int targetIdx = m_targetPartyIndex;
+			if (targetIdx >= 0) {
+#if TARGET_PC
+				CGPartyObj* target = PortPartyObj(targetIdx);
+#else
+				CGPartyObj* target = Game.m_partyObjArr[targetIdx];
+#endif /* TARGET_PC */
+				m_rotTargetY = (float)atan2(
+				    (double)(target->m_worldPosition.x - m_worldPosition.x),
+				    (double)(target->m_worldPosition.z - m_worldPosition.z));
+			}
+		}
+
+		if (isLoopAnim() != 0) {
+			changeStat(0, 0, 0);
+			m_bgColMask |= 0x80002;
+		}
+		break;
+	}
+	case 0x65:
+	case 0x66:
+	case 0x67:
+	case 0x68: {
+		if (m_stateFrame == 0) {
+			float turnOffset;
+			int animId;
+			switch (state) {
+			case 0x65:
+				turnOffset = 0.0f;
+				animId = 1;
+				break;
+			case 0x66:
+				turnOffset = 3.1415927f;
+				animId = 1;
+				break;
+			case 0x67:
+				turnOffset = 1.5707964f;
+				animId = 0x12;
+				break;
+			case 0x68:
+				turnOffset = 4.712389f;
+				animId = 0x13;
+				break;
+			}
+
+			reqAnim(animId, 0, 0);
+			u16 scriptScale =
+			    m_scriptHandle->m_romWork->m_moveSpeed;
+			float moveMagnitude =
+			    m_pushScale *
+			    (0.01f * (float)scriptScale + 1.0e-7f);
+			moveVectorHRot(
+				m_rotTargetY + turnOffset, 0.0f, moveMagnitude, 0x1e);
+
+			int targetIdx = m_targetPartyIndex;
+			if (targetIdx >= 0) {
+#if TARGET_PC
+				CGPartyObj* target = PortPartyObj(targetIdx);
+#else
+				CGPartyObj* target = Game.m_partyObjArr[targetIdx];
+#endif /* TARGET_PC */
+				m_rotTargetY = (float)atan2(
+				    (double)(target->m_worldPosition.x - m_worldPosition.x),
+				    (double)(target->m_worldPosition.z - m_worldPosition.z));
+			}
+
+			int action = m_scriptHandle->m_baseDataIndex;
+			switch (action) {
+			case 0x5b:
+				playSe3D(0x4e2a, 0x32, 0x1c2, 0, 0);
+				break;
+			case 0x6b:
+				playSe3D(0xfdf3, 0x32, 0x1c2, 0, 0);
+				break;
+			case 0x63:
+				playSe3D(0x8cab, 0x32, 0x1c2, 0, 0);
+				break;
+			}
+		}
+
+		if (m_stateFrame == MON_FRAMES(0x1E, 0x19)) {
+			changeStat(0, 0, 0);
+		}
+		break;
+	}
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132e78
+ * PAL Size: 8b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+int CGMonObj::calcBranchFuncGiantCrab(int)
+{
+	return m_actionBranch;
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132e80
+ * PAL Size: 232b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::logicFuncGiantCrab()
+{
+	int nextState = -1;
+
+	if (reinterpret_cast<GiantCrabBossWork*>(CGMonObj::m_boss)->m_damaged != 0) {
+		reinterpret_cast<GiantCrabBossWork*>(CGMonObj::m_boss)->m_damaged = 0;
+		if ((m_actionBranch == 0 && static_cast<unsigned int>(Math.Rand(10)) < 1) ||
+		    (m_actionBranch == 1 && static_cast<unsigned int>(Math.Rand(10)) < 2) ||
+		    (m_actionBranch == 2 && static_cast<unsigned int>(Math.Rand(10)) < 3)) {
+			nextState = 100;
+		}
+	}
+
+	if (nextState != -1) {
+		changeStat(nextState, 0, 0);
+	} else {
+		logicFuncDefault();
+	}
+}
+
+/*
+ * --INFO--
+ * PAL Address: 0x80132f68
+ * PAL Size: 404b
+ * EN Address: TODO
+ * EN Size: TODO
+ * JP Address: TODO
+ * JP Size: TODO
+ */
+void CGMonObj::damagedFuncGiantCrab()
+{
+	reinterpret_cast<GiantCrabBossWork*>(CGMonObj::m_boss)->m_damaged = 1;
+
+	switch (m_actionBranch) {
+	case 0: {
+		CGObjWork* script = m_scriptHandle;
+		if (script->m_hp < ((script->m_maxHp * 2) / 3)) {
+			DispCharaParts(3);
+			int pdtNo = m_charaModelHandle->GetPdtId();
+			putParticle((pdtNo << 8) | 0x0C, 0, this, 1.0f, 0);
+			playSe3D(0x4E36, 0x32, 500, 0, 0);
+			break;
+		}
+		return;
+	}
+	case 1: {
+		CGObjWork* script = m_scriptHandle;
+		if (script->m_hp < (script->m_maxHp / 3)) {
+			DispCharaParts(1);
+			int pdtNo = m_charaModelHandle->GetPdtId();
+			putParticle((pdtNo << 8) | 0x0D, 0, this, 1.0f, 0);
+			playSe3D(0x4E37, 0x32, 500, 0, 0);
+			break;
+		}
+		return;
+	}
+	default:
+		return;
+	}
+
+	changeStat(4, 0, 0);
+	m_actionBranch = m_actionBranch + 1;
+	m_unk6C8 = 0;
+}
+#if TARGET_PC
+// CGMonObj::m_boss is the boss AIs' shared work, overlaid by each boss's struct; on x64 they hold
+// native pointers and grow (MeteoParasiteCBossWork 0x8C -> 0x108), so the array is sized for the
+// largest (tools/port/size_literals.py kind "overlay")
+static_assert(sizeof(GiantCrabBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(GoblinKingBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(GolemBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(LKShooterBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(LastBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(LichBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(MeteoParasiteCBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(OrcKingBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(SawBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+static_assert(sizeof(TetsukyojinBossWork) <= sizeof(CGMonObj::m_boss), "m_boss too small");
+#endif /* TARGET_PC */

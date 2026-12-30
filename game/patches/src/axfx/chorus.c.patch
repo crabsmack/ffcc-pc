@@ -1,0 +1,37 @@
+diff --git a/src/axfx/chorus.c b/src/axfx/chorus.c
+--- a/src/axfx/chorus.c
++++ b/src/axfx/chorus.c
+@@ -4,4 +4,7 @@
+ 
+ #include "dolphin/axfx/__axfx.h"
++#if TARGET_PC
++#include "../../port/gekko/axfx.h"   // the AXFX asm in C
++#endif /* TARGET_PC */
+ 
+ static f32 rsmpTab12khz[512] = {
+@@ -117,4 +120,9 @@ static void do_src1(AXFX_CHORUS_SRCINFO* src);
+ static void do_src2(AXFX_CHORUS_SRCINFO* src);
+ 
++#if TARGET_PC
++// the asm below in C (port/gekko/axfx.h, op for op; tools/port/axfx_tests.py runs the
++// asm text against it)
++static void do_src1(AXFX_CHORUS_SRCINFO* src) { gekko_axfx_chorus_src1(src, rsmpTab12khz); }
++#else
+ asm static void do_src1(register AXFX_CHORUS_SRCINFO* src) {
+     nofralloc
+@@ -227,5 +235,9 @@ L_00000160:
+     blr
+ }
++#endif /* TARGET_PC */
+ 
++#if TARGET_PC
++static void do_src2(AXFX_CHORUS_SRCINFO* src) { gekko_axfx_chorus_src2(src, rsmpTab12khz); }
++#else
+ asm static void do_src2(register AXFX_CHORUS_SRCINFO* src) {
+     nofralloc
+@@ -360,4 +372,5 @@ L_00000344:
+ 	blr
+ }
++#endif /* TARGET_PC */
+ 
+ int AXFXChorusInit(AXFX_CHORUS* c) {
