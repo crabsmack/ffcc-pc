@@ -17,12 +17,15 @@
 #include "ffcc/gbaque.h"
 #include "ffcc/gobjwork.h"
 #include "ffcc/joybus.h"
+#include "ffcc/mesmenu.h"
 #include "ffcc/p_menu.h"
 
 // No host C++ library headers here (the game's flags put MSL's first): only <cstdint> via view.h
 // and cmd_request.h.
 #include "../hud/view.h"
 #include "cmd_request.h"
+
+extern "C" int port_results_up(void);   // game/src/bonus_menu.cpp
 
 namespace {
 
@@ -32,6 +35,8 @@ constexpr unsigned long kQueShift = 4 * sizeof(OSSemaphore) - kGcQueSemaphores;
 void view(ffcc::hud::GameView* v) {
     v->gbaque = reinterpret_cast<const uint8_t*>(&GbaQue) + kQueShift;
     v->link_running = Joybus.IsThreadRunning() ? 1 : 0;
+    if (const CMesMenu* m = MenuPcs.GetMesMenu(0)) v->hud_alpha = m->PortStageBlend();
+    if (port_results_up()) v->hud_alpha = 0.0f;
     // players 5-8's GbaQue and link (the second instance: seats 4-7)
     const bool seats8 = port_max_players() > 4 && port_link_seats_exist();
     if (seats8) {

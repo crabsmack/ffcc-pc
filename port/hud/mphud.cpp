@@ -324,7 +324,7 @@ void compose(long long row) {
     for (int c = 0; c < kPorts; ++c)
         if (g_ports >> c & 1) cl[c] = read_client(c);
     if (g_shared && v.gbaque && v.link_running && int32_t(u32(v.gbaque + kQueScrInitEnd)) != 0 && int8_t(v.gbaque[kQueSingleMode]) == 0 &&
-        port_scene_bars() <= 0.0f && !maptoggle::hidden(0)) {
+        port_scene_bars() <= 0.0f && v.hud_alpha > 0.0f && !maptoggle::hidden(0)) {
         std::vector<Marker> ms;
         minimap_markers(v, ms);
         static minimap::Map map;

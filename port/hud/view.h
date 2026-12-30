@@ -13,6 +13,7 @@ namespace ffcc::hud {
 // the host's byte order (game_rows.cpp's gbaque_crc reads the same layout).
 struct GameView {
     const uint8_t* gbaque = nullptr;
+    float hud_alpha = 1.0f;   // how much of the game's hearts and names is drawn (CMesMenu::PortStageBlend): 0 while a cutscene or the results hide them
     int link_running = 0;   // Joybus.IsThreadRunning(): CGbaPcs::calc keeps GbaQue current only then
     // players 5-8's GbaQue (the second instance, port/p7/seats_link.cpp; its channels 0-3 are
     // seats 4-7), the same layout as gbaque; null unless it exists (max_players 8, GBA ports 5-8)

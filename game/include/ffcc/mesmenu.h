@@ -37,6 +37,15 @@ public:
 #endif
     }
 
+#if TARGET_PC
+    // How much of the hearts and names is drawn, 0-1 (onDraw's stageBlend): 0 while a cutscene hides them. The port's maps go with them
+    float PortStageBlend() const
+    {
+        const float t = (float)m_stageFadeTimer / 16.0f;
+        return m_stageFadeOut != 0 ? 1.0f - t : t;
+    }
+
+#endif /* TARGET_PC */
 private:
     int m_active;              // 0x0008
     int m_state;               // 0x000C

@@ -24,7 +24,9 @@ Transforms (each counted per function in the report):
             party-size tests `party_cnt == / > / < literal` (puzzle and event variants), SPAWN_MONSTER's
             `switch (party_cnt)` (the monster set by party size); never a division by it or a comparison with
             a count (first measured the other way: party_cnt without Mog put the camera's centre off the map,
-            its sum over party[] divided by one member too few)
+            its sum over party[] divided by one member too few). The letters after a boss are counted by players
+            too (LETTERS; a player's report of 2026-12-30: "the mailmoogle wouldn't leave after reading the
+            letters"): Mog gets and reads none, and single player's `party_cnt - sys(-118)` took him out there only
   copy      a statement `if (C) {B}` (no else) whose condition tests the single mode (`sys(-118)`) together
             with seat 1 (`id == 1`, `[1]`), in the condition or its body: a copy after it for the Mog seat,
             `sys(-118)` -> `(!sys(-118) && M >= 0)`, seat 1 -> M (location marks dropped from the copy)
@@ -121,6 +123,8 @@ def init_party(lines: list[str], count: Counter) -> list[str]:
 PLAYERS = "(party_cnt - sys(-131091))"   # -0x20013: port_mog_counted
 # the reads of party_cnt that stand for the number of players (the "players" transform above)
 CNT_MUL = re.compile(r"(?<![\w.])(\* ?)party_cnt\b")
+LETTERS = re.compile(r"\b(mog_letter_(?:finished|saiyou_cnt) (?:==|<|>=) )party_cnt\b")
+SINGLE_LESS = re.compile(r"(?<![\w.])party_cnt - sys\(-118\)")   # none may be left: it waits for Mog in multiplayer
 CNT_CMP = re.compile(r"(?<![\w.])party_cnt( (?:==|>|<|!=|>=|<=) -?\d+\b)")
 
 
@@ -133,9 +137,13 @@ def players(name: str, lines: list[str], count: Counter) -> None:
         n3 = 0
         if name == "SPAWN_MONSTER" and "switch (party_cnt) {" in new:
             new, n3 = new.replace("switch (party_cnt) {", "switch %s {" % PLAYERS), 1
-        if n1 + n2 + n3:
+        new, n4 = LETTERS.subn(lambda m: m.group(1) + PLAYERS, new)
+        if SINGLE_LESS.search(new):
+            raise ValueError("%s: single player's count without Mog, not made for multiplayer: %s" % (name, body_text(new)))
+        if n1 + n2 + n3 + n4:
             lines[i] = new
             count["players"] += n1 + n2 + n3
+            count["letters"] += n4
 
 
 def copies(lines: list[str], lo: int, hi: int, count: Counter, skipped: list, name: str) -> list[tuple[int, list[str]]]:

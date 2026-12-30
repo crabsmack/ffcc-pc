@@ -584,7 +584,7 @@ def _build(program: str, worker: str) -> dict:
     wasm = out / f"{program}.wasm"
     lld = str(Path(tc["llvm"]["bin"]) / "lld-link.exe")
     cmd = [lld, "-flavor", "wasm", *map(str, objs), str(aobj), "-o", str(wasm), "--no-entry",
-           f"--global-base={HOST_BASE}", f"--allow-undefined-file={allow}", f"-Map={out / (program + '.map')}",
+           f"--global-base={HOST_BASE}", f"--allow-undefined-file={allow}", f"-Map={out / (program + '.map.new')}",
            "--no-gc-sections"]
     for e in p["exports"]:
         cmd.append(f"--export={e}")
@@ -595,6 +595,11 @@ def _build(program: str, worker: str) -> dict:
         res["link_error"] = r.stderr[:5000]
         (out / "build.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
         return res
+    new, map_ = out / f"{program}.map.new", out / f"{program}.map"   # other tests read the map with no lock: never half written
+    if map_.is_file() and map_.read_bytes() == new.read_bytes():
+        new.unlink()
+    else:
+        os.replace(new, map_)
     res["wasm_bytes"] = wasm.stat().st_size
     # the module's data must leave the runtime's shadow stack room in the host region
     # (port/gba/native/runtime.cpp kHostSize 0x40000, the stack growing down from its top)

@@ -722,6 +722,11 @@ void CMenuPcs::calcBonus()
 	}
 }
 
+#if TARGET_PC
+// The results are up (Bonus Points and the artifacts): the port's maps are not drawn over them (port/runtime/game_hud.cpp)
+extern "C" int port_results_up(void) { return s_Rinfo != 0; }
+
+#endif /* TARGET_PC */
 /*
  * --INFO--
  * PAL Address: 0x8013D1C8

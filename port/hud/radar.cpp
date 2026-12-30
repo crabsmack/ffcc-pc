@@ -24,6 +24,8 @@
 #include "minimap.h"
 #include "view.h"
 
+extern "C" float port_scene_bars(void);   // game/src/p_graphic.cpp: a story scene's black bars, 0 none to 1 whole
+
 namespace ffcc::hud {
 
 namespace {
@@ -53,7 +55,7 @@ bool g_plant = false;
 int g_kind_override = -1;   // FFCC_RADAR_KIND (checks only)
 FILE* g_log = nullptr;
 std::vector<uint8_t> g_last_state;
-long long g_presents = 0, g_shown = 0, g_markers = 0, g_maps = 0;
+long long g_presents = 0, g_shown = 0, g_drawn = 0, g_markers = 0, g_maps = 0;
 minimap::Map g_map;
 
 const char* env(const char* name) {
@@ -154,6 +156,9 @@ void compose(long long row) {
     if (!shown) return;
     ++g_shown;
     g_markers += static_cast<long long>(ms.size());
+    // a cutscene hides the game's hearts and names; the map goes with them, by the same fade
+    if (view.hud_alpha <= 0.0f || port_scene_bars() > 0.0f) return;
+    ++g_drawn;
 
     // the panel: the radar's 160 x 128 window at the overlay scale, top right
     const AuroraWindowSize ws = aurora_get_window_size();
@@ -164,6 +169,7 @@ void compose(long long row) {
     const float pw = std::round(kWinW * s), ph = std::round(kWinH * s);
     const ImVec2 p0(float(width) - margin - pw, margin), p1(p0.x + pw, p0.y + ph);
     ImDrawList* list = ImGui::GetBackgroundDrawList();
+    const int first = list->VtxBuffer.Size;
     list->AddRectFilled(p0, p1, IM_COL32(8, 16, 40, 150), 6.0f * s);
     const ImVec2 c(p0.x + pw * 0.5f, p0.y + ph * 0.5f);
     // the map: the part of the area map inside the window around the player
@@ -188,12 +194,19 @@ void compose(long long row) {
         list->AddRectFilled(t0, ImVec2(t0.x + ts.x + 4 * s, t0.y + ts.y + 2 * s), IM_COL32(8, 16, 40, 210), 2.0f * s);
         list->AddText(font, fs, ImVec2(t0.x + 2 * s, t0.y + 1 * s), IM_COL32(220, 230, 255, 240), name);
     }
+    if (view.hud_alpha < 1.0f)
+        for (int i = first; i < list->VtxBuffer.Size; ++i) {
+            ImU32& col = list->VtxBuffer[i].col;
+            const ImU32 a = ImU32(float(col >> IM_COL32_A_SHIFT) * view.hud_alpha);
+            col = (col & ~IM_COL32_A_MASK) | (a << IM_COL32_A_SHIFT);
+        }
 }
 
 void finish() {
     if (g_mode == Mode::Off) return;
     ffcc::status::set("tv_radar_presents", g_presents);
     ffcc::status::set("tv_radar_shown", g_shown);
+    ffcc::status::set("tv_radar_drawn", g_drawn);
     ffcc::status::set("tv_radar_markers", g_markers);
     ffcc::status::set("tv_radar_maps", g_maps);
     if (g_log) {
