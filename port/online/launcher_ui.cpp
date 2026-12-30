@@ -409,6 +409,7 @@ struct State {
     std::vector<LocalAddr> addrs;
     std::string result;               // "start" | "quit" | "disc" (Change...: the front door asks again) | ""
     std::vector<std::string> plan;    // the game's flags
+    int local_players = 1;            // on this PC (the Play page), as chosen: local_players() has the limit
     // the online saves (host: 0 its own save, 1 shared village) and the file of the host's save visitors join
     int saves = 0, visit_into = 0;
     // a guest's: plays in the host's save, or brings a character of its own (whether a guest does is its own choice: the
@@ -698,9 +699,16 @@ void add_common(State& S, std::vector<std::string>& p, int seats, uint32_t sessi
     (void)seats;
 }
 
+// how many play on this PC (online.ini "local_players"): 5-8 only with the option max_players=8
+int local_players(const State& S) {
+    const ffcc::options::Info* o = opt_find("max_players");
+    return std::max(1, std::min(o && opt_value(*o) == "8" ? 8 : 4, S.local_players));
+}
+
 bool make_plan(State& S) {
     S.plan.clear();
     if (S.press == PRESS_PLAY) {
+        if (const int n = local_players(S); n > 1) S.plan = {"--players", std::to_string(n)};   // a GBA each (port/main.cpp)
         S.error = plan_options(S.plan, nullptr);
         return S.error.empty();
     }
@@ -1511,6 +1519,15 @@ void play_page(State& S) {
         }
     }
     ImGui::SetCursorPosY(top + high + px(14));
+    field_label("Players");
+    for (int n = 1, most = option_named("max_players") == "8" ? 8 : 4; n <= most; ++n) {
+        if (n > 1) ImGui::SameLine(0, px(16));
+        if (ffcc::skin::radio((std::to_string(n) + "##players").c_str(), n == local_players(S))) S.local_players = n;
+    }
+    ImGui::SetCursorPosX(px(170));
+    ImGui::TextColored(C_DIM, "%s", local_players(S) > 1 ? "On this PC, a controller each. The keyboard can be player 1, its number pad player 2."
+                                                         : "On this PC. To play with others over the internet, use the Online page.");
+    ImGui::Dummy(ImVec2(0, px(4)));
     const char* disc = getenv("FFCC_DISC");
     field_label("Your game");
     ImGui::TextUnformatted(disc && *disc ? base_name(disc).c_str() : "(the disc given on the command line)");
@@ -2542,7 +2559,8 @@ void footer(State& S) {
     const bool online = S.tab == TAB_ONLINE || S.room || S.join, cancel = can_cancel(S), act = !online || !cancel || S.room;
     ImGui::SetCursorPosX(ImGui::GetWindowWidth() - (act && cancel ? 2 : 1) * bw - px(act && cancel ? 30 : 20));
     if (!online) {
-        if (ffcc::skin::button("Start game", ImVec2(bw, high), true)) S.press = PRESS_PLAY;
+        const int n = local_players(S);
+        if (ffcc::skin::button(n > 1 ? ("Start, " + std::to_string(n) + " players###start").c_str() : "Start game###start", ImVec2(bw, high), true)) S.press = PRESS_PLAY;
     } else if (S.room) {
         RoomHostStatus hs{};
         room_host_status(S.room, &hs);
@@ -2718,6 +2736,7 @@ void script_step(Script& sc, State& S, SDL_Renderer* r) {
     else if (w[0] == "gba-tab") S.gba_tab = a1 == "online";
     else if (w[0] == "field") {
         if (a1 == "players") S.players = std::max(2, std::min(8, atoi(a2.c_str())));   // 5-8 experimental
+        else if (a1 == "local_players") S.local_players = atoi(a2.c_str());   // the Play page's
         else if (a1 == "netmode" && a2 != "rollback") S.error = "test: netmode " + a2 + " is not offered (rollback only)";
         else if (a1 == "delay") S.delay = a2 == "auto" ? -1 : atoi(a2.c_str());
         else if (a1 == "port") snprintf(S.port, sizeof S.port, "%s", a2.c_str());
@@ -2912,6 +2931,7 @@ int run_launcher(int argc, char** argv) {
     State S;
     S.mode = ini_get("mode", "host") == "join";
     S.players = atoi(ini_get("players", "4").c_str()) > 4 ? 8 : 4;
+    S.local_players = atoi(ini_get("local_players", "1").c_str());
     // an online.ini from before keeps "netmode=lockstep": never read (the host's sessions are rollback)
     S.delay = atoi(ini_get("delay", "-1").c_str());
     S.router = ini_get("router", "1") != "0";
@@ -3095,6 +3115,7 @@ int run_launcher(int argc, char** argv) {
     // remember the settings, write the plan
     g_set["mode"] = S.mode ? "join" : "host";
     g_set["players"] = S.players > 4 ? "8" : "4";
+    g_set["local_players"] = std::to_string(local_players(S));
     g_set.erase("netmode");   // no longer a choice
     g_set["delay"] = std::to_string(S.delay);
     g_set["router"] = S.router ? "1" : "0";

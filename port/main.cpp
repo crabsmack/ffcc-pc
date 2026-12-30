@@ -1283,6 +1283,33 @@ void texture_pack_start(const std::string& user, bool headless) {
     std::printf("[port] texture pack %s: %zu replacements\n", dir.c_str(), group.registrations.size());
     std::fflush(stdout);
 }
+// `--players N`: this PC's players (main); "" or why not
+std::string local_players(int argc, char** argv) {
+    const char* n = nullptr;
+    bool online = false;
+    for (int i = 1; i < argc; ++i) {
+        online |= !std::strcmp(argv[i], "--netplay");
+        if (std::strcmp(argv[i], "--players")) continue;
+        if (i + 1 >= argc) return "--players needs a number: 1 to 8";
+        n = argv[++i];
+    }
+    if (!n) return "";
+    if (*n < '1' || *n > '8' || n[1]) return std::string("--players ") + n + ": want 1 to 8";
+    if (online) return "--players is for players on this PC: an online game takes --seats";
+    std::string ports;
+    for (char p = '1'; *n > '1' && p <= *n; ++p) (ports += ports.empty() ? "" : ",") += p;
+    const auto put = [](const char* name, const char* value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        setenv(name, value, 1);
+#endif
+    };
+    put("FFCC_GBA_PORTS", ports.c_str());
+    if (*n > '4') put("FFCC_MAX_PLAYERS", "8");
+    return "";
+}
+
 }  // namespace
 
 // A frame boundary with no VI field: the game calls this (TARGET_PC) inside routines that stream
@@ -1425,6 +1452,13 @@ int main(int argc, char** argv) {
             setenv("FFCC_MODS", argv[i + 1], 1);
 #endif
         }
+    // `--players N` (the launcher's Play page, or typed): N players on this PC, a GBA each on ports 1..N, as
+    // tools/port/play.py's --players does; 1 is single player. Before the options: 5-8 set max_players=8
+    if (const std::string bad = local_players(argc, argv); !bad.empty()) {
+        std::fprintf(stderr, "[port] %s\n", bad.c_str());
+        ffcc::status::set("option_error", bad.c_str());
+        leave("option_error", 6);
+    }
     // the online flags (--netplay ...; port/p6/netcli.h) become net.cpp's FFCC_NET_* before anything reads
     // them; before the options too, since 5-8 seats set max_players=8 (FFCC_MAX_PLAYERS)
     if (const std::string bad = ffcc::netcli::apply(argc, argv, user, exe_dir()); !bad.empty()) {

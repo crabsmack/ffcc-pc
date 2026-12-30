@@ -85,7 +85,8 @@ of its own, which uses it at once.
 
 ## Multiplayer and the GBA screens
 
-Connect a controller for each player before you start the game: each gets a GBA. As on the console, the GBAs are then the controllers, and each is
+For several players on one PC, connect a controller for each, choose the number under **Players** on the launcher's Play page (or start
+with `ffcc-pc.exe --players 2`), and start the game: each player gets a GBA. As on the console, the GBAs are then the controllers, and each is
 driven by its player's own controller. By default one shared map shows what every player's GBA would, a player's menus open
 in their corner, and their bonus condition is written beside their hearts. Online you see only your own map, and your menus
 use the whole window without pausing anyone. The `gba_` options above change all of this.
