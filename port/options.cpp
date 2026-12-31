@@ -57,6 +57,8 @@ constexpr Option kOptions[] = {
     {"button_prompts", "hud", "presentation", "gamecube|auto|xbox|playstation|switch|keyboard", "auto", "", "FFCC_BUTTON_PROMPTS", false, "", "The buttons the game's texts show. auto: your controller's, or your keyboard's while you use that; gamecube: the original's"},   // port/hud/buttons.h
     {"controls_layout", "controls", "presentation", "classic|enhanced", "classic", "", "FFCC_CONTROLS_LAYOUT", false, "", "The controller layout to start from: classic as on the GameCube, enhanced with a button for each of the first commands"},   // port/runtime/pad_defaults.h; on the launcher's Play and Controls pages
     {"tv_radar", "controls", "presentation", "off|faithful|all_in_one", "faithful", "", "FFCC_TV_RADAR", false, "", "Single player: the GBA's radar in the window's corner (faithful: as the GBA showed it; all_in_one: every monster and chest)"},  // C3: port/hud/radar.h (all_in_one: information, off)
+    {"bonus_condition", "hud", "presentation", "hidden|shown", "shown", "", "FFCC_BONUS_CONDITION", false, "", "Single player: what earns bonus points in this dungeon, by your hearts, as in multiplayer"},   // port/hud/radar.h
+    {"volume", "sound", "presentation", "100..0", "100", "", "FFCC_VOLUME", false, "", "On top of the game's own sound settings, from the title screen on"},   // port/audio/ai.cpp
     {"hud", "hud", "presentation", "off|native", "off", "", "FFCC_HUD", false, "", "Multiplayer: native draws each player's map, commands and status in the window instead of the GBA screens"},                                    // port/hud/mphud.h (off = the panes)
     {"menu_view", "hud", "presentation", "off|large|native", "native", "", "FFCC_MENU_VIEW", false, "", "Your menus online (items, shops, the smithy): native draws them over the whole window, large enlarges the GBA screen. Several players on one PC use their GBAs' own menus"},              // H2, H3: port/hud/menuview.h
     {"resolution", "picture", "presentation", "window|1x|2x|3x|4x", "window", "", "FFCC_RESOLUTION", false, "", "The size the picture renders at: window follows the window; 1x-4x is the GameCube's 640x448 times N"},   // the EFB at 640x448 x N (window: follows the window)
@@ -92,12 +94,15 @@ constexpr Option kOptions[] = {
 };
 // clang-format on
 
-std::vector<std::string> split(const char* s) {
+std::vector<std::string> split(const char* s) {   // "a|b|c"; a part "100..0" is every number from the first to the last
     std::vector<std::string> out;
     std::string cur;
     for (const char* p = s;; ++p) {
         if (*p == '|' || *p == 0) {
-            out.push_back(cur);
+            int from = 0, to = 0;
+            if (std::sscanf(cur.c_str(), "%d..%d", &from, &to) == 2)
+                for (int step = to < from ? -1 : 1; from != to; from += step) out.push_back(std::to_string(from));
+            out.push_back(cur.find("..") == std::string::npos ? cur : std::to_string(to));
             cur.clear();
             if (!*p) break;
         } else {

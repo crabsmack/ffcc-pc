@@ -46,6 +46,10 @@ void view(ffcc::hud::GameView* v) {
     v->map_file = reinterpret_cast<const uint8_t*>(Joybus.m_fileBaseB);
     v->map_len = Joybus.m_fileBaseB ? Joybus.m_fileBaseB_dup : 0;
     if (v->map_len > 0x5000) v->map_len = 0x5000;
+    if (const CCaravanWork* w = Game.m_scriptFoodBase[0]; w && Game.m_gameWork.IsBonusStage()) {
+        const int i = w->m_bonusCondition * 2 + 1;
+        if (i < Game.m_cFlatDataArr[1].GetTable(7).m_numEntries) v->bonus = Game.GetBonusName(i);
+    }
     {   // singmenu.cpp's constant s_ItemIcon (internal to its unit) through its accessor, copied once
         static unsigned char s_icons[0x1F5];
         static bool s_have = false;

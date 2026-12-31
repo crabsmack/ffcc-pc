@@ -14,4 +14,6 @@ struct Window {
 };
 // False (out unchanged) when the display can't be read, or its work area is under 640x480 inside the frame.
 bool default_window(Window& out);
+// A window of this size at this place still has room on a display, its title bar in reach (Linux: the size alone).
+bool fits(const Window& w);
 }  // namespace ffcc::winsize

@@ -30,13 +30,22 @@ class OptionError(Exception):
     pass
 
 
+def span(part: str) -> list[str]:
+    """"100..0" is every number from the first to the last, as port/options.cpp's split reads it."""
+    a, dots, b = part.partition("..")
+    if not (dots and a.isdigit() and b.isdigit()):
+        return [part]
+    a, b = int(a), int(b)
+    return [str(n) for n in (range(a, b - 1, -1) if b < a else range(a, b + 1))]
+
+
 def registry(path: Path = REGISTRY) -> dict[str, dict]:
     text = path.read_text(encoding="utf-8")
     body = text[text.index("kOptions[]"):]
     body = body[:body.index("};")]
     out = {}
     for name, group, cls, values, play, play_if, env, is_path, needs, desc, exp in ROW.findall(body):
-        vals = values.split("|")
+        vals = [v for part in values.split("|") for v in span(part)]
         out[name] = {"group": group, "class": cls, "values": vals, "off": vals[0], "play_default": play,
                      "play_if": play_if, "env": env, "path": is_path == "true", "needs": needs, "desc": desc,
                      "experimental": exp.split("|") if exp else []}

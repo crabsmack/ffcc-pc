@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "../gba/audio.h"
+#include "../options.h"
 #include "../p5/audio_listener.h"
 #include "../sdk/port_sdk.h"
 #include "../status.h"
@@ -216,6 +217,10 @@ void open_output() {
     if (ffcc::testwin::on() && !(ta && !std::strcmp(ta, "on"))) {
         SDL_SetAudioStreamGain(s_stream, 0.0f);
         ffcc::status::set("audio_out_gain", "0 (a check's run: FFCC_TEST_WINDOW)");
+    } else if (const int v = std::atoi(ffcc::options::get("volume").c_str()); v < 100) {
+        // the volume option: only what the device plays, squared so that 50 sounds about half as loud
+        SDL_SetAudioStreamGain(s_stream, float(v * v) / 10000.0f);
+        ffcc::status::set("audio_out_gain", std::to_string(v * v / 10000.0).c_str());
     }
     s_ring.assign(kRingFrames * 2, 0);
     SDL_ResumeAudioStreamDevice(s_stream);

@@ -47,6 +47,21 @@ bool default_window(Window& out) {
     out = {w, h, static_cast<int>(mi.rcWork.left - f.left), static_cast<int>(mi.rcWork.top - f.top)};
     return true;
 }
+
+bool fits(const Window& w) {
+    if (w.w < kMinW || w.h < kMinH) return false;
+    const DPI_AWARENESS_CONTEXT old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const RECT r = {w.x, w.y, w.x + w.w, w.y + w.h};
+    MONITORINFO mi = {sizeof mi};
+    HMONITOR mon = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    const bool ok = mon && GetMonitorInfoW(mon, &mi);
+    if (old) SetThreadDpiAwarenessContext(old);
+    if (!ok) return false;
+    const RECT &all = mi.rcMonitor, &work = mi.rcWork;
+    constexpr int kReach = 100;
+    return w.w <= all.right - all.left && w.h <= all.bottom - all.top && w.x < work.right - kReach && w.x + w.w > work.left + kReach &&
+           w.y >= work.top && w.y < work.bottom - kReach;
+}
 #else
 // The frame is the window manager's and known only once a window is up, so room is left for a title bar;
 // Wayland names no work area (SDL gives the whole display), so there a panel's room is left too. The
@@ -65,6 +80,14 @@ bool default_window(Window& out) {
     if (w < kMinW || h < kMinH) return false;
     out = {w, h, -1, -1};
     return true;
+}
+
+bool fits(const Window& w) {
+    if (w.w < kMinW || w.h < kMinH || !SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
+    SDL_Rect all = {};
+    const bool ok = SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &all) && w.w <= all.w && w.h <= all.h;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+    return ok;
 }
 #endif
 }  // namespace ffcc::winsize

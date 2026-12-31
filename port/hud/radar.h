@@ -41,7 +41,7 @@
 //                         range, clamped into the window) drawn as well
 //   FFCC_RADAR_KIND=K     the filter's kind K instead of the Moogle's (0-3): the C3 test of the
 //                         monster and treasure filters on saves whose Moogle gave the map
-// Status: tv_radar_presents, tv_radar_shown, tv_radar_markers (the sum over presents),
+// Status: bonus_condition_drawn (presents), bonus_condition_texts (each new text, "row:text"), tv_radar_presents, tv_radar_shown, tv_radar_markers (the sum over presents),
 // tv_radar_maps (maps decoded), tv_radar_plant, tv_radar_kind_override.
 #pragma once
 
@@ -53,6 +53,10 @@ namespace ffcc::hud::radar {
 // 0010) unless the panes already asked for it.
 void configure(AuroraConfig& config);
 bool on();   // tv_radar is not off
+// The option bonus_condition=shown: in single player the dungeon's bonus condition by the hearts, where and as multiplayer's
+// shared map has it (panes.h bonus_text). The original sent it to a GBA on port 2 in single player too. Seen and hidden with
+// the game's own hearts, whatever tv_radar and the map button say.
+bool bonus_shown();
 // Each present between aurora_begin_frame and aurora_end_frame (`row`: the game frames so far).
 void compose(long long row);
 // At exit: the status counters, the log closed.

@@ -98,6 +98,7 @@
 #include "p5/post.h"
 #include "p5/ffwd.h"
 #include "p5/fullscreen.h"
+#include "p5/window_keep.h"
 #include "p5/flare.h"
 #include "p5/shadow.h"
 #include "p5/photo.h"
@@ -463,6 +464,7 @@ void present_once();
     // a clean end finishes the runtime's pending work (a frame capture still being read back)
     if (g_aurora_up && !g_leaving) {
         g_leaving = true;
+        ffcc::winkeep::save();
         ffcc::runtime::finish(&present_once);
         ffcc::panes::finish(&present_once);
         ffcc::hud::mp::finish(&present_once);   // a shot's readback, the hud_* counters
@@ -699,6 +701,7 @@ void pump() {
     }
     ffcc::ffwd::update();   // the key or the controller's button held, or not
     ffcc::hud::maptoggle::update();
+    ffcc::winkeep::sample();
     update_auto_aspect();
 }
 
@@ -1553,6 +1556,7 @@ int main(int argc, char** argv) {
     // window's pixel size, so this is also the internal resolution. FFCC_VSYNC=1: present on vsync.
     // Unset, in a window: the primary display's work area (port/window_size.h), as play.py picks.
     config.windowPosX = config.windowPosY = -1;
+    ffcc::winkeep::Kept kept;   // p5/window_keep.h: the window as the player left it
     if (const char* w = env("FFCC_WINDOW")) {
         unsigned ww = 0, wh = 0;
         if (std::sscanf(w, "%ux%u", &ww, &wh) == 2 && ww && wh) {
@@ -1560,13 +1564,15 @@ int main(int argc, char** argv) {
             config.windowHeight = config.surface.height = wh;
         }
     } else if (ffcc::winsize::Window d; in_window && ffcc::winsize::default_window(d)) {
+        if (!ffcc::testwin::on() || env("FFCC_WINDOW_KEEP")) kept = ffcc::winkeep::load(user.c_str(), d.w, d.h);
+        if (kept.placed) d = {kept.w, kept.h, kept.x, kept.y};
         config.windowWidth = config.surface.width = static_cast<uint32_t>(d.w);
         config.windowHeight = config.surface.height = static_cast<uint32_t>(d.h);
         if (d.x >= 0 && d.y >= 0) {
             config.windowPosX = d.x;
             config.windowPosY = d.y;
         }
-        std::printf("[port] window %dx%d: the display's work area\n", d.w, d.h);
+        std::printf("[port] window %dx%d: %s\n", d.w, d.h, kept.placed ? "as it was left" : "the display's work area");
     }
     // FFCC_WINDOW_POS=X,Y (tools/port/play.py's default window): the client area's top-left in
     // desktop pixels; else as above, or SDL places it
@@ -1585,7 +1591,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("FFCC_VSYNC"); v && !std::strcmp(v, "1")) config.vsync = true;
     // FFCC_FULLSCREEN=1 (tools/port/play.py --fullscreen): Aurora's startFullscreen (SDL's desktop
     // fullscreen, so the EFB follows the display's size); ignored headless
-    if (const char* fs = env("FFCC_FULLSCREEN"); fs && !std::strcmp(fs, "1")) config.startFullscreen = true;
+    if (const char* fs = env("FFCC_FULLSCREEN"); fs ? !std::strcmp(fs, "1") : kept.fullscreen) config.startFullscreen = true;
     if (const char* ft = env("FFCC_FRAME_TIMES")) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
@@ -1771,6 +1777,7 @@ int main(int argc, char** argv) {
     ffcc::hud::buttons::init();      // the button pictures in the texts: which device each player uses
     ffcc::presents::init();          // FFCC_PRESENT_LOG (port/present_log.h)
     ffcc::shot::init(user);          // the screenshot key (screenshot_key; PNG to <user>/screenshots/)
+    ffcc::winkeep::start(aurora_get_window(), kept);
     ffcc::fullscreen::init(headless && !std::strcmp(headless, "1"));   // F11, after the screenshot key's own choice
     ffcc::photo::init(headless && !std::strcmp(headless, "1"));   // photo mode (photo_mode's key)
     ffcc::photo::set_session_hook(&photo_session);

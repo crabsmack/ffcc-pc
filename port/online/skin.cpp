@@ -343,6 +343,27 @@ bool radio(const char* label, bool on) {   // ImGui's item, its mark drawn small
     return hit;
 }
 
+bool slider(const char* id, int* value, int min, int max, float wide) {   // ImGui's item (dragged, clicked, arrow keys), drawn by us
+    for (ImGuiCol c : {ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_SliderGrab, ImGuiCol_SliderGrabActive, ImGuiCol_Border})
+        ImGui::PushStyleColor(c, ImVec4(0, 0, 0, 0));
+    const float h = ImGui::GetFrameHeight(), r = std::round(h * 0.34f), th = std::round(h * 0.13f);
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 2 * r);
+    ImGui::SetNextItemWidth(wide);
+    const bool moved = ImGui::SliderInt(id, value, min, max, "", ImGuiSliderFlags_AlwaysClamp);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(6);
+    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+    const float y = (a.y + b.y) * 0.5f, x0 = a.x + r + 2, x1 = b.x - r - 2, x = x0 + (x1 - x0) * float(*value - min) / float(max - min);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), th);
+    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x, y + th), flat(0x9CC43C), th);
+    dl->AddRect(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), flat(0x4A3312, 0.8f), th, 0, std::max(1.f, px(1)));
+    dl->AddCircleFilled(ImVec2(x, y), r, flat(hot ? 0xF8DC9C : 0xECCB80), 32);
+    dl->AddCircle(ImVec2(x, y), r, flat(0x4A3312, 0.9f), 32, std::max(1.f, px(1.4f)));
+    return moved;
+}
+
 bool logo(ImDrawList* dl, ImVec2 at, float wide) {
     if (!g_art) return false;
     part(dl, g_logo, at.x, at.y, at.x + wide, at.y + wide * float(g_logo.h) / float(g_logo.w), 0, 0, float(g_logo.w), float(g_logo.h), IM_COL32_WHITE);

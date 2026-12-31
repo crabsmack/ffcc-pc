@@ -24,6 +24,8 @@ struct GameView {
     // own length in m_fileBaseB_dup; GBA data, little-endian); null / 0 when none
     const uint8_t* map_file = nullptr;
     uint32_t map_len = 0;
+    // the dungeon's bonus condition for player 1, as the game sends it to a GBA (joybus.cpp SendBonusStr); null outside dungeons
+    const char* bonus = nullptr;
     // port/hud/menuview.h: the single-player menu's item icon table (singmenu.cpp s_ItemIcon,
     // 0x1F5 entries: the cell of solo30 an item's icon is), the game's own constant table
     const uint8_t* item_icons = nullptr;

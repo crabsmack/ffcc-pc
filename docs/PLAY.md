@@ -57,6 +57,8 @@ The launcher's Options and GBA screens pages have them, each with a line on what
 | `gba_bonus`, `gba_bonus_font` | see the launcher | where each player's bonus condition is written, and its lettering |
 | `overlay_scale` | `auto`, `0.75`, `1.5`, `2` | the size of the maps, the GBA screens and the radar |
 | `tv_radar` | `off`, `faithful`, `all_in_one` | the GBA's radar in single player. `all_in_one` shows every monster and chest in range, more than the original did |
+| `bonus_condition` | `shown`, `hidden` | single player: what earns bonus points in this dungeon, by your hearts |
+| `volume` | `100` to `0` | how loud the game is, from the title screen on, on top of the game's own sound settings |
 | `menu_view` | `native`, `large`, `off` | online: your menus (items, shops, the smithy) over the whole window, as an enlarged GBA screen, or on the GBA screen as it is. Several players on one PC use their GBAs' menus |
 | `hud` | `off`, `native` | multiplayer: each player's map, commands and status drawn in the window instead of the GBA screens (experimental) |
 | `mes_windows` | `all`, `own` | online: `all` shows every player's message windows, `own` yours larger and the others' as small boxes |
@@ -72,7 +74,7 @@ Online, the host's gameplay options apply to everyone; picture, HUD and key opti
 
 ## Keys
 
-- **Full screen:** F11, and again for the window.
+- **Full screen:** F11, and again for the window. The window comes back as you left it: its size, its place (on Windows), maximized or full screen.
 - **Screenshot:** F12.
 - **Photo mode:** F8 stops the game on the current picture and gives you a free camera; a panel lists the
   controls, and F8 or Esc goes back to the game. Not online.

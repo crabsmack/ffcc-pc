@@ -21,6 +21,7 @@
 #include "../options.h"
 #include "../status.h"
 #include "maptoggle.h"
+#include "menuart.h"
 #include "minimap.h"
 #include "view.h"
 
@@ -57,6 +58,9 @@ FILE* g_log = nullptr;
 std::vector<uint8_t> g_last_state;
 long long g_presents = 0, g_shown = 0, g_drawn = 0, g_markers = 0, g_maps = 0;
 minimap::Map g_map;
+bool g_bonus = false;
+long long g_bonus_drawn = 0;
+std::string g_bonus_text;
 
 const char* env(const char* name) {
     const char* v = std::getenv(name);
@@ -86,6 +90,29 @@ void state_bytes(const uint8_t* q, std::vector<uint8_t>& out) {
     add(kQueSingleMode, 1);
 }
 
+// single mode, once the stage's script is up, while no GBA pane is (a GBA in single player shows its own radar, in the same corner)
+bool playing_alone(const GameView& view) {
+    const uint8_t* q = view.gbaque;
+    return view.link_running && int8_t(q[kQueSingleMode]) != 0 && int32_t(u32(q + kQueScrInitEnd)) != 0 && minimap::player_active(q, 0) &&
+           !ffcc::panes::enabled();
+}
+
+void compose_bonus(const GameView& view, long long row) {
+    if (!g_bonus || !view.bonus || !*view.bonus || !menuart::loaded() || !playing_alone(view)) return;
+    if (view.hud_alpha <= 0.0f || port_scene_bars() > 0.0f) return;
+    menuart::Font* font = menuart::font(0);
+    const AuroraWindowSize ws = aurora_get_window_size();
+    if (!font || !ws.native_fb_width || !ws.native_fb_height) return;
+    if (g_bonus_text != view.bonus) {
+        g_bonus_text = view.bonus;
+        ffcc::status::push("bonus_condition_texts", (std::to_string(row) + ":" + g_bonus_text).c_str());
+    }
+    float a[4];
+    ffcc::panes::block_area(int(ws.native_fb_width), int(ws.native_fb_height), a);
+    ffcc::panes::bonus_text(ImGui::GetBackgroundDrawList(), *font, view.bonus, 0, a, a[3] / 448.0f, view.hud_alpha);
+    ++g_bonus_drawn;
+}
+
 void init_imgui(const AuroraWindowSize*) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
@@ -95,6 +122,8 @@ void init_imgui(const AuroraWindowSize*) {
 }  // namespace
 
 void configure(AuroraConfig& config) {
+    g_bonus = ffcc::options::on("bonus_condition");
+    if (g_bonus && !config.imGuiInitCallback) config.imGuiInitCallback = &init_imgui;
     const std::string& v = ffcc::options::get("tv_radar");
     g_mode = v == "faithful" ? Mode::Faithful : v == "all_in_one" ? Mode::AllInOne : Mode::Off;
     if (g_mode == Mode::Off) return;
@@ -111,15 +140,18 @@ void configure(AuroraConfig& config) {
 }
 
 bool on() { return g_mode != Mode::Off; }
+bool bonus_shown() { return g_bonus; }
 
 void compose(long long row) {
-    if (g_mode == Mode::Off) return;
+    if (g_mode == Mode::Off && !g_bonus) return;
     ImGuiContext* ctx = ImGui::GetCurrentContext();
     if (!ctx || !ctx->WithinFrameScope) return;
-    ++g_presents;
     GameView view;
     read_view(&view);
     const uint8_t* q = view.gbaque;
+    if (q) compose_bonus(view, row);
+    if (g_mode == Mode::Off) return;
+    ++g_presents;
     if (!q) return;
     if (g_log) {
         static std::vector<uint8_t> now;
@@ -137,10 +169,7 @@ void compose(long long row) {
         }
     }
     const int kind = g_kind_override >= 0 ? g_kind_override : minimap::radar_kind(q, 0);
-    // shown in single mode once the stage's script is up, while no GBA pane is (a GBA in single
-    // player shows its own radar, in the same corner)
-    const bool shown = view.link_running && int8_t(q[kQueSingleMode]) != 0 && int32_t(u32(q + kQueScrInitEnd)) != 0 &&
-                       minimap::player_active(q, 0) && !ffcc::panes::enabled() && !maptoggle::hidden(0);
+    const bool shown = playing_alone(view) && !maptoggle::hidden(0);
     std::vector<Marker> ms;
     Marker plant{};
     if (shown && minimap::filter(q, 0, kind, g_mode == Mode::AllInOne, ms, g_plant ? &plant : nullptr)) ms.push_back(plant);
@@ -203,6 +232,7 @@ void compose(long long row) {
 }
 
 void finish() {
+    if (g_bonus) ffcc::status::set("bonus_condition_drawn", g_bonus_drawn);
     if (g_mode == Mode::Off) return;
     ffcc::status::set("tv_radar_presents", g_presents);
     ffcc::status::set("tv_radar_shown", g_shown);

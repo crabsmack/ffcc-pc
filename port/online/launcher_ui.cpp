@@ -1643,7 +1643,12 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     const bool folder = o.path && ch != g_choice.end() &&
                         std::find(o.values.begin(), o.values.end(), ch->second) == o.values.end();
     const std::string preview = folder ? "a folder" : v + (v == def ? "  (default)" : "");
-    if (ImGui::BeginCombo("##v", preview.c_str())) {
+    if (o.name == "volume") {
+        int n = atoi(v.c_str());
+        if (ffcc::skin::slider("##v", &n, 0, 100, px(250))) opt_set(o, std::to_string(n));
+        ImGui::SameLine();
+        ImGui::Text("%d%%", n);
+    } else if (ImGui::BeginCombo("##v", preview.c_str())) {
         for (const std::string& x : o.values) {
             const bool ok = usable(o, x);
             const std::string label = x + (x == def ? "  (default)" : "") +
