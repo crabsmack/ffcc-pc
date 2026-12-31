@@ -177,14 +177,18 @@ struct Panels : panels::Picture {
     int card_k = 0;
     ImTextureID card_tex = 0;
     uint64_t card_drawn = 0;
+    int waits = 0;           // its GBA has the player's keys and shows the map: for this many pictures
+    bool menu_seen = false;  // ... and showed a menu since it got them
+    bool own_map = false;    // so its own map is drawn, shared map or not: with nothing in the corner the menu seemed not to open
 };
 Panels g_panels[kMaxPanes];
+bool shared_for(int chan) { return g_shared && !(chan >= 0 && chan < kMaxPanes && g_panels[chan].own_map); }
 long long g_panels_drawn = 0;
 
 int pane_lines(int chan) {
     if (g_screens != Screens::Panels || chan < 0 || chan >= kMaxPanes || !g_panels[chan].radar) return kH;
     const Panels& p = g_panels[chan];
-    if (g_shared) return kBonusLines;
+    if (shared_for(chan)) return kBonusLines;
     return g_bonus_on_map && p.map ? layout::kStatusH : kH;
 }
 
@@ -209,7 +213,7 @@ bool map_screen(int chan) {
 // shared_map(): this player's pane is only the bonus condition, in one line by their hearts (players 5-8's blocks leave no
 // room there: theirs, and everyone's then, is the strip below them)
 bool bonus_line(int chan) {
-    return g_shared && !eight_layout() && chan >= 0 && chan < 4 && g_panels[chan].radar;
+    return shared_for(chan) && !eight_layout() && chan >= 0 && chan < 4 && g_panels[chan].radar;
 }
 
 int bonus_capital(int chan) { return g_panels[chan].capital; }
@@ -222,6 +226,14 @@ void picture_hook(int chan) {
                  {&chan, [](const void* c, uint32_t a) { return gba::read8(*static_cast<const int*>(c), a); },
                   [](const void* c, uint32_t a) { return gba::read32(*static_cast<const int*>(c), a); }},
                  g_shared && !eight_layout() && chan < 4);
+    Panels& p = g_panels[chan];
+    const bool keys = g_shared && gba::read8(chan, gba::to_native(chan, 0x03002ACC)) != 0;   // gMenuHasInput
+    p.menu_seen = keys && (p.menu_seen || !p.radar);
+    p.waits = keys && p.radar ? p.waits + 1 : 0;
+    // not at once: the menu button opens the menu from there (gba_pads.cpp open_menu), and it closes to there
+    const bool own = p.waits > (p.menu_seen ? 15 : 45);
+    if (own != p.own_map) p.full.clear();   // drawn again
+    p.own_map = own;
 }
 
 // False: this GBA's whole picture is to be drawn (no client running, or nothing taken yet)
@@ -236,7 +248,7 @@ bool compose_panels(ImDrawList* list, int chan, const uint32_t* px, const float 
         p.drawn = p.taken;
         if (changed) {   // once per picture taken: draw edits the memory it draws from
             p.full.assign(px, px + kPixels);
-            panels::draw(p, chan & 1, bonus_line(chan), {g_stats, g_bonus_on_map, g_shared});
+            panels::draw(p, chan & 1, bonus_line(chan), {g_stats, g_bonus_on_map, shared_for(chan)});
             ++g_panels_drawn;
         }
         if (changed || p.k != k) {
@@ -285,7 +297,7 @@ void compose_cards(ImDrawList* list, const Geometry& g) {
     for (int i = 0; i < g_count && n < 2; ++i) {
         const int chan = g_panes[i].chan;
         Panels& p = g_panels[chan];
-        if (!p.radar || p.map || !p.enemy || p.card.empty() || !gba::exists(chan) || ffcc::hud::menus::takes(chan)) continue;
+        if (!p.radar || p.own_map || p.map || !p.enemy || p.card.empty() || !gba::exists(chan) || ffcc::hud::menus::takes(chan)) continue;
         const int k = std::max(1, int(std::ceil(s - 0.01f)));
         if (p.card_drawn != p.card_made || p.card_k != k) {
             std::vector<uint32_t> big;

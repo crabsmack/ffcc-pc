@@ -52,7 +52,7 @@ The launcher's Options and GBA screens pages have them, each with a line on what
 | `gba_online` | `own`, `shared`, `all` | online: only your own GBA, one shared map, or everyone's |
 | `gba_map_place` | `bottom`, `top` | where the shared map sits, in the middle of the picture |
 | `gba_own_place` | `bottom`, `top`, `side` | online: where your own GBA screen sits (`side`: by your hearts) |
-| `gba_menu_close` | `map`, `stay` | closing your menu goes back to the map, or stays on the section you were in |
+| `gba_menu_close` | `map`, `stay` | `map`: the menu button opens your menu straight away, and closing it goes back to the map. `stay`: as in the original, your GBA stays on the section you closed, and B there opens the menu |
 | `gba_stats` | `hidden`, `shown` | the strength, defence and magic panel beside the map and menus. Hidden, it still shows on the Equip screen |
 | `gba_bonus`, `gba_bonus_font` | see the launcher | where each player's bonus condition is written, and its lettering |
 | `overlay_scale` | `auto`, `0.75`, `1.5`, `2` | the size of the maps, the GBA screens and the radar |

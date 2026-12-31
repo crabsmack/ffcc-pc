@@ -12,6 +12,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../gba/core.h"
 #include "../p7/mog.h"
 #include "../sdk/port_sdk.h"
 #include "../status.h"
@@ -39,6 +40,40 @@ unsigned g_upper = 0;      // GBA ports 5-8 (bit k = channel 4 + k; max_players 
 int g_drop = -1;           // the planted control's channel
 bool g_sent[8];
 uint16_t g_last[8];
+bool g_enhanced = false;   // the enhanced layout: X (the right stick up) is Mog's alone, never a second B
+
+// The option gba_menu_close=map (the players' default): the GBA is always on its map when Select gives it the keys, and its menu
+// is a B away. That B is pressed here, once the GBA has the keys, so that Select opens the menu. Only a key: a session's other
+// PCs get it as the player's own. Not on another screen (letters, a shop). Named g_present_* to stay out of the snapshots (state.cpp)
+bool g_opens_menu = false;
+int g_seat = -1;                 // online: the GBA this PC's first controller plays
+bool g_present_select[8];        // Select was held
+int g_present_open[8];           // > 0: fields left to wait for the GBA to have the keys; < 0: fields left to hold B
+constexpr int kOpenWait = 90, kOpenHold = 4;
+
+uint16_t open_menu(int c, uint16_t keys) {
+    if (!g_opens_menu) return keys;
+    const int chan = g_seat >= 0 ? g_seat : c;
+    const bool select = keys & kSelect, pressed = select && !g_present_select[c];
+    int& open = g_present_open[c];
+    g_present_select[c] = select;
+    if (!gba::runs_client(chan)) {
+        open = 0;
+        return keys;
+    }
+    if (pressed || open > 0) {
+        const auto at = [&](uint32_t a) { return gba::to_native(chan, a); };
+        const bool has_keys = gba::read8(chan, at(0x03002ACC)) != 0;   // gMenuHasInput
+        if (pressed) open = has_keys ? 0 : kOpenWait;                  // had them: this Select closes the menu
+        else if (!has_keys) --open;
+        else open = gba::read32(chan, at(0x03003094)) == 0 && gba::read32(chan, at(0x03003090)) == 0 ? -kOpenHold : 0;   // gMode the field, gScreen the map
+    }
+    if (open < 0) {
+        ++open;
+        keys |= kB;
+    }
+    return keys;
+}
 
 // ---- the test driver (FFCC_TEST_PADS) ----------------------------------------------------------
 struct Action {
@@ -338,7 +373,7 @@ void sample_extra() {
             continue;
         }
         const PADStatus st = extra_status(g_extra[k]);
-        uint16_t keys = st.err == PAD_ERR_NONE ? gba_keys(st) : 0;
+        uint16_t keys = open_menu(c, st.err == PAD_ERR_NONE ? gba_keys(st) : 0);
         if (c == g_drop) keys = 0;
         if (g_sent[c] && keys == g_last[c]) continue;
         g_sent[c] = true;
@@ -530,7 +565,10 @@ void init(bool headless) {
     // Single player: the keyboard plays too. Until 2026-12-26 only play.py's input.json gave it keys, so a package's
     // single player had none. Not headless (nobody types there, and a port with keys counts as a connected pad)
     g_single = !(g_mask & 1) && !env("FFCC_PAD_REPLAY") && (!headless || env("FFCC_TEST_PADS"));
-    ffcc::pads::set_controller_defaults(ffcc::options::get("controls_layout") == "enhanced");
+    g_enhanced = ffcc::options::get("controls_layout") == "enhanced";
+    ffcc::pads::set_controller_defaults(g_enhanced);
+    g_opens_menu = g_live && ffcc::options::get("gba_menu_close") == "map";
+    if (const char *net = env("FFCC_NET"), *seat = env("FFCC_NET_SEAT"); net && std::strcmp(net, "0") && seat) g_seat = std::atoi(seat);
     if (g_single) ffcc::pads::set_keyboard_defaults(0);
     if (!g_live) return;
     if (const char* d = env("FFCC_GBA_PLANT_DROP_KEYS")) {
@@ -577,7 +615,8 @@ unsigned sample_rows(uint16_t rows[4]) {
     for (int c = 0; c < 4; ++c) {
         if (!(g_mask >> c & 1)) continue;
         if ((st[c].button & PAD_TRIGGER_Z) && ffcc::pads::z_input_taken(uint32_t(c))) st[c].button = uint16_t(st[c].button & ~PAD_TRIGGER_Z);
-        uint16_t keys = st[c].err == PAD_ERR_NONE ? gba_keys(st[c]) : 0;
+        if (g_enhanced && !ffcc::mog::on()) st[c].button = uint16_t(st[c].button & ~PAD_BUTTON_X);
+        uint16_t keys = open_menu(c, st[c].err == PAD_ERR_NONE ? gba_keys(st[c]) : 0);
         // a held command button holds the GBA's A; its request reaches the GameCube's command()
         // through port_cmd_input, or online through the seat's row (command() below)
         g_command[c] = ffcc::cmdreq::binding(st[c], c);

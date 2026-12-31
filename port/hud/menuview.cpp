@@ -1328,7 +1328,13 @@ void decide_takes(long long row) {
     // Only where it can have the whole screen: several players on one PC keep their own GBA's menus
     if (g_seat >= 0 && g_seat < kPorts && (g_ports >> g_seat & 1)) {
         const Client k = read_client(g_seat);
-        if (menu_open(k) && k.fb && k.frame) g_takes |= 1u << g_seat;
+        // the menu button goes from the map straight to the menu (gba_pads.cpp open_menu): the map isn't shown large in between
+        static const bool straight = ffcc::options::get("gba_menu_close") == "map";
+        static int g_present_wait = 0;   // fields left for that
+        if (!menu_open(k)) g_present_wait = straight ? 45 : 0;
+        else if (k.mode != kField || k.screen != kRadar) g_present_wait = 0;
+        else if (g_present_wait > 0) --g_present_wait;
+        if (menu_open(k) && !g_present_wait && k.fb && k.frame) g_takes |= 1u << g_seat;
     }
     // Online, while the local seat's menu is full screen, the other seats' corner panes are not drawn:
     // only this player's own menu is on their screen.

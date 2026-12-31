@@ -691,7 +691,8 @@ void draw_pad(ImDrawList* dl, ImVec2 m, float k, SDL_Gamepad* gp, const bool (&h
 void hint(const Row& r) {
     if (!ImGui::IsItemHovered()) return;
     std::string t;
-    if (r.multi || r.single == kUnused) t = std::string("Single player: ") + r.single + "\nMultiplayer: " + (r.multi ? r.multi : r.single);
+    const char* multi = r.multi && r.control == &C::x && enhanced() ? "Mog, when he plays along" : r.multi ? r.multi : r.single;   // gba_pads.cpp: no second B there
+    if (r.multi || r.single == kUnused) t = std::string("Single player: ") + r.single + "\nMultiplayer: " + multi;
     if (r.label[0] && !r.label[1]) t += std::string(t.empty() ? "" : "\n") + "The game's prompts call it " + r.label;
     if (!t.empty()) ImGui::SetTooltip("%s", t.c_str());
 }

@@ -209,7 +209,9 @@ std::vector<ControlId> controls_of(int button) {
     case PORT_BUTTON_A:
     case PORT_BUTTON_GBA_A: return {c.a};
     case PORT_BUTTON_B: return {c.b};
-    case PORT_BUTTON_GBA_B: return {c.b, c.x};
+    case PORT_BUTTON_GBA_B:
+        if (ffcc::options::get("controls_layout") == "enhanced") return {c.b};   // there X is Mog's alone
+        return {c.b, c.x};
     case PORT_BUTTON_UP: return {c.up};
     case PORT_BUTTON_DOWN: return {c.down};
     case PORT_BUTTON_LEFT: return {c.left};

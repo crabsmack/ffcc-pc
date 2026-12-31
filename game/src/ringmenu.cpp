@@ -4,6 +4,7 @@
 #include "../../port/p5/camera.h"     // the split camera's 2D from the local view
 #include "../../port/hud/buttons.h"   // the player's own buttons on the command display
 #include "../../port/p5/drawonly.h"   // ... and what only the local view draws, kept out of the game's memory
+#include "../../port/p5/picture.h"    // widescreen: the GBA picture stays with its player's corner block
 #endif /* TARGET_PC */
 #include "ffcc/chara.h"
 #include "ffcc/color.h"
@@ -1022,7 +1023,14 @@ void CRingMenu::DrawIcon()
 		0xFF, 0xE0, 0xC0, 0xA0, 0x80, 0x60, 0x40, 0x20,
 	};
 
+#if TARGET_PC
+	// widescreen: over the player's portrait, which is at the picture's edge (p_menu.cpp drawBattle)
+	const int p5Was = port_p5_ws_2d((m_menuIndex & 1) != 0 ? 4 : 3);
 	drawGBA();
+	port_p5_ws_2d(p5Was);
+#else
+	drawGBA();
+#endif /* TARGET_PC */
 
 #if TARGET_PC
 	if (!((Game.m_gameWork.m_menuStageMode == 0) || (m_menuIndex < 2)) || PortMogSeatIs(m_menuIndex)) {
