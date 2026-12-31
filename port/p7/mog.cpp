@@ -16,6 +16,7 @@ namespace {
 constexpr int kSeats = 8;
 bool g_on = false;
 bool g_all = false;
+bool g_path = false;
 bool g_observe = false;   // FFCC_MOG_OBSERVE=1 (or the option): the observer runs
 const char* g_plant = "";
 uint8_t g_bits[kSeats];    // the seat's last key word's Mog bits (a tap is its rising edge)
@@ -34,6 +35,7 @@ namespace ffcc::mog {
 void init() {
     g_on = ffcc::options::get("mog_multiplayer") == "on";
     g_all = ffcc::options::get("mog_spell_counters") == "all";
+    g_path = ffcc::options::on("mog_path");
     if (const char* p = std::getenv("FFCC_MOG_PLANT")) g_plant = p;
     const char* o = std::getenv("FFCC_MOG_OBSERVE");
     g_observe = g_on || (o && !std::strcmp(o, "1"));
@@ -72,6 +74,7 @@ void finish() {
 extern "C" int port_mog_option(void) { return g_on ? 1 : 0; }
 extern "C" int port_mog_observing(void) { return g_observe ? 1 : 0; }
 extern "C" int port_mog_counters_all(void) { return g_all ? 1 : 0; }
+extern "C" int port_mog_path_option(void) { return g_path ? 1 : 0; }
 
 extern "C" void port_mog_keys(int chan, unsigned short keys) {
     if (!g_on || chan < 0 || chan >= kSeats) return;

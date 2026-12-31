@@ -65,6 +65,7 @@ The launcher's Options and GBA screens pages have them, each with a line on what
 | `screenshot_key`, `photo_mode` | keys | below |
 | `npc_talk` | `off`, `concurrent` | several players can talk to the same merchant, smith or simple town character at once (experimental) |
 | `max_players`, `player_hp_scaling`, `party_circle` | see the launcher | 5-8 players (experimental) |
+| `mog_path` | `game`, `remembered` | single player: with `remembered`, when Mog falls far behind he walks the way you went, instead of heading straight for you as in the original (experimental) |
 | `mog_multiplayer`, `mog_spell_counters` | see the launcher | Mog in multiplayer (experimental) |
 | `split_camera` | `off`, `on` | online, in towns: your picture follows your own character (experimental) |
 | `town_split` | `off`, `on` | multiplayer: players may walk apart in towns (experimental) |
@@ -106,8 +107,10 @@ environment variable `FFCC_GBA_BIOS` to its path.
 
 ## Online
 
-Two to four players, each with their own disc image. The launcher says when a new version is out: it asks GitHub at most every six hours, unless you
-turn off "Check for new versions" on the Options page. Different versions can play together unless a release says otherwise; the launcher tells you when they can't.
+Two to four players, each with their own disc image. When a new version is out, the launcher shows an **Update** button: it downloads the version from GitHub, checks it,
+and opens again on it. Your saves, settings, mods and disc stay as they are, and if anything goes wrong the old version comes back. Nothing is installed
+until you press it. The launcher asks GitHub at most every six hours, unless you turn off "Check for new versions" on the Options page. A copy installed by
+RecompLauncher is updated there. Different versions can play together unless a release says otherwise; the launcher tells you when they can't.
 
 1. The host opens the launcher's Online page, chooses the save file, presses Host and gets a code to send to the others. Up to four can play; the host starts
    with whoever is in.

@@ -18,6 +18,12 @@
 
 namespace {
 
+/* http_download's: redirects come back in location, the body goes to data */
+struct Download {
+    const std::function<bool(const char *, size_t)> &data;
+    const std::function<bool(void)> &stop;
+};
+
 std::atomic<int> s_in_flight{ 0 };
 const int TIMEOUT_MS = 30000;
 
@@ -39,7 +45,7 @@ std::string win_error(const char *what)
     return b;
 }
 
-HttpResult request(const std::string &url, const std::string &post, const std::string &ctype, const std::string &ua)
+HttpResult request(const std::string &url, const std::string &post, const std::string &ctype, const std::string &ua, const Download *dl = nullptr)
 {
     HttpResult r;
     std::wstring wurl = widen(url);
@@ -66,6 +72,8 @@ HttpResult request(const std::string &url, const std::string &post, const std::s
                         : nullptr;
     if (!req) r.error = win_error(con ? "WinHttpOpenRequest" : "WinHttpConnect");
     else {
+        DWORD never = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        if (dl) WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &never, sizeof never);
         std::wstring hdr = post.empty() ? std::wstring() : L"Content-Type: " + widen(ctype) + L"\r\n";
         BOOL ok = WinHttpSendRequest(req, hdr.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : hdr.c_str(),
                                      hdr.empty() ? 0 : (DWORD)-1L, post.empty() ? WINHTTP_NO_REQUEST_DATA : (LPVOID)post.data(),
@@ -77,7 +85,22 @@ HttpResult request(const std::string &url, const std::string &post, const std::s
             WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                                 &status, &len, WINHTTP_NO_HEADER_INDEX);
             r.status = (int)status;
-            for (;;) {
+            if (dl && status >= 300 && status < 400) {
+                wchar_t to[4096] = {};
+                DWORD bytes = sizeof to - sizeof to[0];
+                if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, to, &bytes, WINHTTP_NO_HEADER_INDEX))
+                    for (const wchar_t *c = to; *c; c++) r.location += *c > 0x20 && *c < 0x7F ? (char)*c : '?';
+            }
+            std::string piece;
+            while (dl && status == 200) {
+                DWORD avail = 0, got = 0;
+                if (!WinHttpQueryDataAvailable(req, &avail)) { r.error = win_error("the download"); break; }
+                if (!avail) break;
+                piece.resize(avail);
+                if (!WinHttpReadData(req, &piece[0], avail, &got)) { r.error = win_error("the download"); break; }
+                if (dl->stop() || !dl->data(piece.data(), got)) { r.error = "stopped"; break; }
+            }
+            while (!dl) {
                 DWORD avail = 0, got = 0;
                 if (!WinHttpQueryDataAvailable(req, &avail) || !avail) break;
                 size_t at = r.body.size();
@@ -103,7 +126,9 @@ struct curl_slist;
 enum {
     O_WRITEDATA = 10001, O_URL = 10002, O_POSTFIELDS = 10015, O_USERAGENT = 10018, O_HTTPHEADER = 10023,
     O_WRITEFUNCTION = 20011, O_TIMEOUT = 13, O_FOLLOWLOCATION = 52, O_POSTFIELDSIZE = 60, O_CONNECTTIMEOUT = 78,
-    O_NOSIGNAL = 99, I_RESPONSE_CODE = 0x200002, GLOBAL_DEFAULT = 3
+    O_NOSIGNAL = 99, I_RESPONSE_CODE = 0x200002, GLOBAL_DEFAULT = 3,
+    O_LOW_SPEED_LIMIT = 19, O_LOW_SPEED_TIME = 20, O_NOPROGRESS = 43, O_XFERINFODATA = 10057, O_XFERINFOFUNCTION = 20219,
+    I_REDIRECT_URL = 0x10001F
 };
 struct Curl {
     void *lib = nullptr;
@@ -150,7 +175,22 @@ size_t on_data(char *p, size_t size, size_t n, void *body)
     return size * n;
 }
 
-HttpResult request(const std::string &url, const std::string &post, const std::string &ctype, const std::string &ua)
+struct Sink {
+    const Download *dl;
+    CURL *c;
+};
+
+size_t on_piece(char *p, size_t size, size_t n, void *sink)
+{
+    const Sink &s = *(const Sink *)sink;
+    long status = 0;
+    s_curl.getinfo(s.c, I_RESPONSE_CODE, &status);
+    return status != 200 || s.dl->data(p, size * n) ? size * n : 0;
+}
+
+int on_progress(void *sink, long long, long long, long long, long long) { return ((const Sink *)sink)->dl->stop() ? 1 : 0; }
+
+HttpResult request(const std::string &url, const std::string &post, const std::string &ctype, const std::string &ua, const Download *dl = nullptr)
 {
     HttpResult r;
     if (!load_curl()) { r.error = s_curl.why; return r; }
@@ -165,6 +205,18 @@ HttpResult request(const std::string &url, const std::string &post, const std::s
     s_curl.setopt(c, O_CONNECTTIMEOUT, 15L);
     s_curl.setopt(c, O_WRITEFUNCTION, &on_data);
     s_curl.setopt(c, O_WRITEDATA, &r.body);
+    Sink sink{ dl, c };
+    if (dl) {
+        s_curl.setopt(c, O_FOLLOWLOCATION, 0L);
+        s_curl.setopt(c, O_TIMEOUT, 0L);
+        s_curl.setopt(c, O_LOW_SPEED_LIMIT, 1L);
+        s_curl.setopt(c, O_LOW_SPEED_TIME, (long)(TIMEOUT_MS / 1000));
+        s_curl.setopt(c, O_WRITEFUNCTION, &on_piece);
+        s_curl.setopt(c, O_WRITEDATA, &sink);
+        s_curl.setopt(c, O_NOPROGRESS, 0L);
+        s_curl.setopt(c, O_XFERINFOFUNCTION, &on_progress);
+        s_curl.setopt(c, O_XFERINFODATA, &sink);
+    }
     if (!post.empty()) {
         std::string h = "Content-Type: " + ctype;
         hdr = s_curl.slist_append(nullptr, h.c_str());
@@ -178,6 +230,8 @@ HttpResult request(const std::string &url, const std::string &post, const std::s
         long status = 0;
         s_curl.getinfo(c, I_RESPONSE_CODE, &status);
         r.status = (int)status;
+        const char *to = nullptr;
+        if (dl && status >= 300 && status < 400 && !s_curl.getinfo(c, I_REDIRECT_URL, &to) && to) r.location = to;
     }
     if (hdr) s_curl.slist_free_all(hdr);
     s_curl.cleanup(c);
@@ -201,6 +255,23 @@ HttpResult http_request(const std::string &url, const std::string &post_data, co
                         const std::string &user_agent)
 {
     return request(url, post_data, content_type, user_agent);
+}
+
+HttpResult http_download(const std::string &url, const std::string &user_agent, const std::function<bool(const std::string &)> &allow,
+                         const std::function<bool(const char *, size_t)> &data, const std::function<bool(void)> &stop)
+{
+    HttpResult r;
+    std::string at = url;
+    for (int hops = 0; hops < 6; hops++) {
+        r = HttpResult();
+        if (!allow(at)) { r.error = "an address this program doesn't download from: " + at.substr(0, at.find('?')); return r; }
+        const Download dl{ data, stop };
+        r = request(at, "", "", user_agent, &dl);
+        if (!r.error.empty() || r.status < 300 || r.status >= 400) return r;
+        at = r.location;
+    }
+    r.error = "too many redirects";
+    return r;
 }
 
 void http_request_async(const std::string &url, const std::string &post_data, const std::string &content_type,

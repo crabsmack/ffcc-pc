@@ -206,6 +206,108 @@ bool PortMogCountsHit(CGPartyObj* member)
 }
 
 namespace {
+constexpr int kSteps = 256;          // the player's last steps, kStep units apart
+constexpr float kStep = 8.0f;
+constexpr float kReach = 20.0f;      // Mog has reached a step (a catwalk is about 35 wide)
+constexpr float kReachY = 20.0f;     // not on the floor above or below it
+constexpr float kJoin = 45.0f;       // less than a catwalk's gap
+constexpr float kJump = 60.0f;       // placed elsewhere, not walked
+constexpr float kFar = 90.0f;        // the original's own "Wait for me, kupo!" (ghostPartyMog)
+constexpr int kNoWay = 30;           // frames he pushes without getting further along the player's way
+Vec g_steps[kSteps];
+long long g_step_n = 0;      // steps made so far; step i is g_steps[i % kSteps]
+long long g_step_at = -1;    // the newest step Mog has reached (-1: none)
+bool g_step_follow = false;
+int g_step_wait = 0;         // frames he has pushed and reached no newer step
+int g_step_rest = 0;         // frames left to the original's own rule, after the steps didn't help
+long long g_step_row = -1;
+Vec g_step_mog;
+
+void steps_clear()
+{
+    g_step_n = 0;
+    g_step_at = -1;
+    g_step_follow = false;
+    g_step_wait = 0;
+    g_step_rest = 0;
+}
+
+float flat(const Vec& a, const Vec& b)
+{
+    const float x = a.x - b.x, z = a.z - b.z;
+    return sqrtf(x * x + z * z);
+}
+}  // namespace
+
+void PortMogPath(CGPartyObj* mog, Vec* dir, float* dist)
+{
+    if (!port_mog_path_option() || Game.m_gameWork.m_menuStageMode == 0 || ffcc::net::active()) {
+        return;
+    }
+    const Vec me = mog->m_worldPosition;
+    const Vec to = PortMogLeader()->m_worldPosition;
+    const long long row = port_trace_row();
+    if (row > g_step_row + 30 || row < g_step_row || flat(me, g_step_mog) > kJump ||
+        (g_step_n > 0 && flat(to, g_steps[(g_step_n - 1) % kSteps]) > kJump)) {
+        steps_clear();
+    }
+    g_step_row = row;
+    g_step_mog = me;
+    if (g_step_n == 0 || flat(to, g_steps[(g_step_n - 1) % kSteps]) >= kStep) {
+        g_steps[g_step_n++ % kSteps] = to;
+    }
+    const long long oldest = g_step_n > kSteps ? g_step_n - kSteps : 0;
+    if (g_step_at < oldest) {
+        g_step_at = -1;
+    }
+    const long long before = g_step_at;
+    for (long long i = g_step_n - 1; i > g_step_at && i >= oldest; --i) {
+        const Vec& s = g_steps[i % kSteps];
+        if (flat(me, s) < kReach && fabsf(me.y - s.y) < kReachY) {
+            g_step_at = i;
+            break;
+        }
+    }
+    const bool pushing = CGPartyObj::m_ghostWork.carrySpeed > 0.5f;
+    g_step_wait = pushing && g_step_at == before ? g_step_wait + 1 : 0;
+    if (g_step_rest > 0) {
+        --g_step_rest;
+    }
+    if (g_step_at < 0 || g_step_at >= g_step_n - 2) {
+        g_step_follow = false;   // never on the player's way, or caught up: the original's own rule
+        return;
+    }
+    if (g_step_follow && g_step_wait >= 2 * kNoWay) {
+        g_step_follow = false;   // the steps don't lead him on either (a door that shut behind the player)
+        g_step_rest = 4 * kNoWay;
+        g_step_wait = 0;
+        port_status_count("mog_path", "gave_up", 1);
+    }
+    if (!g_step_follow) {
+        if (g_step_rest > 0 || flat(me, to) < kFar ||
+            (CGPartyObj::m_ghostWork.activeTrailCount != 0 && g_step_wait < kNoWay)) {
+            return;
+        }
+        g_step_follow = true;
+        g_step_wait = 0;
+        port_status_count("mog_path", "followed", 1);
+        float best = kJoin;   // he joins the way where it is nearest, not where he left it
+        for (long long i = g_step_at + 1; i < g_step_n - 2; ++i) {
+            const Vec& s = g_steps[i % kSteps];
+            if (flat(me, s) < best && fabsf(me.y - s.y) < kReachY) {
+                best = flat(me, s);
+                g_step_at = i;
+            }
+        }
+    }
+    const Vec& next = g_steps[(g_step_at + 1) % kSteps];
+    dir->x = next.x - me.x;
+    dir->y = 0.0f;
+    dir->z = next.z - me.z;
+    *dist = flat(me, next) + kStep * static_cast<float>(g_step_n - 2 - g_step_at);
+}
+
+namespace {
 long long g_cmd_log_n = 0;
 void cmd_log(int seat, const char* what)
 {

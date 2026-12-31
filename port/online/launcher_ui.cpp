@@ -59,8 +59,10 @@
 #include "room.h"
 #include "saveimport.h"
 #include "skin.h"
+#include "updater.h"
 
 namespace saveimport = ffcc::saveimport;
+using ffcc::updater::release_newer, ffcc::updater::release_number;
 
 namespace {
 
@@ -327,7 +329,7 @@ std::vector<LocalAddr> local_addresses() {
 // ---- state --------------------------------------------------------------------------------------------
 enum Tab { TAB_PLAY, TAB_ONLINE, TAB_OPTIONS, TAB_GBA, TAB_CONTROLS, TAB_ACHIEVEMENTS, TAB_COUNT };
 enum Press { PRESS_NONE, PRESS_PLAY, PRESS_HOST, PRESS_JOIN, PRESS_START, PRESS_CANCEL, PRESS_QUIT, PRESS_DISC,
-             PRESS_RA_SIGNIN, PRESS_RA_SIGNOUT, PRESS_REPORT, PRESS_LIST, PRESS_LIST_JOIN };
+             PRESS_RA_SIGNIN, PRESS_RA_SIGNOUT, PRESS_REPORT, PRESS_LIST, PRESS_LIST_JOIN, PRESS_UPDATE, PRESS_UPDATE_CANCEL, PRESS_UPDATE_NOW };
 
 // The Achievements page's sign-in: on a thread of its own (a request to RetroAchievements),
 // its answer taken on the UI thread; the password lives only in the page's field and this request
@@ -408,7 +410,7 @@ struct State {
     std::string error;
     Press press = PRESS_NONE;
     std::vector<LocalAddr> addrs;
-    std::string result;               // "start" | "quit" | "disc" (Change...: the front door asks again) | ""
+    std::string result;               // "start" | "quit" | "disc" (Change...: the front door asks again) | "update" (it swaps the files) | ""
     std::vector<std::string> plan;    // the game's flags
     int local_players = 1;            // on this PC (the Play page), as chosen: local_players() has the limit
     bool local_picked = false;        // ... by the player; until then as many as controllers are connected
@@ -422,6 +424,11 @@ struct State {
     std::shared_ptr<News> news;
     bool news_on = true;              // the player's choice, kept (online.ini)
     std::string latest;               // the newest release known, "1.4"
+    std::string friends;              // a newer one a host was on: this version couldn't join it
+    std::shared_ptr<ffcc::updater::Job> update, update_was;   // the update being made ready (updater.h), and one cancelled
+    bool update_held = false;         // it is ready and a lobby is open: the button asks for the restart
+    ffcc::updater::Status update_st;  // as last seen (the button, the JSON report)
+    std::string update_page;          // the download page opened, or its address in a test
     // the online saves (host: 0 its own save, 1 shared village) and the file of the host's save visitors join
     int saves = 0, visit_into = 0;
     // a guest's: plays in the host's save, or brings a character of its own (whether a guest does is its own choice: the
@@ -454,6 +461,12 @@ struct State {
     std::vector<ffcc::gamelist::Game> games;
     std::string list_pick, list_host;       // the game to join: its id, its name
     bool list_joined = false;               // the room being joined came from the list: the reply code goes there too
+    struct Knock {                          // the host's side: who tried to join and couldn't (told until somebody gets in)
+        std::string text;
+        double blocked = 0;                 // when a player who couldn't reach this PC sent their reply code
+        size_t in = 0;
+        int wrong = 0, version = 0;
+    } knock;
     double list_at = -1e9;
     double list_seen = -1e9;                // when a page last showed it
     std::vector<std::string> shown;   // the Options page's options as it last drew them (the JSON report: the check)
@@ -965,6 +978,7 @@ void rooms_close(State& S) {
     if (S.post) S.post->close(), S.post.reset();   // withdraws the game from the open list
     if (S.list) S.list->cancel();
     S.list_joined = false;
+    S.knock = {};
 }
 
 // ---- the open list ------------------------------------------------------------------------------------
@@ -992,6 +1006,21 @@ void list_join(State& S) {
 }
 
 // every frame: the host's post follows its room, a guest's answer opens its room
+// Two home routers that let nothing in: no more tries help, another way round does
+constexpr const char* kNoWay = "Your two connections can't reach each other. Try it the other way round, with the other player hosting, or both use a VPN such as Tailscale.";
+constexpr double kNoWaySays = 15, kNoWayEnds = 60;   // seconds: a join from the list; the host sends toward the player for 60
+
+void knock_pump(State& S, const RoomHostStatus& st) {
+    State::Knock& k = S.knock;
+    const double now = SDL_GetTicks() / 1000.0;
+    if (st.guests.size() > k.in) k.text.clear(), k.blocked = 0;
+    k.in = st.guests.size();
+    if (S.post_st.wrong > k.wrong) k.text = "Somebody tried to join with a wrong password.";
+    if (st.other_version > k.version) k.text = "Somebody on another version tried to join.";
+    k.wrong = S.post_st.wrong, k.version = st.other_version;
+    if (k.blocked && now - k.blocked > kNoWaySays) k.text = std::string("Somebody tried to join. ") + kNoWay, k.blocked = 0;
+}
+
 void list_pump(State& S) {
     namespace gl = ffcc::gamelist;
     if (S.room && !S.relays.empty()) {
@@ -1017,8 +1046,10 @@ void list_pump(State& S) {
                 for (const JoinAddr& a : all)   // from a stranger: internet addresses only, never one on this network
                     if ((joinaddr_kind(a.ip) == JA_INTERNET || (test && a.ip >> 24 == 127)) && a.port >= 1024 && to.size() < 2) to.push_back(a);
                 if (!to.empty()) room_host_punch(S.room, to);
+                if (!S.knock.blocked) S.knock.blocked = SDL_GetTicks() / 1000.0;
             }
         }
+        knock_pump(S, st);
     }
     if (!S.list) return;
     S.games = S.list->games();
@@ -1064,8 +1095,15 @@ bool rooms_pump(State& S) {
         room_join_pump(S.join);
         RoomJoinStatus st;
         room_join_status(S.join, &st);
-        if (st.state == RoomJoinStatus::FAILED) {
-            S.error = st.why;
+        const bool no_way = S.list_joined && st.state == RoomJoinStatus::SEARCHING && st.searching_s > kNoWayEnds;
+        if (st.state == RoomJoinStatus::FAILED || no_way) {
+            S.error = no_way ? kNoWay : st.why;
+            // "The host has another version (theirs: 1.7, yours: 1.6).": a newer one brings the update's button
+            constexpr char kTheirs[] = "(theirs: ";
+            if (const size_t at = S.error.find(kTheirs); at != std::string::npos) {
+                const std::string v = S.error.substr(at + sizeof kTheirs - 1, S.error.find(',', at) - at - (sizeof kTheirs - 1));
+                if (release_number(v) && release_newer(v, room_release())) S.friends = v;
+            }
             rooms_close(S);
             return false;
         }
@@ -1521,7 +1559,6 @@ std::string start_text(const State& S) {
 void list_page(State& S);
 bool news_shown(const State& S);
 void news_get(State& S, ImVec2 size);
-bool release_number(const std::string& name);
 
 // what "Report a problem" did
 void report_result(State& S) {
@@ -2199,6 +2236,7 @@ void host_page(State& S) {
         else
             ImGui::TextColored(st.guests.empty() ? C_DIM : C_TITLE, "%s",
                                st.guests.empty() ? "Waiting for the first player." : "Press Start now to play with the players who are in.");
+        if (!S.knock.text.empty()) wrapped(C_WARN, "%s", S.knock.text.c_str());
         shared_settings(S);
         ImGui::Spacing();
         list_choice(S);
@@ -2297,29 +2335,59 @@ void join_as(State& S) {
 }
 
 // where a version is downloaded: a release's own page by its name ("1.0"), else the list of them
-bool release_number(const std::string& name) {   // "1.2"; a build of ours has a commit's name instead
-    bool number = !name.empty() && name.size() < 16 && name.find('.') != std::string::npos && name.front() != '.' && name.back() != '.';
-    for (char c : name) number &= (c >= '0' && c <= '9') || c == '.';
-    return number;
-}
-
 std::string release_page(const std::string& name) {
     return "https://github.com/" FFCC_PUBLIC_REPO "/releases" + (release_number(name) ? "/tag/v" + name : std::string());
 }
 
 // ---- a newer release: the launcher asks GitHub which is the newest, and says so when it isn't this one ----------
-bool release_newer(const std::string& a, const std::string& b) {   // 1.10 is newer than 1.9
-    const char *p = a.c_str(), *q = b.c_str();
-    while (*p || *q) {
-        char *pe, *qe;
-        const long x = strtol(p, &pe, 10), y = strtol(q, &qe, 10);
-        if (x != y) return x > y;
-        p = *pe == '.' ? pe + 1 : "", q = *qe == '.' ? qe + 1 : "";
-    }
-    return false;
+std::string news_version(const State& S) {   // "" none
+    const std::string mine = room_release(), a = S.news_on ? S.latest : "", b = release_newer(S.friends, a) ? S.friends : a;
+    return release_number(mine) && release_newer(b, mine) ? b : "";
+}
+bool news_shown(const State& S) { return S.update || !news_version(S).empty(); }
+
+bool theirs() {   // RecompLauncher keeps its own installs up to date
+    const char* r = getenv("RECOMPLAUNCHER");
+    return r && *r;
+}
+// The front door swaps the files: without it (it names the user folder's kind), or when it has just put the old version
+// back, there is only the download page
+bool can_update() { return getenv("FFCC_USER_DIR_KIND") && !theirs() && !getenv("FFCC_UPDATE_FAILED"); }
+
+void release_open(State& S, const std::string& name) {   // a scripted launcher opens nothing: its report has the address
+    S.update_page = release_page(name);
+    if (!getenv("FFCC_LAUNCHER_TEST")) SDL_OpenURL(S.update_page.c_str());
 }
 
-bool news_shown(const State& S) { return S.news_on && release_number(room_release()) && !S.latest.empty() && release_newer(S.latest, room_release()); }
+void update_start(State& S) {
+    if (S.update || !can_update()) return;
+    S.error.clear(), S.update_page.clear();
+    S.update_held = false, S.update_st = {};
+    S.update = ffcc::updater::start(room_release(), S.update_was);
+    S.update_was.reset();
+}
+
+void update_cancel(State& S) {
+    if (!S.update) return;
+    ffcc::updater::cancel(S.update);
+    S.update_was = std::move(S.update);   // its thread ends by itself, and takes its files along
+    S.update_st = {ffcc::updater::Status::CANCELLED};
+}
+
+void update_pump(State& S) {
+    using ffcc::updater::Status;
+    if (!S.update) return;
+    S.update_st = ffcc::updater::status(S.update);
+    if (S.update_st.state == Status::READY) {
+        S.update_held = S.room || S.join || S.ra || S.imp.state == "ask" || list_asking(S);
+        if (!S.update_held) S.result = "update";
+    } else if (S.update_st.state == Status::FAILED && ffcc::updater::finished(S.update, 0)) {
+        S.error = S.update_st.why;
+        fprintf(stderr, "[launcher] update: %s (%s)\n", S.update_st.why.c_str(), S.update_st.detail.c_str());
+        if (S.update_st.page) release_open(S, S.update_st.version.empty() ? news_version(S) : S.update_st.version);
+        S.update.reset();
+    }
+}
 
 void news_pump(State& S) {
     if (S.news) {
@@ -2350,12 +2418,23 @@ void news_pump(State& S) {
 }
 
 void news_get(State& S, ImVec2 size) {   // one button; on one line without a size
-    const char* r = getenv("RECOMPLAUNCHER");
-    const bool theirs = r && *r;   // it keeps its own installs up to date
-    const std::string out = "Version " + S.latest + " is out!", then = theirs ? "In RecompLauncher" : "Download";
     const bool two = size.x > 0;
-    if (ffcc::skin::news(two ? out.c_str() : (out + "  " + (theirs ? "Update in RecompLauncher" : "Download")).c_str(), two ? then.c_str() : nullptr, size, !theirs))
-        SDL_OpenURL(release_page(S.latest).c_str());
+    if (S.update) {
+        const std::string how = S.update_held ? "Restart to update" : "Updating  " + std::to_string(S.update_st.percent) + "%";
+        const char* then = S.update_held ? nullptr : "Cancel";
+        if (!two) size = ImVec2(px(230), px(34));   // (as wide at every percentage)
+        if (ffcc::skin::news((two || !then ? how : how + "   " + then).c_str(), two ? then : nullptr, size, true, S.update_held ? -1 : float(S.update_st.percent) / 100))
+            S.press = S.update_held ? PRESS_UPDATE_NOW : PRESS_UPDATE_CANCEL;
+        return;
+    }
+    const std::string v = news_version(S);
+    if (can_update()) {
+        if (ffcc::skin::news(("Update to " + v).c_str(), nullptr, size, true)) S.press = PRESS_UPDATE;
+        return;
+    }
+    const std::string out = "Version " + v + " is out!", then = theirs() ? "In RecompLauncher" : "Download";
+    if (ffcc::skin::news(two ? out.c_str() : (out + "  " + (theirs() ? "Update in RecompLauncher" : "Download")).c_str(), two ? then.c_str() : nullptr, size, !theirs()))
+        release_open(S, v);
 }
 
 // the sheet's lowest line: this version on the Play page (which has the newer one under Start game), a newer one on the others
@@ -2398,7 +2477,7 @@ void list_page(State& S) {
     // the page asks for it as it opens; from then on the relays send every change and a lost link is opened again
     if (!S.list && S.press == PRESS_NONE) S.press = PRESS_LIST;
     const auto links = S.list ? S.list->links() : ffcc::gamelist::Links{};
-    const std::string mine = room_version();
+    const std::string mine = room_version(), mine_release = room_release();
     if (list_asking(S)) {
         ImGui::Text("Asking %s", S.list_host.c_str());
         dots();
@@ -2501,6 +2580,11 @@ void list_page(State& S) {
         if (can && ffcc::skin::button("Join!", ImVec2(0, 0), true)) S.list_pick = g.id, S.press = PRESS_LIST_JOIN;
         if (can && ImGui::IsItemHovered()) ImGui::SetTooltip("The host learns your internet address.");
         ImGui::EndDisabled();
+        if (!same && can_update() && release_number(mine_release) && release_number(g.release) && release_newer(g.release, mine_release)) {
+            ImGui::BeginDisabled(busy || S.update);
+            if (ffcc::skin::button("Update", ImVec2(0, 0), true)) S.press = PRESS_UPDATE;
+            ImGui::EndDisabled();
+        }
         ImGui::PopID();
     }
     ImGui::EndTable();
@@ -2563,12 +2647,17 @@ void join_page(State& S) {
     if (st.state == RoomJoinStatus::SEARCHING) {
         ImGui::Text("Looking for the host (%.0f s)", st.searching_s);
         dots();
+        if (S.list_joined) {   // the list has passed the reply code on already
+            if (st.searching_s > kNoWaySays) wrapped(C_WARN, "%s", kNoWay);
+            return;
+        }
         if (st.searching_s > 5) {
             ImGui::Spacing();
             mark_line(0, "Not found yet. If the host's PC can't be reached, send the host your reply code: their launcher then "
                          "sends toward you, which gets through many home routers.");
             code_text(st.reply_code);
             if (ffcc::skin::button("Copy")) SDL_SetClipboardText(st.reply_code.c_str());
+            if (st.searching_s > kNoWayEnds) wrapped(C_WARN, "%s", kNoWay);
         }
         if (!st.stun_ep.empty()) ImGui::TextColored(C_DIM, "A STUN server sees this PC at %s.", st.stun_ep.c_str());
         if (st.punched) mark_line(1, "The host's packets reached this PC: trying the address they came from.");
@@ -2781,12 +2870,16 @@ bool condition(State& S, const std::string& what) {
     if (what == "seated") return S.join && (js.state == RoomJoinStatus::SEATED || js.state == RoomJoinStatus::GO);
     if (what == "searching") return S.join && js.state == RoomJoinStatus::SEARCHING && js.searching_s > 1;
     if (what == "punched") return S.join && js.punched;
+    if (what == "knock") return !S.knock.text.empty();
     if (what == "listed") return S.post && S.post_st.posted > 0;   // a relay took the host's post
     if (what.compare(0, 5, "games") == 0) return S.list && (int)S.games.size() >= atoi(what.c_str() + 5);
     if (what == "joinable")   // a game of this version is shown
         return S.list && std::any_of(S.games.begin(), S.games.end(), [](const auto& g) { return g.version == room_version() && !g.playing; });
     if (what == "preview") return ffcc::gbapreview::state() == ffcc::gbapreview::State::Ready || ffcc::gbapreview::state() == ffcc::gbapreview::State::Failed;
     if (what == "error") return !S.error.empty();
+    if (what == "news") return news_shown(S);
+    if (what == "update-held") return S.update_held;
+    if (what.compare(0, 7, "updated") == 0) return S.update_st.percent >= atoi(what.c_str() + 7);
     if (what == "go") return !S.result.empty();
     if (what == "ra-done") return !S.ra && S.ra_ok >= 0;   // a sign-in answered
     if (what.compare(0, 5, "file:") == 0) {   // another launcher's file (its report at its exit) exists
@@ -2905,7 +2998,8 @@ void script_step(Script& sc, State& S, SDL_Renderer* r) {
     } else if (w[0] == "press") {
         S.press = a1 == "play" ? PRESS_PLAY : a1 == "host" ? PRESS_HOST : a1 == "join" ? PRESS_JOIN : a1 == "start" ? PRESS_START
                   : a1 == "cancel" ? PRESS_CANCEL : a1 == "disc" ? PRESS_DISC : a1 == "ra-signin" ? PRESS_RA_SIGNIN
-                  : a1 == "ra-signout" ? PRESS_RA_SIGNOUT : a1 == "report" ? PRESS_REPORT : a1 == "list" ? PRESS_LIST : PRESS_QUIT;
+                  : a1 == "ra-signout" ? PRESS_RA_SIGNOUT : a1 == "report" ? PRESS_REPORT : a1 == "list" ? PRESS_LIST
+                  : a1 == "update" ? PRESS_UPDATE : a1 == "update-cancel" ? PRESS_UPDATE_CANCEL : a1 == "update-now" ? PRESS_UPDATE_NOW : PRESS_QUIT;
     } else if (w[0] == "wait") {
         const double secs = a2.empty() ? 60 : atof(a2.c_str());
         if (a1 == "sleep") sc.wait_until = now + (a2.empty() ? 1 : secs);
@@ -2999,7 +3093,7 @@ std::string report(State& S, long long frames, const RoomHostStatus* hs, const R
         }
         o += ", \"list\": {\"relays\": " + std::to_string(S.relays.size()) + ", \"show\": " + (S.list_show ? "true" : "false") + ", \"name\": " +
              jstr(S.list_name) + ", \"posted\": " + std::to_string(S.post_st.posted) + ", \"asked\": " + std::to_string(S.post_st.asked) +
-             ", \"answered\": " + std::to_string(S.post_st.answered) + ", \"why\": " + jstr(S.post_st.links.why) + ", \"joined\": " +
+             ", \"answered\": " + std::to_string(S.post_st.answered) + ", \"why\": " + jstr(S.post_st.links.why) + ", \"knock\": " + jstr(S.knock.text) + ", \"joined\": " +
              (S.list_joined ? "true" : "false") + ", \"games\": [" + games + "], \"picked\": " + picked + "}";
     }
     o += std::string(", \"online_card\": ") + (S.online_card ? "\"separate\"" : "\"shared\"");   //
@@ -3018,6 +3112,13 @@ std::string report(State& S, long long frames, const RoomHostStatus* hs, const R
          ", \"message\": " + jstr(S.ra_msg) + "}";
     o += ", \"here\": {\"players\": " + std::to_string(local_players(S)) + ", \"picked\": " + (S.local_picked ? "true" : "false") + ", \"pads\": " + std::to_string(S.pads) + "}";
     o += ", \"news\": {\"on\": " + std::string(S.news_on ? "true" : "false") + ", \"latest\": " + jstr(S.latest) + ", \"shown\": " + (news_shown(S) ? "true" : "false") + "}";
+    {
+        static const char* const kStates[] = {"working", "ready", "failed", "cancelled"};
+        const auto& u = S.update_st;
+        const bool any = S.update || S.update_was || !u.why.empty();
+        o += ", \"update\": {\"state\": " + jstr(any ? kStates[u.state] : "") + ", \"percent\": " + std::to_string(u.percent) + ", \"version\": " + jstr(u.version) +
+             ", \"why\": " + jstr(u.why) + ", \"detail\": " + jstr(u.detail) + ", \"page\": " + jstr(S.update_page) + "}, \"release\": " + jstr(room_release());
+    }
     o += ", \"controls\": " + ffcc::controls_page::report();
     o += std::string(", \"gba_preview\": {\"real\": ") + (S.gba_real ? "true" : "false") + ", \"why\": " + jstr(ffcc::gbapreview::why()) + ", \"rect\": [";
     for (int i = 0; i < 4; ++i) o += (i ? ", " : "") + std::to_string((int)S.gba_rect[i]);
@@ -3057,6 +3158,8 @@ int run_launcher(int argc, char** argv) {
     S.local_picked = S.local_players > 1 || ini_get("local_picked", "0") == "1";   // (1.2 wrote a 1 nobody had picked)
     S.news_on = ini_get("news", "1") != "0";
     if (const std::string v = ini_get("latest", ""); release_number(v)) S.latest = v;
+    if (const char* v = getenv("FFCC_UPDATE_FAILED"); v && *v)   // the front door put the old version back
+        S.error = std::string("The update to ") + v + " didn't work. This is still " + room_release() + ".";
     // an online.ini from before keeps "netmode=lockstep": never read (the host's sessions are rollback)
     S.delay = atoi(ini_get("delay", "-1").c_str());
     S.router = ini_get("router", "1") != "0";
@@ -3156,6 +3259,7 @@ int run_launcher(int argc, char** argv) {
     fprintf(stderr, "[launcher] version %s, %zu local addresses, renderer %s\n", room_version().c_str(), S.addrs.size(),
             ren ? SDL_GetRendererName(ren) : "none");
     long long frames = 0;
+    bool kept = false;   // the front door knows that this window has opened
     RoomHostStatus last_hs{};
     RoomJoinStatus last_js{};
     bool had_host = false, had_join = false;
@@ -3178,6 +3282,7 @@ int run_launcher(int argc, char** argv) {
         if (S.result.empty()) list_pump(S);
         S.pads = ffcc::controls_page::connected();
         news_pump(S);
+        if (S.result.empty()) update_pump(S);
         ra_signin_take(S);
         if (S.room) room_host_status(S.room, &last_hs), had_host = true;
         if (S.join) room_join_status(S.join, &last_js), had_join = true;
@@ -3220,6 +3325,15 @@ int run_launcher(int argc, char** argv) {
         case PRESS_REPORT:
             report_problem(S);
             break;
+        case PRESS_UPDATE:
+            update_start(S);
+            break;
+        case PRESS_UPDATE_CANCEL:
+            update_cancel(S);
+            break;
+        case PRESS_UPDATE_NOW:
+            if (S.update && S.update_st.state == ffcc::updater::Status::READY) S.result = "update";
+            break;
         default:
             break;
         }
@@ -3238,8 +3352,10 @@ int run_launcher(int argc, char** argv) {
         } else {
             SDL_Delay(16);
         }
-        ++frames;
+        if (++frames >= 3 && !kept) kept = ffcc::updater::came_up();
     }
+    for (int i = 0; !kept && !(kept = ffcc::updater::came_up()) && i < 40; ++i) SDL_Delay(50);   // (or closed at once: it had opened)
+    if (S.result != "update") update_cancel(S);
     // remember the settings, write the plan
     g_set.erase("mode");
     g_set["news"] = S.news_on ? "1" : "0";
@@ -3283,6 +3399,11 @@ int run_launcher(int argc, char** argv) {
     SDL_Quit();
     if (S.list) S.list->close();
     ffcc::gamelist::flush(700);   // the window is gone: the game's post leaves the list
+    if (S.update_was && !ffcc::updater::finished(S.update_was, 1500)) {   // a download that hangs: not waited for
+        fflush(nullptr);
+        std::_Exit(sc.timed_out ? 31 : 0);
+    }
+    S.update.reset();   // lets go of the staged files: the front door is next
     return sc.timed_out ? 31 : 0;
 }
 

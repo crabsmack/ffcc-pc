@@ -4254,6 +4254,9 @@ void CGPartyObj::gpmMove()
 	Vec pathVec;
 	float pathDist;
 	gpmCalcDist(&pathVec, pathDist);
+#if TARGET_PC
+	PortMogPath(this, &pathVec, &pathDist);
+#endif /* TARGET_PC */
 
 	Vec toChalice;
 	toChalice = m_targetDelta;

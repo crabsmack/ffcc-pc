@@ -598,6 +598,7 @@ void room_host_pump(RoomHost* h) {
         if (w[2] != room_version()) {
             send_to(h->s, from, MAGIC "VER " + n + " " + room_version() + " " + room_release());
             if (!g) say("refused %s: another version (%s)", joinaddr_text(from), w[2]);
+            h->st.other_version++;
             h->st.refused++;
             continue;
         }
@@ -640,7 +641,7 @@ void room_host_pump(RoomHost* h) {
             send_to(h->s, from, go_line(h, nonce, seat));
     }
     host_seats(h);
-    if (!h->st.punching.empty() && now < h->punch_until && now - h->last_punch >= 0.25) {
+    if (!h->st.punching.empty() && !env("FFCC_ROOM_NO_PUNCH") && now < h->punch_until && now - h->last_punch >= 0.25) {
         h->last_punch = now;
         for (const JoinAddr& a : h->st.punching) send_to(h->s, a, MAGIC "PUNCH " + std::to_string(h->nonce));
     }

@@ -86,6 +86,7 @@ The launcher's Controls page changes the buttons and keys.
 - **5-8 players**, on one PC or online. Optionally, monsters' health keeps rising with the party past four players, and
   the chalice's circle and the camera's view widen to fit everyone. **Not yet online tested!**
 - **Mog in multiplayer:** he joins a party of 2-4, carries the chalice when asked, and casts spells.
+- **Mog finding his way:** in single player, when he falls far behind he walks the way you went.
 - **Split camera:** online, in towns, your picture follows your own character.
 - **Walking apart in towns:** players no longer have to stay on one screen together.
 - **Talking at the same time:** several players can talk to the same merchant, smith or simple town character at once.

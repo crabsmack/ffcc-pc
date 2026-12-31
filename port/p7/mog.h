@@ -39,6 +39,8 @@ int port_mog_option(void);
 int port_mog_observing(void);
 // 1 with mog_spell_counters=all (Mog's spell counters rise on every player's hits; default: the leader's).
 int port_mog_counters_all(void);
+// 1 with mog_path=remembered (PortMogPath, mog_game.h).
+int port_mog_path_option(void);
 // port_gba_set_keys: seat `chan`'s key word as applied (bits 14-15: the Mog bits). Ignored with the
 // option off.
 void port_mog_keys(int chan, unsigned short keys);

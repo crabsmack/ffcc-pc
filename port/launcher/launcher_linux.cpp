@@ -34,7 +34,9 @@
 // (waiting for the others, connected, why it stopped) show in this terminal; the game's whole output
 // still goes to its log (read through a pipe here).
 // Exit codes: the game's, else 3 refused disc, 21 no disc, 22 refill failed, 23 CPU lacks FMA3,
-// 24 the game didn't start, 25 no writable user dir or package.
+// 24 the game didn't start, 25 no writable user dir or package, 26 an update is being installed, or couldn't be.
+// The launcher's "Update to 1.7" (plan "update"): swap.h moves the files the window downloaded and checked, and this program
+// starts the new version's; <package>/ffcc-update holds them meanwhile.
 //
 // The system's C library only (dynamically: glibc 2.39 or later, as bin/ffcc), no C++ runtime; the
 // SHA-1 is port/compat/linux/sha1.h (bin/ffcc's own), the SHA-256 below. Built by
@@ -43,6 +45,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -64,7 +67,7 @@
 
 namespace {
 
-enum Exit { kOk = 0, kRefused = 3, kNoDisc = 21, kRefill = 22, kCpu = 23, kStart = 24, kWrite = 25 };
+enum Exit { kOk = 0, kRefused = 3, kNoDisc = 21, kRefill = 22, kCpu = 23, kStart = 24, kWrite = 25, kUpdating = 26 };
 constexpr const char* kTitle = "Final Fantasy Crystal Chronicles (ffcc-pc)";
 constexpr int kPath = PATH_MAX * 2;
 
@@ -78,6 +81,7 @@ struct Str {
         return *this;
     }
     Str& add(const Str& t) { return add(t.s); }
+    Str& add_rel(const char* rel) { return add(rel); }   // a package path
     Str& num(unsigned long long v) {
         char b[24];
         std::snprintf(b, sizeof b, "%llu", v);
@@ -128,8 +132,8 @@ bool on_path(const char* prog, Str& out) {
 }
 
 // The dialog program: "zenity", "kdialog" or nullptr (headless, no display, none installed).
-const char* dialog_tool(Str& exe) {
-    if (g_headless || !(std::getenv("DISPLAY") || std::getenv("WAYLAND_DISPLAY"))) return nullptr;
+const char* dialog_tool(Str& exe) {   // (none in a test of the launcher's)
+    if (g_headless || std::getenv("FFCC_LAUNCHER_TEST") || !(std::getenv("DISPLAY") || std::getenv("WAYLAND_DISPLAY"))) return nullptr;
     if (on_path("zenity", exe)) return "zenity";
     if (on_path("kdialog", exe)) return "kdialog";
     return nullptr;
@@ -202,13 +206,27 @@ bool pick_disc(Str& out) {
     return true;
 }
 
+[[noreturn]] void leave(int code) {
+    if (g_log >= 0) close(g_log);
+    std::exit(code);
+}
+
+[[noreturn]] void fail_plain(int code, const char* msg) {
+    Str m;
+    m.add(msg).add(" (exit ").num((unsigned)code).add(")");
+    note(m.s);
+    message(true, msg);
+    leave(code);
+}
+
+void swap_give_up();   // swap.h: a new version that can't go on gives way to the old one
 [[noreturn]] void fail(int code, const char* msg) {
     Str m;
     m.add(msg).add(" (exit ").num((unsigned)code).add(")");
     note(m.s);
     message(true, msg);
-    if (g_log >= 0) close(g_log);
-    std::exit(code);
+    swap_give_up();
+    leave(code);
 }
 
 bool env(const char* name, Str& out) {
@@ -520,6 +538,143 @@ bool u64(const char* s, unsigned long long& v) {
     return true;
 }
 
+// --- an update's swap (swap.h, shared with launcher.cpp) ------------------------------------------------
+constexpr const char *kSep = "/", *kFrontDoor = "ffcc-pc", *kKept = nullptr;   // (a running program's file can be replaced)
+int g_swap_lock = -1;
+char** g_argv = nullptr;
+
+bool seq(const char* a, const char* b) { return !std::strcmp(a, b); }
+void* alloc(size_t n) { return std::malloc(n ? n : 1); }
+void release(void* p) { std::free(p); }
+void env_set(const char* k, const char* v) { setenv(k, v, 1); }
+void env_drop(const char* k) { unsetenv(k); }
+void nap() { usleep(100000); }
+
+enum TreeHow { kLook, kFolders, kAll };
+int g_patience;   // tenths of a second left for files something holds (swap.h fills it)
+
+bool gone() { return errno == ENOENT || errno == ENOTDIR; }
+bool fs_exists(const char* p) {
+    struct stat st;
+    return lstat(p, &st) == 0 || !gone();
+}
+bool held(int& i) {   // the last call failed, and may not in a moment
+    if ((errno != EBUSY && errno != ETXTBSY && errno != EACCES && errno != EPERM) || g_patience <= 0 || ++i > 20) return false;
+    --g_patience;
+    nap();
+    return true;
+}
+long long fs_size(const char* p) {
+    struct stat st;
+    return lstat(p, &st) == 0 && S_ISREG(st.st_mode) ? (long long)st.st_size : -1;
+}
+void sync_dir(const char* p) {   // the folder p is in: its names reach the disk
+    Str d;
+    d.add(p);
+    if (char* s = std::strrchr(d.s, '/')) *s = 0;
+    const int fd = open(d.s, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) fsync(fd), close(fd);
+}
+bool fs_move(const char* from, const char* to) {
+    int i = 0;
+    do {
+        if (fs_exists(to)) return false;
+        if (rename(from, to) == 0) return true;
+    } while (held(i));
+    return false;
+}
+void fs_dirs(const char* p) {
+    Str d;
+    d.add(p);
+    if (char* s = std::strrchr(d.s, '/')) *s = 0;
+    mkdirs(d.s);
+}
+bool fs_drop_dir(const char* p) { return rmdir(p) == 0; }
+bool fs_delete(const char* p) {
+    int i = 0;
+    do if (unlink(p) == 0 || gone()) return true;
+    while (held(i));
+    return false;
+}
+bool fs_put(const char* p, const char* text) {
+    Str t;
+    t.add(p).add(".new");
+    const int fd = open(t.s, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    const bool ok = write(fd, text, std::strlen(text)) == (ssize_t)std::strlen(text) && fsync(fd) == 0;
+    sync();   // the moves before it, too
+    if (close(fd) != 0 || !ok) return false;
+    int i = 0;
+    do if (rename(t.s, p) == 0) return sync_dir(p), true;
+    while (held(i));
+    return false;
+}
+bool fs_tree(const char* dir, TreeHow how) {
+    DIR* d = opendir(dir);
+    bool found = !d && !gone();
+    while (dirent* e = d ? readdir(d) : nullptr) {
+        if (seq(e->d_name, ".") || seq(e->d_name, "..")) continue;
+        Str p;
+        p.add(dir).add("/").add(e->d_name);
+        struct stat st;
+        if (lstat(p.s, &st) == 0 && S_ISDIR(st.st_mode)) found = fs_tree(p.s, how) || found;
+        else if (how != kAll) found = true;
+        else fs_delete(p.s);
+    }
+    if (d) closedir(d);
+    if (how != kLook) rmdir(dir);
+    return found;
+}
+Str swap_path(const char* part, const char* rel);
+bool swap_lock() {
+    if (g_swap_lock >= 0) return true;
+    const int fd = open(swap_path("lock", nullptr).s, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    struct stat a, b;   // (the file of that name, not one deleted meanwhile)
+    if (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0 && fstat(fd, &a) == 0 && stat(swap_path("lock", nullptr).s, &b) == 0 && a.st_ino == b.st_ino) g_swap_lock = fd;
+    else if (fd >= 0) close(fd);
+    return g_swap_lock >= 0;
+}
+void swap_unlock(bool drop) {
+    if (drop && g_swap_lock >= 0) unlink(swap_path("lock", nullptr).s);
+    if (g_swap_lock >= 0) close(g_swap_lock);
+    g_swap_lock = -1;
+}
+
+#include "swap.h"
+
+bool swap_front_in() {
+    const Str at = swap_home(kFrontDoor), kept = swap_path("old", kFrontDoor), copy = swap_path("front.new");
+    fs_dirs(kept.s);
+    if (link(at.s, kept.s) != 0) {   // a file system without links: a copy, whole before it has the name
+        unsigned long long n = 0;
+        char* b = slurp(at.s, n);
+        const bool ok = b && spit(copy.s, b, (size_t)n, 0755);
+        std::free(b);
+        sync();
+        if (!ok || !swap_move(copy, kept)) return false;
+    }
+    return rename(swap_path("new", kFrontDoor).s, at.s) == 0;
+}
+bool same_bytes(const char* a, const char* b) {
+    unsigned long long n = 0, m = 0;
+    char *x = slurp(a, n), *y = slurp(b, m);
+    const bool same = x && y && n == m && !std::memcmp(x, y, (size_t)n);
+    release(x), release(y);
+    return same;
+}
+bool swap_front_back() {
+    const Str at = swap_home(kFrontDoor), kept = swap_path("old", kFrontDoor);
+    if (!fs_exists(kept.s)) return true;   // never moved
+    if (fs_exists(at.s) && !same_bytes(at.s, kept.s) && !swap_front_is_new() && !swap_aside(at, kFrontDoor)) return false;
+    return rename(kept.s, at.s) == 0 && fs_delete(kept.s);   // (two names of one file: rename does nothing)
+}
+
+[[noreturn]] void swap_restart() {
+    const Str exe = swap_home(kFrontDoor);
+    execv(exe.s, g_argv);
+    fail_plain(kStart, "The game didn't start: open ffcc-pc again.");
+}
+
 bool read_at(int fd, unsigned long long off, void* dst, size_t n) {
     char* p = (char*)dst;
     while (n) {
@@ -689,7 +844,7 @@ void tee(int from, int log_fd) {
 // the "[netplay]" lines in this terminal as with typed flags). Returns kUiQuit when the player quit, kUiDisc for
 // the Play page's Change... (plan "disc": the picker again), else kUiStart; a window that
 // wrote no plan (it didn't start: no display, exit N) is noted, and the game starts alone (kUiAlone).
-enum UiResult { kUiQuit, kUiStart, kUiDisc, kUiAlone };   // kUiAlone: it wrote no plan
+enum UiResult { kUiQuit, kUiStart, kUiDisc, kUiAlone, kUiUpdate };   // kUiAlone: it wrote no plan; kUiUpdate: swap.h
 int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
     Str exe, plan, out;
     exe.add(pkg).add("/bin/ffcc");
@@ -723,11 +878,13 @@ int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
         sigaction(SIGTERM, &sa, nullptr);
         sigaction(SIGHUP, &sa, nullptr);
         int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-        }
+        for (pid_t w; (w = waitpid(pid, &st, g_swap.pending ? WNOHANG : 0)) == 0 || (w < 0 && errno == EINTR);)
+            if (w == 0) nap(), swap_settle();
         g_child = 0;
         code = WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1;
     }
+    env_drop("FFCC_UPDATE_FAILED");   // said once
+    swap_after_window();
     unsigned long long size = 0;
     char* text = slurp(plan.s, size);
     if (pid <= 0 || !text) {
@@ -744,6 +901,10 @@ int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
         note("the launcher's Change...: the picker");
         std::free(text);
         return kUiDisc;
+    }
+    if (seq(first, "update")) {
+        std::free(text);
+        return kUiUpdate;
     }
     if (std::strcmp(first, "start") != 0) {
         note("the player closed the launcher");
@@ -787,6 +948,41 @@ bool window_again() {
     setenv("FFCC_LAUNCHER_TEST", next.s, 1);
     unsetenv("FFCC_LAUNCHER_BACK");
     return true;
+}
+
+// The new version stays this program's child, so a terminal keeps it
+void swap_new_version() {
+    Str kind, log;
+    if (env("FFCC_USER_DIR", log)) log.add("/logs/launcher.log");
+    if (env("FFCC_USER_DIR_KIND", kind) && !seq(kind.s, "env")) env_drop("FFCC_USER_DIR");
+    env_set("FFCC_UPDATE_CHILD", "1");
+    if (g_log >= 0) close(g_log);   // the new version writes the same one
+    g_log = -1;
+    const Str exe = swap_home(kFrontDoor), up = swap_path("up");
+    const pid_t pid = fork();
+    if (pid == 0) {
+        char* argv[] = {(char*)exe.s, (char*)"--launcher", nullptr};
+        execv(exe.s, argv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        g_child = pid;
+        struct sigaction sa{};
+        sa.sa_handler = forward;
+        sigaction(SIGINT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGHUP, &sa, nullptr);
+        int st = 0;
+        bool opened = false;
+        for (pid_t w; (w = waitpid(pid, &st, opened ? 0 : WNOHANG)) == 0 || (w < 0 && errno == EINTR);) {
+            if (w == 0) nap();
+            if (!opened && fs_exists(up.s)) opened = true, swap_unlock(false);   // the new version tidies up
+        }
+        g_child = 0;
+        if (opened || fs_exists(up.s)) std::exit(WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1);
+    }
+    env_drop("FFCC_UPDATE_CHILD");
+    g_log = open(log.s, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
 }
 
 int start_game(const Str& pkg, const Str& user, const Str& disc) {
@@ -956,6 +1152,7 @@ int run(int argc, char** argv) {
             note(f.add("the package's folder ").add(pkg).add(" isn't writable: your saves, settings and logs are in ").add(user).s);
         }
     }
+    swap_start(pkg);   // an update cut short, or just installed
     // 1. the CPU
     if (!cpu_fma3())
         fail(kCpu, "This CPU lacks FMA3 (or the OS doesn't enable AVX): the game needs an Intel Haswell / AMD Piledriver or later");
@@ -1008,6 +1205,12 @@ int run(int argc, char** argv) {
         for (;;) {
             r = run_launcher_ui(pkg, user, disc);
             if (r == kUiQuit) return kOk;
+            if (r == kUiUpdate) {
+                window_again();   // (a test's next script, the new version's)
+                swap_run();
+                if (g_told_to_stop) return kOk;
+                continue;
+            }
             if (r != kUiDisc) break;
             // kUiDisc: the picker; a refused or cancelled choice keeps the disc it had
             Str d, w;
@@ -1038,6 +1241,7 @@ int run(int argc, char** argv) {
 }   // namespace
 
 int main(int argc, char** argv) {
+    g_argv = argv;
     const int code = run(argc, argv);
     if (g_log >= 0) close(g_log);
     return code;

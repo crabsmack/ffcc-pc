@@ -54,6 +54,7 @@ struct HostStatus {
     Links links;
     int posted = 0;     // relays that took the last post
     int asked = 0, answered = 0;
+    int wrong = 0;      // asked with a wrong password
 };
 class Host {
 public:

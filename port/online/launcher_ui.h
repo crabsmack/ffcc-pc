@@ -30,8 +30,11 @@
 // a damaged one refused with the reason); a save already there is replaced only after the window asks (Replace /
 // Keep mine), and kept beside it as 01-GCCE-FFCC.gci.<local time>.bak.
 //
-// The plan file: line 1 "start", "quit" or "disc" (the Play page's Change...: the front door shows its disc window
-// again, then this window), then the game's flags, one per line (none: alone): the online
+// "Update to 1.7": updater.h makes the newer release ready beside the package, the front door swaps the files
+// (port/launcher/swap.h) and starts the new version. Without a front door, or in RecompLauncher, the button is as before it.
+//
+// The plan file: line 1 "start", "quit", "update" (the files are ready) or "disc" (the Play page's Change...: the front door
+// shows its disc window again, then this window), then the game's flags, one per line (none: alone): the online
 // flags, `--option NAME=VALUE` for every option not off, `--mods DIR` for a mods folder the player chose.
 // Settings: <FFCC_USER_DIR>/online.ini (the last mode, players, port, code, ...); <FFCC_USER_DIR>/settings.ini
 // `option.NAME=VALUE` (each choice that differs from the default) and `mods=DIR`, its other lines kept.
@@ -48,16 +51,17 @@
 //   option NAME VALUE|default, options-reset, mods DIR, scroll Y (the page's scroll, unscaled pixels),
 //   code-from FILE [SECONDS] (waits for the file, then pastes its first line as the code), code-to FILE (the
 //   host's code), reply-to FILE (a guest's reply code), reply-from FILE [SECONDS] (the host punches toward the
-//   reply code in FILE), press play|host|join|start|cancel|quit|disc|list|report (list: "Show open games" / Refresh; report: the Play page's "Report a problem":
+//   reply code in FILE), press play|host|join|start|cancel|quit|disc|update|update-cancel|update-now|list|report (list: "Show open games" / Refresh; report: the Play page's "Report a problem":
 //   the zip of port/online/logbundle.h, its folder and a new GitHub issue; scripted, nothing is opened; the report's
 //   "bundle": {"made", "ok", "path", "error", "bytes", "redacted", "files", "page" (the issue's address)};
 //   FFCC_LOGBUNDLE_DIR the folder, FFCC_LOGBUNDLE_NOREDACT=1 the control),
 //   import PATH (the rest of the line: the file as the picker would give it), confirm replace|keep (the import's
 //   question: Replace / Keep mine), use-online-card (the Play page's "Use the online card's save..."),
+//   FFCC_UPDATE_URL the release's JSON on a server of the test's (updater.h); a download page is only named in the report,
 //   once FILE CMD... (CMD only the first time: FILE is made then; a window opened again by the front door),
 //   list-join N (the Join button of the list's N-th game; a grey one has none),
-//   wait open|guestsN|seated|go|error|preview|searching|punched|listed|loaded|gamesN|joinable|file:PATH [SECONDS] (listed: a relay
-//   took the host's post; preview: the GBA page has its picture or won't; loaded, gamesN, joinable: the list came, holds N games, holds one of this version; holds the script; file:PATH until
+//   wait open|guestsN|seated|go|error|news|updatedN|update-held|preview|searching|punched|listed|loaded|gamesN|joinable|file:PATH [SECONDS] (listed: a relay
+//   took the host's post; news: a newer release is shown; updatedN: its update is N % ready; update-held: ready, a lobby is open; preview: the GBA page has its picture or won't; loaded, gamesN, joinable: the list came, holds N games, holds one of this version; holds the script; file:PATH until
 //   PATH exists, e.g. another launcher's report; default 60 s, then the run ends "test_timeout"), shot FILE.bmp.
 //   SECONDS 0 (wait, code-from, reply-from): no bound, the test harness's watch bounds the run.
 // FFCC_LAUNCHER_JSON=FILE: at exit, {"result", "plan", "error", "local": [{"ip", "what"}] (this PC's addresses as
@@ -70,6 +74,8 @@
 // 0 none, 1 another save, 2 the same), "legacy_line"}, "join_as": {"bring", "visitor", "stay", "staying",
 // "why", "characters": [{"place", "name", "why"}]}, "list": {"relays", "show", "name", "posted", "asked", "answered", "why",
 // "joined", "games": [{"name", "version", "players", "seats", "saves", "options", "open_for", "joinable"}]}, "online_card" (shared|separate),
+// "news": {"on", "latest", "shown"}, "update": {"state" (""|working|ready|failed|cancelled), "percent", "version", "why", "detail",
+// "page" (the download page opened instead)}, "release" (this version),
 // "gba_preview": {"real" (the GBA page last showed the game's own picture, not its drawing), "why" (not: what was wrong), "rect": [x, y, w, h]}.
 // FFCC_LAUNCHER_PLANT=import_flip (one byte of an imported save changed) and import_nobackup (a replaced save not
 // kept): the planted controls of tools/p8/launcher_tests.py's saves part.

@@ -17,6 +17,7 @@
 #include <thread>
 
 #include "joincode.h"
+#include "json.h"
 #include "relay_crypto.h"
 #include "relays.h"
 #include "websocket.h"
@@ -25,6 +26,7 @@ namespace ffcc::gamelist {
 namespace {
 
 using namespace ffcc::relaycrypto;
+using ffcc::json::Json, ffcc::json::parse;
 
 constexpr int kGameKind = 13772, kSwapKind = 23772;
 constexpr char kTopic[] = "ffcc-pc-game";
@@ -37,141 +39,6 @@ constexpr int kMaxPerMinute = 600;       // events from one relay; over it, that
 
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 long long unix_now() { return (long long)time(nullptr); }
-
-// ---- JSON: strict, bounded in depth and size -------------------------------------------------------------
-struct Json {
-    enum Type { NUL, BOOL, NUM, STR, ARR, OBJ } type = NUL;
-    bool b = false;
-    long long n = 0;   // whole numbers only; another number is refused
-    std::string s;
-    std::vector<Json> a;
-    std::map<std::string, Json> o;
-
-    const Json* get(const char* k, Type t) const {
-        if (type != OBJ) return nullptr;
-        const auto it = o.find(k);
-        return it == o.end() || it->second.type != t ? nullptr : &it->second;
-    }
-    std::string str(const char* k) const {
-        const Json* j = get(k, STR);
-        return j ? j->s : "";
-    }
-    long long num(const char* k, long long def) const {
-        const Json* j = get(k, NUM);
-        return j ? j->n : def;
-    }
-};
-
-struct Parser {
-    const std::string& t;
-    size_t at = 0;
-    int nodes = 0;
-
-    void space() {
-        while (at < t.size() && (t[at] == ' ' || t[at] == '\t' || t[at] == '\n' || t[at] == '\r')) ++at;
-    }
-    bool word(const char* w) {
-        const size_t n = strlen(w);
-        if (t.compare(at, n, w)) return false;
-        at += n;
-        return true;
-    }
-    static void utf8(std::string& o, uint32_t c) {
-        if (c < 0x80) o += char(c);
-        else if (c < 0x800) o += char(0xC0 | c >> 6), o += char(0x80 | (c & 63));
-        else if (c < 0x10000) o += char(0xE0 | c >> 12), o += char(0x80 | (c >> 6 & 63)), o += char(0x80 | (c & 63));
-        else o += char(0xF0 | c >> 18), o += char(0x80 | (c >> 12 & 63)), o += char(0x80 | (c >> 6 & 63)), o += char(0x80 | (c & 63));
-    }
-    bool hex4(uint32_t* v) {
-        *v = 0;
-        for (int i = 0; i < 4; ++i, ++at) {
-            const char c = at < t.size() ? t[at] : 0;
-            const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
-            if (d < 0) return false;
-            *v = *v << 4 | uint32_t(d);
-        }
-        return true;
-    }
-    bool string(std::string& o) {
-        if (at >= t.size() || t[at] != '"') return false;
-        for (++at; at < t.size(); ++at) {
-            const char c = t[at];
-            if (c == '"') return ++at, true;
-            if ((unsigned char)c < 0x20) return false;
-            if (c != '\\') {
-                o += c;
-                continue;
-            }
-            if (++at >= t.size()) return false;
-            static const char from[] = "\"\\/bfnrt", to[] = "\"\\/\b\f\n\r\t";
-            if (const char* p = t[at] ? strchr(from, t[at]) : nullptr) {
-                o += to[p - from];
-                continue;
-            }
-            if (t[at] != 'u') return false;
-            uint32_t v, w;
-            ++at;
-            if (!hex4(&v)) return false;
-            if (v >= 0xD800 && v < 0xDC00) {
-                if (!word("\\u") || !hex4(&w) || w < 0xDC00 || w > 0xDFFF) return false;
-                v = 0x10000 + ((v - 0xD800) << 10) + (w - 0xDC00);
-            } else if (v >= 0xDC00 && v < 0xE000) {
-                return false;
-            }
-            utf8(o, v);
-            --at;
-        }
-        return false;
-    }
-    bool value(Json& j, int depth) {
-        if (depth > 6 || ++nodes > 2000) return false;
-        space();
-        if (at >= t.size()) return false;
-        const char c = t[at];
-        if (c == '"') return j.type = Json::STR, string(j.s);
-        if (c == '[' || c == '{') {
-            const bool obj = c == '{';
-            const char end = obj ? '}' : ']';
-            j.type = obj ? Json::OBJ : Json::ARR;
-            ++at, space();
-            if (at < t.size() && t[at] == end) return ++at, true;
-            for (;;) {
-                std::string k;
-                Json v;
-                if (obj) {
-                    space();
-                    if (!string(k)) return false;
-                    space();
-                    if (at >= t.size() || t[at++] != ':') return false;
-                }
-                if (!value(v, depth + 1)) return false;
-                if (obj) j.o[k] = std::move(v);
-                else j.a.push_back(std::move(v));
-                space();
-                if (at >= t.size()) return false;
-                if (t[at] == end) return ++at, true;
-                if (t[at++] != ',') return false;
-            }
-        }
-        if (c == 't') return j.type = Json::BOOL, j.b = true, word("true");
-        if (c == 'f') return j.type = Json::BOOL, word("false");
-        if (c == 'n') return word("null");
-        const bool neg = c == '-';
-        if (neg) ++at;
-        const size_t from = at;
-        while (at < t.size() && t[at] >= '0' && t[at] <= '9' && at - from < 16) j.n = j.n * 10 + (t[at++] - '0');
-        if (neg) j.n = -j.n;
-        j.type = Json::NUM;
-        return at > from && !(at < t.size() && (t[at] == '.' || t[at] == 'e' || t[at] == 'E' || (t[at] >= '0' && t[at] <= '9')));
-    }
-};
-bool parse(const std::string& t, Json* out) {
-    Parser p{t};
-    *out = {};
-    if (!p.value(*out, 0)) return false;
-    p.space();
-    return p.at == t.size();
-}
 
 // NIP-01's own escapes, so that every reader computes the same id
 std::string json_text(const std::string& s) {
@@ -441,7 +308,7 @@ struct HostImpl : Host {
         long long last_at = 0;
         const long long since = unix_now();
         double posted_at = -1e9;
-        int asked = 0, answered = 0, posts = 0, reply_codes = 0;
+        int asked = 0, answered = 0, wrongs = 0, posts = 0, reply_codes = 0;
         bool shown = false;
         auto make = [&](const Post& p) {
             Event e;
@@ -495,6 +362,7 @@ struct HostImpl : Host {
                         const std::string t = swap_event(me, conv, e.pub, say);
                         if (t.empty()) return;
                         answered += p.open && !wrong && b.str("ask") == p.version;
+                        wrongs += p.open && wrong && b.str("ask") == p.version;
                         net.send(t);
                     } else if (b.get("reply", Json::STR) && who.asks && ++who.replies <= 3 && ++reply_codes <= 32) {
                         std::lock_guard<std::mutex> g(m);
@@ -511,7 +379,7 @@ struct HostImpl : Host {
             }
             {
                 std::lock_guard<std::mutex> g(m);
-                st.links = net.status(), st.asked = asked, st.answered = answered, st.posted = 0;
+                st.links = net.status(), st.asked = asked, st.answered = answered, st.wrong = wrongs, st.posted = 0;
                 for (const Link& l : net.links) st.posted += l.posted && shown;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(30));

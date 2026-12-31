@@ -285,21 +285,28 @@ int tabs(const char* const* names, int count, int on, ImVec2 at, float wide) {
     return chosen;
 }
 
-bool news(const char* what, const char* then, ImVec2 size, bool click) {
+bool news(const char* what, const char* then, ImVec2 size, bool click, float done) {
     ImFont* f = ImGui::GetFont();
-    const float big = ImGui::GetFontSize() * (then ? 1.2f : 1.05f), small = ImGui::GetFontSize();
+    const bool tall = size.y > px(50);
+    const float big = ImGui::GetFontSize() * (then ? 1.2f : tall ? 1.4f : 1.05f), small = ImGui::GetFontSize();
     const ImVec2 w1 = f->CalcTextSizeA(big, FLT_MAX, 0, what), w2 = then ? f->CalcTextSizeA(small, FLT_MAX, 0, then) : ImVec2(0, 0);
     if (size.x <= 0) size = ImVec2(w1.x + px(44), px(34));
     return over("##news", size, rgb(0xFFFFFF), button_pad(), 0.4f, [&](ImDrawList* dl, ImVec2 a, ImVec2 b, bool hot, bool held) {
         const int w = int(std::lround(b.x - a.x)), h = int(std::lround(b.y - a.y));
-        Pic& p = g_news[then != nullptr];
+        Pic& p = g_news[tall];
         if (p.w != w || p.h != h) {
             if (p.tex) SDL_DestroyTexture(p.tex);
             p = make_crystal(w, h);
         }
         a = ImVec2(std::floor(a.x), std::floor(a.y)), b = ImVec2(a.x + float(w), a.y + float(h));
         const float k = held ? 0.8f : click && hot ? 1.f : 0.93f;
+        if (p.tex && done >= 0) {
+            const float dark = k * 0.5f;
+            dl->AddImage(p.id(), a, b, ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(ImVec4(dark, dark, dark, 1)));
+            dl->PushClipRect(a, ImVec2(std::floor(a.x + float(w) * std::min(done, 1.f)), b.y), true);
+        }
         if (p.tex) dl->AddImage(p.id(), a, b, ImVec2(0, 0), ImVec2(1, 1), ImGui::GetColorU32(ImVec4(k, k, k, 1)));
+        if (p.tex && done >= 0) dl->PopClipRect();
         const auto line = [&](const char* t, float s, float wide, float y) {
             const ImVec2 at(std::floor((a.x + b.x - wide) / 2), std::floor(y));
             for (const ImVec2 o : {ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1), ImVec2(1, 1)})

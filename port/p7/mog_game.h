@@ -43,6 +43,11 @@ CGPartyObj* PortMogLeader();
 // onFrameStat state 0 of a player (not Mog) in multiplayer with a Mog seat: the seat's Mog bits (a tap:
 // take or give the chalice, unless this player carries it; hurry) as the original's X does for player 1.
 void PortMogCommand(CGPartyObj* player);
+// a player's report: Mog remembers five corners and 300 units of the way to the player (gpmCol, gpmCalcDist);
+// past that he heads straight at them through walls, which on a catwalk's loop is the wrong way round. The original
+// does the same (measured in Dolphin). With mog_path=remembered, in single player, he then walks the player's own
+// steps until he has caught up. Called each frame after gpmCalcDist: may replace the direction and the distance.
+void PortMogPath(CGPartyObj* mog, Vec* dir, float* dist);
 // onDamaged / onAttacked: Mog's spell counters rise for this party member's hit (single mode: the
 // original's; multiplayer with a Mog seat: the leader's hits, or everyone's with mog_spell_counters=all).
 bool PortMogCountsHit(CGPartyObj* member);

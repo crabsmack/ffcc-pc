@@ -99,6 +99,7 @@ struct RoomHostStatus {
     std::vector<JoinAddr> addrs;   // what the code holds
     std::vector<RoomGuest> guests;
     std::vector<RoomArrival> arrivals;
+    int other_version = 0;    // guests of another version turned away
     int refused = 0;          // datagrams refused (another version, full, not the protocol)
     int outside_joins = 0;    // JOINs from internet addresses (the reachability proof)
     std::vector<JoinAddr> punching;   // reply-code addresses being punched toward

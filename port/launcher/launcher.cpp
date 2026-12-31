@@ -32,7 +32,9 @@
 // (waiting for the others, connected, why it stopped) show in the terminal it was started from, else
 // in a console of its own; the game's whole output still goes to its log (read through a pipe here).
 // Exit codes: the game's, else 3 refused disc, 21 no disc, 22 refill failed, 23 CPU lacks FMA3,
-// 24 the game didn't start, 25 no writable user dir or package.
+// 24 the game didn't start, 25 no writable user dir or package, 26 an update is being installed, or couldn't be.
+// The launcher's "Update to 1.7" (plan "update"): swap.h moves the files the window downloaded and checked, and this program
+// gives way to the new version's; <package>\ffcc-update holds them meanwhile.
 //
 // No C runtime: this runs before the refill, so it can't import the (refillable) MSVC runtime DLLs,
 // and a static CRT would carry tables (ctype maps) that equal the disc's. Win32 only; built by
@@ -66,7 +68,7 @@ void* memcpy(void* d, const void* s, size_t n) {
 
 namespace {
 
-enum Exit { kOk = 0, kRefused = 3, kNoDisc = 21, kRefill = 22, kCpu = 23, kStart = 24, kWrite = 25 };
+enum Exit { kOk = 0, kRefused = 3, kNoDisc = 21, kRefill = 22, kCpu = 23, kStart = 24, kWrite = 25, kUpdating = 26 };
 
 // --- small strings (fixed buffers; paths are ANSI, as ffcc.exe's) --------------------------------
 constexpr int kPath = 1024;
@@ -80,6 +82,13 @@ struct Str {
         return *this;
     }
     Str& add(const Str& t) { return add(t.s); }
+    Str& add_rel(const char* rel) {   // a package path ("bin/ffcc.exe")
+        for (; *rel; ++rel) {
+            const char c[2] = {*rel == '/' ? '\\' : *rel, 0};
+            add(c);
+        }
+        return *this;
+    }
     Str& num(unsigned long long v) {
         char b[24];
         int i = 0;
@@ -139,13 +148,32 @@ void note(const char* s) {
     }
 }
 
+[[noreturn]] void leave(int code) {
+    if (g_log) CloseHandle(g_log);
+    ExitProcess(code);
+}
+
+void message(const char* msg) {   // (no box in a test of the launcher's: it would wait on the user's screen)
+    if (!g_headless && !GetEnvironmentVariableA("FFCC_LAUNCHER_TEST", nullptr, 0))
+        MessageBoxA(nullptr, msg, "Final Fantasy Crystal Chronicles (ffcc-pc)", MB_OK | MB_ICONERROR);
+}
+
+[[noreturn]] void fail_plain(int code, const char* msg) {
+    Str m;
+    m.add(msg);
+    note(m.add(" (exit ").num(code).add(")").s);
+    message(msg);
+    leave(code);
+}
+
+void swap_give_up();   // swap.h: a new version that can't go on gives way to the old one
 [[noreturn]] void fail(int code, const char* msg) {
     Str m;
     m.add(msg);
     note(m.add(" (exit ").num(code).add(")").s);
-    if (!g_headless) MessageBoxA(nullptr, msg, "Final Fantasy Crystal Chronicles (ffcc-pc)", MB_OK | MB_ICONERROR);
-    if (g_log) CloseHandle(g_log);
-    ExitProcess(code);
+    message(msg);
+    swap_give_up();
+    leave(code);
 }
 
 // The player chose to stop (the disc window's QUIT): logged, no message box.
@@ -440,6 +468,170 @@ bool read_at(HANDLE iso, unsigned long long off, void* dst, DWORD n) {
     return ReadFile(iso, dst, n, &got, &o) && got == n;
 }
 
+// --- an update's swap (swap.h) -------------------------------------------------------------------------
+constexpr const char *kSep = "\\", *kFrontDoor = "ffcc-pc.exe";
+constexpr const char* kKept = "ffcc-pc (before the update).exe";   // a running program can be renamed, not replaced
+HANDLE g_swap_lock = nullptr;
+
+enum TreeHow { kLook, kFolders, kAll };
+int g_patience;   // tenths of a second left for files something holds (swap.h fills it)
+
+bool gone() { return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND; }
+bool fs_exists(const char* p) { return GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES || !gone(); }
+long long fs_size(const char* p) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExA(p, GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    return (long long)(((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow);
+}
+void nap() { Sleep(100); }
+bool held(int& i) {   // the last call failed since a virus scanner or a backup has the file: again in a moment
+    const DWORD e = GetLastError();
+    if ((e != ERROR_SHARING_VIOLATION && e != ERROR_LOCK_VIOLATION && e != ERROR_ACCESS_DENIED) || g_patience <= 0 || ++i > 20) return false;
+    --g_patience;
+    nap();
+    return true;
+}
+bool fs_move(const char* from, const char* to) {
+    int i = 0;
+    do if (MoveFileExA(from, to, MOVEFILE_WRITE_THROUGH)) return true;
+    while (held(i));
+    return false;
+}
+void fs_dirs(const char* p) {
+    Str d;
+    d.add(p);
+    for (int i = 3; i < d.n; ++i)
+        if (d.s[i] == '\\') {
+            d.s[i] = 0;
+            CreateDirectoryA(d.s, nullptr);
+            d.s[i] = '\\';
+        }
+}
+bool fs_drop_dir(const char* p) { return RemoveDirectoryA(p); }
+bool fs_delete(const char* p) {
+    SetFileAttributesA(p, FILE_ATTRIBUTE_NORMAL);
+    int i = 0;
+    do if (DeleteFileA(p) ? !fs_exists(p) : gone()) return true;   // (another program's handle can keep a deleted one's name)
+    while (held(i));
+    return false;
+}
+bool fs_put(const char* p, const char* text) {
+    Str t;
+    t.add(p).add(".new");
+    HANDLE h = CreateFileA(t.s, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    const bool ok = WriteFile(h, text, (DWORD)slen(text), &w, nullptr) && w == (DWORD)slen(text) && FlushFileBuffers(h);
+    CloseHandle(h);
+    int i = 0;
+    do if (ok && MoveFileExA(t.s, p, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    while (ok && held(i));
+    return false;
+}
+bool fs_tree(const char* dir, TreeHow how) {
+    Str pat;
+    pat.add(dir).add("\\*");
+    WIN32_FIND_DATAA f;
+    HANDLE h = FindFirstFileA(pat.s, &f);
+    bool found = h == INVALID_HANDLE_VALUE && !gone();
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (seq(f.cFileName, ".") || seq(f.cFileName, "..")) continue;
+            Str p;
+            p.add(dir).add("\\").add(f.cFileName);
+            const bool folder = f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = f.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT;
+            if (folder && !link) found = fs_tree(p.s, how) || found;
+            else if (how != kAll) found = true;
+            else if (folder) RemoveDirectoryA(p.s);
+            else fs_delete(p.s);
+        } while (FindNextFileA(h, &f));
+        found = found || GetLastError() != ERROR_NO_MORE_FILES;
+        FindClose(h);
+    }
+    if (how != kLook) RemoveDirectoryA(dir);
+    return found;
+}
+void env_set(const char* k, const char* v) { SetEnvironmentVariableA(k, v); }
+void env_drop(const char* k) { SetEnvironmentVariableA(k, nullptr); }
+Str swap_path(const char* part, const char* rel);
+bool swap_lock() {
+    if (g_swap_lock) return true;
+    HANDLE h = CreateFileA(swap_path("lock", nullptr).s, GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) g_swap_lock = h;
+    return g_swap_lock != nullptr;
+}
+void swap_unlock(bool drop) {
+    if (g_swap_lock) CloseHandle(g_swap_lock);
+    g_swap_lock = nullptr;
+    if (drop) DeleteFileA(swap_path("lock", nullptr).s);   // (not when another program has it by now)
+}
+
+#include "swap.h"
+
+bool swap_front_in() {
+    const Str at = swap_home(kFrontDoor);
+    if (!swap_move(at, swap_home(kKept))) return false;
+    return swap_move(swap_path("new", kFrontDoor), at);
+}
+bool swap_front_back() {
+    const Str at = swap_home(kFrontDoor), kept = swap_home(kKept), in = swap_path("new", kFrontDoor);
+    if (!fs_exists(kept.s)) return true;   // never moved
+    if (fs_exists(at.s)) {
+        if (!swap_front_is_new() || !fs_delete(in.s) || !swap_move(at, in)) return false;
+    }
+    return swap_move(kept, at);
+}
+
+bool swap_spawn(const char* args, PROCESS_INFORMATION& pi) {   // this folder's front door
+    static char cmd[32768 + kPath * 2];
+    const Str exe = swap_home(kFrontDoor);
+    int k = 0;
+    const auto put = [&](const char* t) {
+        while (*t && k < (int)sizeof cmd - 1) cmd[k++] = *t++;
+        cmd[k] = 0;
+    };
+    put("\""), put(exe.s), put("\""), put(args);
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    return CreateProcessA(exe.s, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+}
+[[noreturn]] void swap_restart() {
+    const char* a = GetCommandLineA();   // past the program's own name
+    bool in = false;
+    for (; *a && (in || (*a != ' ' && *a != '\t')); ++a) in ^= *a == '"';
+    if (g_log) CloseHandle(g_log);
+    g_log = nullptr;
+    PROCESS_INFORMATION pi{};
+    if (!swap_spawn(a, pi)) fail_plain(kStart, "The game didn't start: open ffcc-pc.exe again.");
+    ExitProcess(0);
+}
+
+void open_log(const Str& path, bool again) {
+    g_log = CreateFileA(path.s, again ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, nullptr, again ? OPEN_ALWAYS : CREATE_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (g_log == INVALID_HANDLE_VALUE) g_log = nullptr;
+}
+void swap_new_version() {
+    Str kind, log;
+    if (env("FFCC_USER_DIR_KIND", kind) && !seq(kind.s, "env") && env("FFCC_USER_DIR", log)) log.add("\\logs\\launcher.log"), env_drop("FFCC_USER_DIR");
+    else if (env("FFCC_USER_DIR", log)) log.add("\\logs\\launcher.log");
+    env_set("FFCC_UPDATE_CHILD", "1");
+    if (g_log) CloseHandle(g_log);   // the new version writes the same one
+    g_log = nullptr;
+    PROCESS_INFORMATION pi{};
+    if (swap_spawn(" --launcher", pi)) {
+        const Str up = swap_path("up");
+        for (bool ended = false; !ended;) {
+            ended = WaitForSingleObject(pi.hProcess, 100) == WAIT_OBJECT_0;
+            if (fs_exists(up.s)) ExitProcess(kOk);   // (the lock goes with it: the new version tidies up)
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    env_drop("FFCC_UPDATE_CHILD");
+    open_log(log, true);
+}
+
 // The disc window's progress bar (null: none): files done, files in the table
 void (*g_refill_progress)(int done, int total) = nullptr;
 
@@ -484,11 +676,7 @@ void refill(const Str& pkg, const char* disc) {
             char* rel = rest(q);
             if (!*rel || !ok || !ok2 || slen(full) != 64 || slen(hollow) != 64) fail(kRefill, "refill.txt: a bad file line");
             Str path, tmp;
-            path.add(pkg).add("\\");
-            for (char* c = rel; *c; ++c) {
-                const char s[2] = {*c == '/' ? '\\' : *c, 0};
-                path.add(s);
-            }
+            path.add(pkg).add("\\").add_rel(rel);
             tmp.add(path).add(".refill");
             ++files;
             unsigned long long n = 0;
@@ -1208,7 +1396,7 @@ void wine_env() {
 // flags). Returns kUiQuit when the player quit, kUiDisc for the Play page's Change... (plan "disc": the disc
 // window again), else kUiStart; a launcher that wrote no plan (it didn't start: exit N) is noted, and the game
 // starts alone as before the launcher existed (kUiAlone).
-enum UiResult { kUiQuit, kUiStart, kUiDisc, kUiAlone };   // kUiAlone: it wrote no plan
+enum UiResult { kUiQuit, kUiStart, kUiDisc, kUiAlone, kUiUpdate };   // kUiAlone: it wrote no plan; kUiUpdate: swap.h
 int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
     Str exe, plan, out, cmd, tmp;
     exe.add(pkg).add("\\bin\\ffcc.exe");
@@ -1233,14 +1421,16 @@ int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
     note(m.add("the launcher's window: ").add(cmd).s);
     const BOOL ok = CreateProcessA(exe.s, cmd.s, nullptr, nullptr, TRUE, 0, nullptr, user.s, &si, &pi);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    env_drop("FFCC_UPDATE_FAILED");   // said once
     DWORD code = 0;
     if (ok) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        while (WaitForSingleObject(pi.hProcess, g_swap.pending ? 250 : INFINITE) == WAIT_TIMEOUT) swap_settle();
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
     if (lh != INVALID_HANDLE_VALUE) CloseHandle(lh);
+    swap_after_window();
     unsigned long long size = 0;
     char* text = slurp(plan.s, size);
     if (!ok || !text) {
@@ -1256,6 +1446,10 @@ int run_launcher_ui(const Str& pkg, const Str& user, const Str& disc) {
         note("the launcher's Change...: the disc window");
         release(text);
         return kUiDisc;
+    }
+    if (seq(first, "update")) {
+        release(text);
+        return kUiUpdate;
     }
     if (!seq(first, "start")) {
         note("the player closed the launcher");
@@ -1486,8 +1680,7 @@ int run() {
     CreateDirectoryA(logs.s, nullptr);
     Str lp;
     lp.add(logs).add("\\launcher.log");
-    g_log = CreateFileA(lp.s, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (g_log == INVALID_HANDLE_VALUE) g_log = nullptr;
+    open_log(lp, false);
     {
         Str m;
         note(m.add("package ").add(pkg).add(", user dir ").add(user).s);
@@ -1498,6 +1691,7 @@ int run() {
             note(f.add("the package's folder ").add(pkg).add(" isn't writable: your saves, settings and logs are in ").add(user).s);
         }
     }
+    swap_start(pkg);   // an update cut short, or just installed
     // 1. the CPU
     if (!cpu_fma3())
         fail(kCpu, "This CPU lacks FMA3 (or the OS doesn't enable AVX): the game needs an Intel Haswell / AMD Piledriver or later");
@@ -1545,6 +1739,11 @@ int run() {
         for (;;) {
             r = run_launcher_ui(pkg, user, disc);
             if (r == kUiQuit) return kOk;
+            if (r == kUiUpdate) {
+                window_again();   // (a test's next script, the new version's)
+                swap_run();
+                continue;
+            }
             if (r != kUiDisc) break;
             Str d = disc;   // kUiDisc: CANCEL keeps the disc it had
             if (disc_window(pkg, user, d, true, true)) {
