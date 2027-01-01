@@ -282,12 +282,12 @@ bool sha1_file(const char* path, char* out) {
     if (f == INVALID_HANDLE_VALUE) return false;
     Hasher h(BCRYPT_SHA1_ALGORITHM);
     const DWORD chunk = 8u << 20;
-    void* buf = VirtualAlloc(nullptr, chunk, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    void* buf = alloc(chunk);
     DWORD got = 0;
     bool ok = buf != nullptr;
     while (ok && ReadFile(f, buf, chunk, &got, nullptr) && got) h.data(buf, got);
     ok = ok && h.hex(out);
-    if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+    release(buf);
     CloseHandle(f);
     return ok;
 }
@@ -1212,12 +1212,7 @@ bool disc_window(const Str& pkg, const Str& user, Str& disc, bool refill_now, bo
             for (int i = 0; t.s[bar + 1 + i] && i < 15; ++i) g_ui.test_press[i] = t.s[bar + 1 + i];
         }
     }
-    HMODULE u32 = GetModuleHandleA("user32.dll");
-    using AwareFn = BOOL(WINAPI*)(HANDLE);
-    using DpiFn = UINT(WINAPI*)();
-    if (auto f = (AwareFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext")) f((HANDLE)-4);   // per monitor v2
-    auto gd = (DpiFn)GetProcAddress(u32, "GetDpiForSystem");
-    g_ui.dpi = gd ? (int)gd() : 96;
+    g_ui.dpi = (int)GetDpiForSystem();   // (per-monitor aware by its manifest: tools/port/winres.py)
     if (g_ui.dpi < 96) g_ui.dpi = 96;
     g_ui.field = CreateSolidBrush(kField);
     g_ui.font = CreateFontA(-S(18), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -1229,7 +1224,6 @@ bool disc_window(const Str& pkg, const Str& user, Str& disc, bool refill_now, bo
     wc.lpfnWndProc = ui_proc;
     wc.hInstance = GetModuleHandleA(nullptr);
     wc.hCursor = LoadCursorA(nullptr, (LPCSTR)IDC_ARROW);
-    wc.hIcon = LoadIconA(wc.hInstance, (LPCSTR)1);
     wc.lpszClassName = "ffcc-pc-disc";
     RegisterClassExA(&wc);
     RECT r{0, 0, S(kWide), S(kHigh)};
@@ -1374,18 +1368,16 @@ bool game_arg(const char* a) {
 // msvcp140 / vcruntime140 before the package's, and its std::mutex is the older layout the game's
 // headers don't use (measured, Wine 9.0: "RtlReleaseSRWLockExclusive ... not owned exclusive", the
 // first DVD completion never delivered, the boot stuck at field 2). The package's own (app-local) runtime
-// fixes it: native first for those DLLs, in the game's (and the launcher window's) environment.
+// fixes it: native first for those DLLs, in the game's (and the launcher window's) environment. Set on Windows too, which
+// never reads it: a program that asks whether it runs under Wine looks to a virus scanner like one hiding from it.
 void wine_env() {
     static bool done = false;
     if (done) return;
     done = true;
-    if (GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version")) {
-        Str o;
-        if (env("WINEDLLOVERRIDES", o)) o.add(";");
-        o.add("msvcp140,msvcp140_1,msvcp140_atomic_wait,vcruntime140,vcruntime140_1=n,b");
-        SetEnvironmentVariableA("WINEDLLOVERRIDES", o.s);
-        note("Wine: the package's own C++ runtime DLLs first (WINEDLLOVERRIDES)");
-    }
+    Str o;
+    if (env("WINEDLLOVERRIDES", o)) o.add(";");
+    o.add("msvcp140,msvcp140_1,msvcp140_atomic_wait,vcruntime140,vcruntime140_1=n,b");
+    SetEnvironmentVariableA("WINEDLLOVERRIDES", o.s);
 }
 
 // the launcher's window, `bin\ffcc.exe --launcher --plan <user>\launcher-plan.txt`

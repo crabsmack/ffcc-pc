@@ -1,0 +1,182 @@
+ffcc-pc patch 0078: shader stores that can't be written
+
+Why: with a user folder whose files can be read but not written, or a full disk (a phone's, most likely), the list of shaders was
+dropped with everything the game brings along, so nothing was compiled ahead and geometry popped in; and the store of compiled shaders
+said so for each one, thousands of lines (measured on a phone, 2026-12-31: 426 and 1,700). Now the list is kept in memory for
+that run, from what the file holds and the game's own list, and each store says once that it can't be written.
+
+diff --git a/lib/gfx/pipeline_cache.cpp b/lib/gfx/pipeline_cache.cpp
+--- a/lib/gfx/pipeline_cache.cpp
++++ b/lib/gfx/pipeline_cache.cpp
+@@ -703,6 +703,7 @@ static void seed_pipeline_cache() {
+ 
+     if (!writeFailed && !readFailed) {
+       tx.commit();
++      writeFailed = static_cast<bool>(tx); // ffcc-pc patch 0078: a full disk fails here
+     }
+   }
+ 
+@@ -719,21 +720,30 @@ static void seed_pipeline_cache() {
+   }
+ }
+ 
+-static bool prepare_pipeline_cache_db() {
+-  if (g_pipelineCacheBroken) {
+-    return false;
+-  }
+-  if (g_pipelineCacheDb != nullptr) {
+-    return true;
++static void prune_old_pipeline_cache_versions();
++
++// ffcc-pc patch 0078: what a file holds, read into the open database (in memory)
++static void copy_pipeline_cache_db(const std::string& from) {
++  sqlite3* file = nullptr;
++  if (sqlite3_open_v2(from.c_str(), &file, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
++    if (auto* copy = sqlite3_backup_init(g_pipelineCacheDb, "main", file, "main")) {
++      sqlite3_backup_step(copy, -1);
++      sqlite3_backup_finish(copy);
++    }
+   }
++  sqlite3_close(file);
++}
+ 
+-  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
++static bool open_pipeline_cache_db(const std::string& path, const std::string& copyFrom) {
+   auto ret = sqlite3_open(path.c_str(), &g_pipelineCacheDb);
+   if (ret != SQLITE_OK) {
+     Log.error("Failed to open pipeline cache database: {}", sqlite3_errmsg(g_pipelineCacheDb));
+     pipeline_cache_abort();
+     return false;
+   }
++  if (!copyFrom.empty()) {
++    copy_pipeline_cache_db(copyFrom);
++  }
+ 
+   ret = sqlite::exec(g_pipelineCacheDb, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;");
+   if (ret != SQLITE_OK) {
+@@ -833,14 +843,29 @@ INSERT INTO aurora_schema VALUES ({});)",
+     return false;
+   }
+ 
+-  return true;
++  prune_old_pipeline_cache_versions();
++  return !g_pipelineCacheBroken;
+ }
+ 
+-static void prune_old_pipeline_cache_versions() {
+-  if (!prepare_pipeline_cache_db()) {
+-    return;
++static bool prepare_pipeline_cache_db() {
++  if (g_pipelineCacheBroken) {
++    return false;
++  }
++  if (g_pipelineCacheDb != nullptr) {
++    return true;
+   }
+ 
++  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
++  if (open_pipeline_cache_db(path, "")) {
++    return true;
++  }
++  // ffcc-pc patch 0078: a file that can't be written (a full disk, another's file) left nothing to compile ahead
++  Log.error("The list of shaders can't be stored: this run keeps it in memory");
++  g_pipelineCacheBroken = false;
++  return open_pipeline_cache_db(":memory:", path);
++}
++
++static void prune_old_pipeline_cache_versions() {
+   const auto clearDelete = fmt::format("DELETE FROM pipeline_cache WHERE type = {} AND config_version < {}",
+                                        underlying(ShaderType::Clear), clear::ClearPipelineConfigVersion);
+   auto ret = sqlite::exec(g_pipelineCacheDb, clearDelete.c_str());
+@@ -952,6 +977,9 @@ static void pipeline_cache_writer() {
+ 
+         if (!writeFailed) {
+           tx.commit();
++          writeFailed = static_cast<bool>(tx);
++        }
++        if (!writeFailed) {
+           g_writtenConfigs += static_cast<uint32_t>(batch.size());   // ffcc-pc patch 0020
+         }
+       }
+@@ -1057,10 +1085,6 @@ static size_t load_pipeline_cache() {
+   if (!prepare_pipeline_cache_db()) {
+     return 0;
+   }
+-  prune_old_pipeline_cache_versions();
+-  if (g_pipelineCacheBroken) {
+-    return 0;
+-  }
+ 
+   size_t acceptedRows = 0;
+ #ifdef AURORA_ENABLE_RMLUI
+diff --git a/lib/webgpu/gpu_cache.cpp b/lib/webgpu/gpu_cache.cpp
+--- a/lib/webgpu/gpu_cache.cpp
++++ b/lib/webgpu/gpu_cache.cpp
+@@ -25,6 +25,7 @@ static sqlite3* db;
+ static sqlite3_stmt* load_stmt;
+ static sqlite3_stmt* store_stmt;
+ static bool cache_broken;
++static bool store_broken; // ffcc-pc patch 0078: the file can be read but not written (a full disk, another's file)
+ static std::mutex cache_mutex;
+ static std::vector<XXH128_hash_t> cache_keys_used;
+ #if defined(AURORA_CACHE_USE_ZSTD)
+@@ -53,6 +54,17 @@ static int check(int ret) {
+   return ret;
+ }
+ 
++// ffcc-pc patch 0078: said once; what is stored already is still read. A file another game holds is tried again
++static void store_failed(int ret) {
++  sqlite3_reset(store_stmt);
++  sqlite3_clear_bindings(store_stmt);
++  if (ret == SQLITE_BUSY || ret == SQLITE_LOCKED) {
++    return;
++  }
++  store_broken = true;
++  Log.error("Compiled shaders can't be stored: none are from here on");
++}
++
+ static bool ensure_schema_up_to_date() {
+   sqlite::Transaction tx(db, Log, true);
+   if (!tx) {
+@@ -295,13 +307,14 @@ size_t load_from_cache(void const* key, size_t keySize, void* value, size_t valu
+ void store_to_cache(void const* key, size_t keySize, void const* value, size_t valueSize, void*) {
+   std::lock_guard lock(cache_mutex);
+ 
+-  if (!cache_init()) {
++  if (!cache_init() || store_broken) {
+     return;
+   }
+ 
+   sqlite::Transaction tx(db, Log, true);
+   if (!tx) {
+     Log.error("Failed to open store transaction");
++    store_failed(sqlite3_errcode(db));
+     return;
+   }
+ 
+@@ -343,6 +356,7 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
+   if (ret != SQLITE_DONE) {
+     // Error or something
+     Log.error("Failed to insert row: {}", sqlite3_errmsg(db));
++    store_failed(ret & 0xFF);
+     return;
+   }
+ 
+@@ -351,12 +365,16 @@ void store_to_cache(void const* key, size_t keySize, void const* value, size_t v
+   check(sqlite3_bind_null(store_stmt, 4));
+ 
+   tx.commit();
++  if (tx) {
++    store_failed(sqlite3_errcode(db));
++    return;
++  }
+   cache_keys_used.push_back(keyHash);
+ }
+ 
+ void cache_prune() {
+   std::lock_guard lock(cache_mutex);
+-  if (!cache_init()) {
++  if (!cache_init() || store_broken) {
+     return;
+   }
+   if (cache_keys_used.empty()) {

@@ -20,6 +20,8 @@
 //   FFCC_AUDIO_MIX_DUMP=path.wav  what goes to the device: the dump's blocks with the GBAs mixed in
 //                              (port/gba/audio.h: FFCC_GBA_VOLUME, FFCC_GBA_MUTE); the
 //                              dump above never carries the GBAs
+//   FFCC_AUDIO_PLANT=n         a check's fault: n seconds in, the device stops taking sound for good; port_audio_watch must open
+//                              it anew (-n: nobody does, the control)
 //   FFCC_AUDIO_OUT=0|1         play through SDL3 (default: on unless FFCC_HEADLESS=1). The device
 //                              pulls from a ring; it never drives game timing (underruns = silence).
 //                              A check's run (FFCC_TEST_WINDOW set, port/test_window.h) plays it at
@@ -52,6 +54,14 @@ void port_audio_reboot(void);
 // changes. Status audio_ff_mutes, audio_ff_muted_blocks, audio_ff_cut_frames, audio_ff_spans ("F0-F1":
 // the mix dump's frame where each mute began and ended).
 void port_audio_set_muted(int on);
+// The option volume as it is now, on the device's stream: at the start, and when the menu during the game changes it.
+void port_audio_volume_changed(void);
+// Each pump: opens the sound device anew when it is gone.
+void port_audio_watch(void);
+// A short sound at the volume as it is now, heard while the game stands still too (the options during the game).
+void port_audio_volume_sound(void);
+// The game stands still for the options menu: the few frames it still draws for a change stay silent, as while muted.
+void port_audio_set_held(int on);
 // The next AI DMA interrupt (the AX frame's callback: RedSound's AX tick) in virtual ticks since boot, -1 while
 // the DMA is off (port/audio/snd_replay.cpp moves time to it).
 int64_t port_ai_next_interrupt(void);

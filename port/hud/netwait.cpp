@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <string>
 
+#include "../phone.h"
 #include "../status.h"
 #include "warmup.h"
 
@@ -45,12 +46,16 @@ void compose() {
     const AuroraWindowSize ws = aurora_get_window_size();
     const float W = float(ws.native_fb_width), H = float(ws.native_fb_height);
     if (W <= 0 || H <= 0) return;
-    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f));
+    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f)) * ffcc::phone::kLarger;
     ImFont* font = ffcc::hud::warmup::font() ? ffcc::hud::warmup::font() : ImGui::GetFont();
     if (!font) return;
     const float fs = 30.0f * s, fs2 = 24.0f * s;
     // the box is as wide as its widest line (the font is wider on some systems), never past the window
+#if defined(__ANDROID__)
+    static const char* const kLast[2] = {"The game's first start on a phone takes a minute or two.", "Close the app to stop."};
+#else
     static const char* const kLast[2] = {"The game's first start on a PC takes a minute or two.", "Close this window to stop."};
+#endif
     float widest = 0;
     for (const char* t : kLast) widest = std::max(widest, font->CalcTextSizeA(fs2, 1e9f, 0.0f, t).x);
     const std::string title = "Waiting for " + (g_what.empty() ? std::string("the other players") : g_what);

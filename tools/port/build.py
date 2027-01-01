@@ -84,6 +84,7 @@ linked.
 from __future__ import annotations
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
@@ -103,6 +104,7 @@ import overlay  # noqa: E402
 import prune  # noqa: E402
 import repo  # noqa: E402
 import toolchain  # noqa: E402
+import winres  # noqa: E402  (tools/port/winres.py)
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "p8"))
 import secp256k1  # noqa: E402  (tools/p8/secp256k1.py: the open game list's library at its pin)
@@ -444,7 +446,8 @@ def flags(au: dict, tc: dict, ovl: Path, fallback: Path, config: str = "debug", 
     defs = [f"-D{d}".replace(chr(92) + chr(34), chr(34)) for d in au["defines"] if d != "NDEBUG"] + [f"-D{d}" for d in DECOMP_DEFINES]
     inc = [f"-I{COMPAT / 'include'}", *[f"-I{i}" for i in au["include_dirs"]], f"-I{fallback}", f"-I{GAME / 'include'}",
            f"-I{GAME}", f"-I{ovl / 'include'}", f"-I{ovl}"]
-    common = [*BASE_FLAGS, *aflags, *CONFIG_FLAGS[config], *defs, *WARN_FLAGS]
+    common = [*BASE_FLAGS, *aflags, *CONFIG_FLAGS[config], *defs, *WARN_FLAGS,
+              f"-fmacro-prefix-map={ROOT}{os.sep}=", f"-fmacro-prefix-map={ovl}=game"]   # __FILE__ without this machine's folders
     # every unit the DOL holds (game, MSL, the decomp's SDK C) puts its writable data and its
     # initializers in the sections the soft reset restores and re-runs (ffcc_reset_sections.h)
     resec = ["-include", str(COMPAT / "ffcc_reset_sections.h")]
@@ -649,15 +652,17 @@ def stub_table(path: Path) -> list[str]:
 
 # --- link -----------------------------------------------------------------------------------------
 def link(tc: dict, au: dict, objs: list[Path], out: Path, logs: Path, name: str, mg: dict | None = None,
-         nl: dict | None = None) -> dict:
+         nl: dict | None = None, res: bytes = b"") -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     pdb, mp = out.with_suffix(".pdb"), out.with_suffix(".map")
     rsp = logs / f"{name}.rsp"
     mlibs = ([mg["lib"]] if mg else []) + (list(nl["lib_paths"]) if nl else [])
     msys = (list(mg.get("system_libs", [])) if mg else []) + (list(nl.get("system_libs", [])) if nl else []) + ACH_SYSTEM_LIBS
-    args = [*map(str, objs), *au["libs"], *mlibs, *[f for f in au["link_flags"] if f != "-fuse-ld=lld"],
+    if res:   # the version details and the manifest (tools/port/winres.py)
+        out.with_suffix(".res").write_bytes(res)
+    args = [*map(str, objs), *([str(out.with_suffix(".res"))] if res else []), *au["libs"], *mlibs, *[f for f in au["link_flags"] if f != "-fuse-ld=lld"],
             *[f"-l{s[:-4] if s.lower().endswith('.lib') else s}" for s in dict.fromkeys(au["system_libs"] + msys)], "-ldbghelp",
-            "-o", str(out), "-Xlinker", f"/BASE:{BASE}", "-Xlinker", "/DEBUG", "-Xlinker", f"/PDB:{pdb}",
+            "-o", str(out), "-Xlinker", f"/BASE:{BASE}", "-Xlinker", "/DEBUG", "-Xlinker", f"/PDB:{pdb}", "-Xlinker", f"/PDBALTPATH:{pdb.name}",   # beside the exe, no folder of this machine
             # no ASLR, the image always at BASE: the game's objects in MEM1 hold 64-bit pointers
             # into the image (vtables, statics; 14 words at boot), so peers on different PCs (or two copies
             # of the package: Windows randomizes a base per image file) differed at netplay's boot digest
@@ -680,7 +685,7 @@ def link(tc: dict, au: dict, objs: list[Path], out: Path, logs: Path, name: str,
     if ok:
         for d in au["dlls"]:
             dst = out.parent / Path(d).name
-            if not dst.exists() or dst.stat().st_size != Path(d).stat().st_size:
+            if not dst.exists() or not filecmp.cmp(d, dst, shallow=False):   # by its bytes: a rebuilt one can have the same size
                 shutil.copy2(d, dst)
     return {"ok": ok, "rc": p.returncode, "exe": str(out) if ok else None, "pdb": str(pdb) if ok else None,
             "map": str(mp) if mp.exists() else None, "unresolved": undef, "duplicates": dup,
@@ -862,8 +867,9 @@ def build(a) -> dict:
     port_objs = [objs[r] for r in port_rels if r in objs]
     exe = bindir / f"{EXE_NAME}.exe"
     link_inputs = [*game_objs, *msl_objs, *sdk_objs, *port_objs]
+    res = winres.res(f"{EXE_NAME}.exe", room=winres.ROOM)
     lsig = hashlib.sha256(json.dumps([[str(p), p.stat().st_size, p.stat().st_mtime_ns] for p in link_inputs]
-                                     + [au["key"], mg["key"], nl["key"], BASE, "gdata-rw", "nodynbase"]).encode()).hexdigest()   # + the link flags
+                                     + [au["key"], mg["key"], nl["key"], BASE, "gdata-rw", "nodynbase", hashlib.sha256(res).hexdigest()]).encode()).hexdigest()   # + the link flags
     lstamp = bdir / "link.json"
     prev = json.loads(lstamp.read_text(encoding="utf-8")) if lstamp.exists() else {}
     if prev.get("sig") == lsig and (not prev.get("ok") or exe.exists()):
@@ -871,7 +877,7 @@ def build(a) -> dict:
         relinked = False
         say("[build] link: unchanged inputs, skipped")
     else:
-        lk = st.run("link", link, tc, au, link_inputs, exe, logs, "link", mg, nl)
+        lk = st.run("link", link, tc, au, link_inputs, exe, logs, "link", mg, nl, res)
         lstamp.write_text(json.dumps({"sig": lsig, "ok": lk["ok"], "result": lk}), encoding="utf-8")
         relinked = True
     skel = None

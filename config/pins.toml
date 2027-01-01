@@ -339,6 +339,24 @@ version = "14.51.36231"
 "msvcp140.dll" = "7c26614e1d733892c2deac7e245ce115504b1d80592dd0a01b08e3e5a55f89ca"
 "msvcp140_atomic_wait.dll" = "3d0cbfaa1bf3eecf5a3f4491d2960ee803cb994f30292c6adc4a07c498f60e2b"
 
+[shipped_intact]
+# decided by the user on 2026-12-31: the Windows package's libraries by other makers, shipped as they are.
+# The disc windows package.py finds in one of these files are left alone only while the file has exactly this SHA-256; any other
+# bytes are blanked as everything else is, and a public release is refused. The windows of these 11 were read on 2026-12-31:
+# zeros, padding and counting tables. A new version of one: read its windows again (scan-stage.json) before its hash goes here.
+# libpng16 and zlib1 are built by us with Aurora; 2027-01-01 linked without a debug record: their 8 spots read again, zeros and one counting table.
+"bin/dxcompiler.dll" = "8be50a43e83dc4fe8e1af9fb22c19f2c485bf3cc4ef9ed653f0358a12cac7665"
+"bin/dxil.dll" = "fda4dde92222ddb8564c3173ce48faa56f7e1c7b46b0b67dada1182ee07a4123"
+"bin/libpng16.dll" = "bd456d815ff89bc089566298f261e0e343f033cd16a6edb3485ef3f8a9164feb"
+"bin/msvcp140.dll" = "7c26614e1d733892c2deac7e245ce115504b1d80592dd0a01b08e3e5a55f89ca"
+"bin/msvcp140_atomic_wait.dll" = "3d0cbfaa1bf3eecf5a3f4491d2960ee803cb994f30292c6adc4a07c498f60e2b"
+"bin/nod.dll" = "6b6a27265341820dee390139e1a6eb05573a8f07de3daba52fab2cad7795ff4f"
+"bin/SDL3.dll" = "f79aab06ca1660d2c17832609515f332c73910df1d0ff66199cc4fe4b5435c48"
+"bin/vcruntime140.dll" = "d1f4225df2cd877dbf130d5668a021dce3f94118455ff5ec952061c30afc9ce7"
+"bin/vcruntime140_1.dll" = "a7146c08f89fe5b04541ab507cdb59ff7b44534d4ba3c668a426c6450a03434e"
+"bin/webgpu_dawn.dll" = "eb6e9833dc75696f54fa6281432356a2baf73f4c0ad752b23a4a974d6ff91ae5"
+"bin/zlib1.dll" = "75923c5496d179fe8c3d3556454ce89c06e77db1f2fe146ece55d7b9756da914"
+
 [linux]
 # the Linux build environment (Ubuntu 24.04, glibc 2.39).
 # A dedicated WSL distro imported from Ubuntu's own base image (tools/linux/env.py), never one
@@ -380,3 +398,11 @@ llvm_size = 1198896522
 dawn_prebuilt = { file = "dawn-linux-x86_64.tar.gz", sha256 = "2a4523426ab9b3a8970b4e151c3b005304ad37c2c01bcff80c78fffe486fc768", size = 9891520, url = "https://github.com/encounter/dawn/releases/download/v20260807.225922/dawn-linux-x86_64.tar.gz", cmake = "AURORA_DAWN_PACKAGE_URL" }
 nod_prebuilt = { file = "libnod-linux-x86_64.tar.gz", sha256 = "920adb1d2386c8728e0521f8d52809057c04bd46913433a0000ee0931d08d69f", size = 8401649, url = "https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/libnod-linux-x86_64.tar.gz", cmake = "AURORA_NOD_PACKAGE_URL" }
 sdl3_source = { file = "SDL3-3.4.20.tar.gz", sha256 = "f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f", size = 15656494, url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz", cmake = "FETCHCONTENT_SOURCE_DIR_SDL" }
+
+[android.nod]
+# nod for Android has no prebuilt: tools/android/build.py builds it offline from its source at the tag of [aurora.packages]
+# nod_prebuilt and the crates its release carries. Both lie in <artifacts>/android/dl/. commit: the one in the source archive.
+commit = "ebd80cac99b48a323200d84365e07a58cc27412d"
+rustc = "1.99.1"   # with rustup's target aarch64-linux-android
+source = { file = "nod-v2.0.0-alpha.12.tar.gz", sha256 = "e696c90d37cbf9f1daf9edafca021c2a4006a9b9d7261af6f573f602522aa5cc", size = 717370, url = "https://github.com/encounter/nod/archive/refs/tags/v2.0.0-alpha.12.tar.gz" }
+crates = { file = "vendored-crates.tar.zst", sha256 = "6c9e215696eb76bc67708bccacf8debf11d077cf6e5904483a98d18f5b0d9fe8", size = 10867161, url = "https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/vendored-crates-v2.0.0-alpha.12.tar.zst" }

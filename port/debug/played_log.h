@@ -12,7 +12,9 @@
 //       worst frame, the game's, the drawing's and the window's time per frame (p50/p99/max), how late the pacer's
 //       waits woke, the pictures of the high frame rate shown late or left out, how often the sound ran dry, free memory, power
 //       The wait for other players is a little short (each wait's last 2 ms poll isn't in it): "NET stats" has it whole.
-//   [crash] played T s ...   after a crash's report. The last 5-minute line survives a crash or a kill.
+//   [crash] played T s ...   after a crash's report, then "[crash] input T s, frame F: ..." for the last 32 inputs: fingers and
+//       where they were, buttons, keys, the focus. Only a crash writes them, and no key pressed while text is typed is among them.
+//       The last 5-minute line survives a crash or a kill.
 //
 // Nothing personal: no path, user, computer, display or sound device name (a headset's name can be its owner's); only
 // hardware product names and numbers. An option whose value is a folder is shown as "(a folder)".
@@ -35,11 +37,12 @@ void start(bool played);             // after Aurora, the options and the pacer 
 bool on();
 std::string os_name();             // the operating system and its version; no computer's name in it
 void event(const char* fmt, ...);    // "[event] T s, frame F: ..."
-void sdl_event(const SDL_Event& ev);   // main.cpp's pump: window, display, sound and controller events
+void input(const char* fmt, ...);    // for the crash report's last inputs; any thread
+void sdl_event(const SDL_Event& ev);   // main.cpp's pump: window, display, sound and controller events, and the inputs
 void logic_frame(long long row);     // at each game frame's start (a rollback's replayed frames are skipped)
 void stepped();                      // the game ran on (a retrace): what follows is not the last wait's
 void waited_late(long long us);      // the pacer: a wait ended this long after its time
-void hold_begin();                   // photo mode's session: the game stands still, none of it counts
+void hold_begin(const char* what);   // photo mode or the options menu (null: it says so itself): the game stands still, none of it counts
 void hold_end();
 void crash_note();                   // the crash hook
 void finish(const char* reason);     // the end's summary

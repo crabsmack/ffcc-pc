@@ -101,6 +101,7 @@
 #include "p5/window_keep.h"
 #include "p5/flare.h"
 #include "p5/shadow.h"
+#include "p5/options_menu.h"
 #include "p5/photo.h"
 #include "p5/screenshot.h"
 #include "p6/net.h"
@@ -112,6 +113,7 @@
 #include "pacer.h"
 #include <SDL3/SDL.h>
 #include "present_log.h"
+#include "compat/linux/android_app.h"
 #include "runtime/gba_pads.h"
 #include "runtime/runtime.h"
 #include "status.h"
@@ -138,6 +140,7 @@ void AuroraInitArena();
 extern "C" void port_gx_det_init(int tap_free);
 extern "C" void port_gx_det_frame(long long row);
 extern "C" void port_gx_det_finish(void);
+extern "C" int port_card_busy(void);   // port/runtime/game_rows.cpp: the game is at its memory card
 #ifndef _WIN32
 extern char** environ;   // POSIX: the process's environment (journal_run)
 #endif
@@ -441,6 +444,7 @@ void finish(const char* reason, int code) {
     port_audio_finish();   // the FFCC_AUDIO_DUMP tail and the audio_* counters
     port_snd_finish();     // the sound replay's snd_replay_* counters
     ffcc::pacer::finish();   // pacer_* and boot keys
+    ffcc::droid::finish();
     ffcc::fr::finish();      // frame_rate counters, FFCC_FR_LOG flushed
     ffcc::photo::finish();   // photo_* counters
     ffcc::debug::sampler_finish();
@@ -606,16 +610,20 @@ std::string start_card(const std::string& user_dir) {
 
 // Returns "" when the disc is the pin, else why not. The hash is cached by path+size+mtime.
 std::string check_disc(const char* path, const std::string& user_dir) {
+    const bool picked = ffcc::droid::picked(path);   // Android: the address its file picker gave
     WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) return std::string("cannot stat ") + path;
-    const unsigned long long size = (static_cast<unsigned long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
-    const unsigned long long mtime =
-        (static_cast<unsigned long long>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
-    if (size != static_cast<unsigned long long>(FFCC_PIN_DISC_SIZE))
+    unsigned long long size = 0, mtime = 0;
+    if (picked ? !ffcc::droid::picked_stat(path, size, mtime) : !GetFileAttributesExA(path, GetFileExInfoStandard, &fa))
+        return std::string("cannot stat ") + path;
+    if (!picked) {
+        size = (static_cast<unsigned long long>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+        mtime = (static_cast<unsigned long long>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    }
+    if (!picked && size != static_cast<unsigned long long>(FFCC_PIN_DISC_SIZE))   // a picked one may be compressed: its disc's hash decides
         return "size " + std::to_string(size) + " is not the pinned disc's " + std::to_string((unsigned long long)FFCC_PIN_DISC_SIZE);
     char full[MAX_PATH * 2] = {};
     GetFullPathNameA(path, sizeof full, full, nullptr);
-    const std::string key = std::string(full) + "|" + std::to_string(size) + "|" + std::to_string(mtime);
+    const std::string key = std::string(picked ? path : full) + "|" + std::to_string(size) + "|" + std::to_string(mtime);
     const std::string cache = user_dir + FFCC_SEP "disc-sha1.txt";
     char hex[41] = {};
     if (FILE* c = std::fopen(cache.c_str(), "rb")) {
@@ -628,7 +636,7 @@ std::string check_disc(const char* path, const std::string& user_dir) {
     }
     if (!hex[0]) {
         std::string why;
-        if (!sha1_file(path, hex, why)) return why;
+        if (picked ? !ffcc::droid::picked_sha1(path, hex) : !sha1_file(path, hex, why)) return picked ? "read failed" : why;
         if (FILE* c = std::fopen(cache.c_str(), "wb")) {
             std::fprintf(c, "%s %s", key.c_str(), hex);
             std::fclose(c);
@@ -668,41 +676,151 @@ AuroraBackend backend_of(const char* s) {
 }
 
 // widescreen `auto`: the picture follows the window's shape (never narrower than 4:3)
-bool g_auto_aspect = false;
+// (g_present_*: the menu during the game changes them, and a rollback must not take that back)
+bool g_present_auto_aspect = false;
+float g_present_last_aspect = 0.0f;
 void update_auto_aspect() {
-    if (!g_auto_aspect) return;
+    if (!g_present_auto_aspect) return;
     // FFCC_PLANT=aspect_start_only (aspect_tests.py's control): the window's shape read at the start only
     static const bool s_start_only = env("FFCC_PLANT") && !std::strcmp(env("FFCC_PLANT"), "aspect_start_only");
     if (s_start_only) return;
     const AuroraWindowSize ws = aurora_get_window_size();
     if (!ws.width || !ws.height) return;
     const float a = float(ws.width) / float(ws.height);
-    static float s_last = 0.0f;
-    if (std::fabs(a - s_last) < 1e-3f) return;
-    s_last = a;
+    if (std::fabs(a - g_present_last_aspect) < 1e-3f) return;
+    g_present_last_aspect = a;
     ffcc::p5::set_display_aspect(a);
     const float w = ffcc::p5::widescreen_aspect();
     aurora_set_display_aspect(w > 0.0f ? w : 4.0f / 3.0f);
 }
 
+// the anisotropy option (Aurora patch 0040): the game's linear-filtered textures (trilinear
+// with real mipmaps; bilinear without, at their one level: the dungeon route's are all bilinear)
+// sampled at least at this anisotropy (the game asks GX_ANISO_1 everywhere; its texture objects
+// are not touched). E9, the resampler option (patch 0041): the EFB into the window with the area
+// sampler where it downscales (resolution above the window), bilinear otherwise (upstream's default)
+void apply_sampling() {
+    const std::string& an = ffcc::options::get("anisotropy");
+    const uint16_t level = an == "16x" ? 16 : an == "4x" ? 4 : 1;
+    aurora_set_texture_anisotropy(level);
+    ffcc::status::set("anisotropy_level", static_cast<long long>(aurora_get_texture_anisotropy()));
+    aurora_set_resampler(ffcc::options::get("resampler") == "area" ? SAMPLER_AREA : SAMPLER_BILINEAR);
+}
+
+// The picture's shape (FIX3, Aurora patch 0019). The game draws a 640x448 EFB that the console's
+// VI shows as a 4:3 picture; Aurora sized the EFB to the whole window, so play showed it
+// stretched (1.33x too wide in 16:9). In a window the EFB is now the largest 4:3
+// rectangle, centred, the rest black. FFCC_ASPECT=stretch is the old behaviour (the check's
+// control); FFCC_ASPECT=W:H another shape (headless too). Headless runs keep their EFB by
+// default, so every picture check (EFB captures, present logs) reads what it always did.
+void apply_aspect() {
+    const char *as = env("FFCC_ASPECT"), *headless = env("FFCC_HEADLESS");
+    const bool windowed = !(headless && !std::strcmp(headless, "1"));
+    float aspect = windowed ? 4.0f / 3.0f : 0.0f;
+    // widescreen (port/p5/picture.cpp): the EFB takes the picture's shape, headless too, so
+    // the margins are drawn and read back; `auto` follows the window (update_auto_aspect)
+    g_present_auto_aspect = false;
+    g_present_last_aspect = 0.0f;
+    if (ffcc::p5::widescreen_aspect() > 0.0f) {
+        aspect = ffcc::p5::widescreen_aspect();
+        if (ffcc::p5::widescreen_auto() && windowed) {
+            const AuroraWindowSize ws = aurora_get_window_size();
+            if (ws.width && ws.height) ffcc::p5::set_display_aspect(float(ws.width) / float(ws.height));
+            aspect = ffcc::p5::widescreen_aspect() > 0.0f ? ffcc::p5::widescreen_aspect() : 4.0f / 3.0f;
+            g_present_auto_aspect = true;
+        }
+    }
+    if (as) {
+        unsigned aw = 0, ah = 0;
+        if (!std::strcmp(as, "stretch") || !std::strcmp(as, "0")) aspect = 0.0f;
+        else if (std::sscanf(as, "%u:%u", &aw, &ah) == 2 && aw && ah) aspect = static_cast<float>(aw) / static_cast<float>(ah);
+    }
+    aurora_set_display_aspect(aspect);
+    char text[32] = "stretch";
+    if (aspect > 0.0f) std::snprintf(text, sizeof text, "%.6f", aspect);
+    ffcc::status::set("display_aspect", text);   // "1.333333" (4:3) or "stretch"
+}
+
+// the resolution option (port/options.h): "window" (off) keeps the EFB at the window's
+// size (today's play; 640x448 headless); Nx fixes it at the game's 640x448 times N whatever the
+// window (Aurora's VISetFrameBufferScale; with the 4:3 display aspect the height is 448 x N and
+// the width 4:3 of it), resampled to the window at present. Nothing rendered is read back into
+// the game: EFB copies scale with it and are sampled by normalised coordinates.
+void apply_resolution() {
+    const std::string& res = ffcc::options::get("resolution");
+    float scale = 0.0f;
+    if (res != "window") scale = static_cast<float>(std::atoi(res.c_str()));
+    VISetFrameBufferScale(scale);
+    ffcc::status::set("efb_scale", static_cast<long long>(scale));   // 0 = the window's size
+}
+
+// The menu during the game changed an option read here (port/p5/options_menu.h)
+void apply_option(const char* name) {
+    const std::string n = name;
+    if (n == "widescreen") apply_aspect();
+    else if (n == "resolution") apply_resolution();
+    else if (n == "anisotropy" || n == "resampler") apply_sampling();
+}
+
+// Closing the window (its X, Alt+F4), or the options menu's "Quit game" (the same event): while the game is at its memory
+// card the game goes on until the save is written, for a save's header comes some frames before its data. A second
+// close ends it at once. Presentation state, so not in the rollback snapshot.
+constexpr uint64_t kCloseMost = 10'000'000'000ull;   // wall: a card that never comes to rest doesn't keep the player
+constexpr uint64_t kCloseAgain = 400'000'000ull;     // wall: one press of the X comes as two events (SDL: the window's, and quit)
+constexpr long long kCardRest = 30;   // rows: a character's move between villages writes two files, one after the other
+uint64_t g_present_close_at = 0;      // when it was asked for; 0: it wasn't
+long long g_present_close_row = 0, g_present_close_busy = 0;   // the row then, and the last row the card was in use
+
+void close_now(const char* how) {
+    ffcc::status::set("close_how", how);
+    ffcc::status::set("close_waited_rows", g_frames - g_present_close_row);
+    leave("exit", 0);
+}
+
+void close_asked() {
+    const uint64_t now = SDL_GetTicksNS();
+    ffcc::status::count("close_events", "n");
+    if (g_present_close_at) {
+        if (now - g_present_close_at >= kCloseAgain) close_now("again");
+        return;
+    }
+    if (g_leaving || !port_card_busy()) leave("exit", 0);
+    g_present_close_at = now;
+    g_present_close_row = g_present_close_busy = g_frames;
+    ffcc::played::event("closing: the game's save first");
+}
+
+void close_wait() {
+    if (!g_present_close_at || g_leaving) return;
+    if (port_card_busy()) g_present_close_busy = g_frames;
+    if (g_frames - g_present_close_busy > kCardRest) close_now("saved");
+    if (SDL_GetTicksNS() - g_present_close_at > kCloseMost) close_now("bound");
+}
+
 void pump() {
     const ffcc::played::Timed timed(ffcc::played::kWindow);
-    const AuroraEvent* ev = aurora_update();
+    ffcc::droid::pump();
+    const AuroraEvent* ev = ffcc::droid::away() ? nullptr : aurora_update();
     while (ev && ev->type != AURORA_NONE) {
-        if (ev->type == AURORA_EXIT) leave("exit", 0);
+        if (ev->type == AURORA_EXIT) close_asked();
         if (ev->type == AURORA_SDL_EVENT) {
             ffcc::played::sdl_event(ev->sdl);
             ffcc::shot::on_event(ev->sdl);    // the screenshot key
             ffcc::fullscreen::on_event(ev->sdl);   // F11
-            ffcc::photo::on_event(ev->sdl);   // photo mode's key, and its controls in a session
-            ffcc::ffwd::on_event(ev->sdl);    // the fast-forward key
+            if (!ffcc::optmenu::open()) {
+                ffcc::photo::on_event(ev->sdl);   // photo mode's key, and its controls in a session
+                ffcc::ffwd::on_event(ev->sdl);    // the fast-forward key
+            }
+            ffcc::droid::event(ev->sdl);
         }
         ++ev;
     }
+    port_audio_watch();
     ffcc::ffwd::update();   // the key or the controller's button held, or not
     ffcc::hud::maptoggle::update();
     ffcc::winkeep::sample();
     update_auto_aspect();
+    close_wait();
 }
 
 // FFCC_FRAME_TIMES=PATH (a measurement aid): one CSV line per VIWaitForRetrace entry,
@@ -788,6 +906,7 @@ void fr_slots(double limit) {
     const ffcc::played::Timed timed(ffcc::played::kDraw);
     ffcc::fr::Slot s;
     while (ffcc::fr::next_slot(limit, &s)) {
+        if (ffcc::droid::away()) continue;   // nobody sees it
         // fast-forward presents whole frames only, at most once a refresh (the rest dropped)
         if (ffcc::ffwd::active() && (s.j < s.n || ffcc::ffwd::skip_present())) continue;
         if (ffcc::fr::skip_late(s, ffcc::pacer::field_time(s.field), ffcc::pacer::now_us())) continue;
@@ -816,6 +935,8 @@ void fr_slots(double limit) {
         ffcc::hud::menus::compose(g_frames);   // the menu view (menu_view)
         ffcc::plugins::present(port_vi_fields());   // the mod plugins' overlays
         ffcc::ach::compose();   // the achievements' notices (nothing unless signed in and played)
+        ffcc::hud::warmup::compose();
+        ffcc::optmenu::compose();
         tm.drawn = ffcc::pacer::now_us();
         const long long due = ahead ? ffcc::fr::present_due(ffcc::pacer::field_time(s.field))
                                     : ffcc::pacer::wait_field_time(s.field);
@@ -830,6 +951,7 @@ void fr_slots(double limit) {
         ffcc::runtime::after_present();
         ffcc::panes::after_present();
         ffcc::hud::mp::after_present();
+        ffcc::hud::warmup::after_present();
         ffcc::p5::post_after_present();   // status post_passes
         ffcc::p5::flare_status();         // status flare_*
         ffcc::p5::shadow_status();        // status shadow_*
@@ -873,6 +995,37 @@ void replayed_boundary() {
     }
 }
 
+// The options menu is open offline (port/p5/options_menu.h): the game waits here, between two frames. A frame that draws
+// nothing shows the last picture again (the present hold), under the overlays as they are now.
+void menu_pause() {
+    if (!ffcc::optmenu::paused()) return;
+    ffcc::played::hold_begin(nullptr);   // options_menu.cpp logs it
+    do {
+        const uint64_t t0 = SDL_GetTicksNS();
+        if (aurora_begin_frame()) {
+            ffcc::panes::compose(g_frames);
+            ffcc::hud::radar::compose(g_frames);
+            ffcc::hud::mp::compose(g_frames);
+            ffcc::hud::menus::compose(g_frames);
+            ffcc::plugins::present(port_vi_fields());
+            ffcc::ach::compose();
+            ffcc::optmenu::compose();
+            ffcc::presents::before_end_frame(g_frames - 1, "menu");
+            aurora_end_frame();
+            ffcc::presents::after_present();
+            ffcc::shot::after_present();
+            ffcc::p5::post_after_present();
+        }
+        ffcc::gbapads::before_pump(g_frames);   // with a controller connected a key waits there for its verdict
+        ffcc::optmenu::before_pump(g_frames - 1);
+        pump();
+        ffcc::optmenu::after_pump();
+        constexpr uint64_t kPeriod = 16'666'667ull;
+        if (const uint64_t took = SDL_GetTicksNS() - t0; took < kPeriod) SDL_DelayPrecise(kPeriod - took);
+    } while (ffcc::optmenu::paused());
+    ffcc::played::hold_end();
+}
+
 // VIWaitForRetrace entry (W3's hook): present the frame the game drew, pump events, begin the next.
 void on_vi_wait(uint32_t) {
     const bool quiet_present = presents_quietly();
@@ -903,7 +1056,10 @@ void on_vi_wait(uint32_t) {
         ffcc::photo::before_pump(g_frames - 1);  // FFCC_PHOTO_SCRIPT (tests)
         ffcc::ffwd::before_pump(g_frames - 1);   // FFCC_FF_SCRIPT (tests)
         ffcc::gbapads::before_pump(g_frames);
+        ffcc::optmenu::before_pump(g_frames - 1);
         pump();
+        ffcc::optmenu::after_pump();
+        menu_pause();
         ffcc::photo::frame_boundary();   // an armed photo mode records the next live frame from its start
         if (g_frame_times) {   // as below (the live frame's end; its next begin is at the retrace)
             static bool s_sized_fr = false;
@@ -939,6 +1095,7 @@ void on_vi_wait(uint32_t) {
         ffcc::plugins::present(port_vi_fields());   // the mod plugins' overlays (ImGui)
         ffcc::hud::warmup::compose();          // nothing once the boot's hold has ended
         ffcc::ach::compose();                  // the achievements' notices (nothing unless signed in and played)
+        ffcc::optmenu::compose();
         ffcc::presents::before_end_frame(g_frames - 1, "vi");   // FFCC_PRESENT_LOG
         ffcc::fr::tag_live_end();   // resting: presented at once (nothing with frame_rate off)
         aurora_end_frame();
@@ -953,7 +1110,10 @@ void on_vi_wait(uint32_t) {
     ffcc::photo::before_pump(g_frames - 1);  // FFCC_PHOTO_SCRIPT (tests)
     ffcc::ffwd::before_pump(g_frames - 1);   // FFCC_FF_SCRIPT (tests)
     ffcc::gbapads::before_pump(g_frames);   // FFCC_TEST_PADS (pad_tests' virtual pads); else nothing
+    ffcc::optmenu::before_pump(g_frames - 1);
     pump();
+    ffcc::optmenu::after_pump();
+    menu_pause();
     ffcc::photo::frame_boundary();   // an armed photo mode records the next frame from its start
     begin_game_frame("vi_wait");   // tried again until a frame begins (status aurora_frames.begin_failed)
     if (g_frame_times) {
@@ -1018,8 +1178,9 @@ void photo_session() {
         }
     }
     if (ffcc::photo::begin_session(row)) {
-        ffcc::played::hold_begin();
+        ffcc::played::hold_begin("photo mode");
         for (;;) {
+            ffcc::gbapads::before_pump(g_frames);   // with a controller connected a key waits there for its verdict
             pump();   // the session's keys, the screenshot key, closing the window (leave "exit")
             if (!ffcc::photo::tick()) break;
             if (!aurora_begin_frame()) {   // nothing to present to (a minimized window): try again
@@ -1119,6 +1280,7 @@ void present_once() {
         ffcc::hud::warmup::compose();   // the boot's pipeline hold (pipeline_warmup_hold)
         ffcc::hud::netwait::compose();  // the online session's wait for the others
         ffcc::ach::compose();           // the achievements' notices (nothing unless signed in and played)
+        ffcc::optmenu::compose();
         ffcc::presents::before_end_frame(g_frames - 1, g_present_kind);
         aurora_end_frame();
         g_frame_begun = false;
@@ -1336,6 +1498,9 @@ extern "C" void port_gx_split_frame(const char* who) {
     ffcc::status::count("gx_frame_splits", who ? who : "?");
 }
 
+// The window was closed, and the game goes on until its save is written: nothing may hold it still (the options menu, photo mode)
+extern "C" int port_closing(void) { return g_present_close_at != 0; }
+
 extern "C" void port_seats_observe(void);   // port/p7/seats_link.cpp
 extern "C" void port_npc_observe(void);     // port/p7/npc_game.cpp (FFCC_NPC_PROBE only)
 extern "C" void port_mog_observe(void);     // port/p7/mog_game.cpp
@@ -1469,6 +1634,7 @@ int main(int argc, char** argv) {
         ffcc::status::set("net_error", bad.c_str());
         leave("net_flags", 8);
     }
+    if (env("FFCC_NET")) ffcc::droid::online();
     // the options (port/options.h): every option off unless its env var names a value; each
     // reported in status "options" as the run has it; a bad value ends the run before the game
     if (const std::string bad = ffcc::options::init(); !bad.empty()) {
@@ -1612,6 +1778,7 @@ int main(int argc, char** argv) {
     ffcc::hud::menus::configure(config);   // the menu view (menu_view), ImGui headless too
     ffcc::plugins::configure(config);      // with mods on, ImGui headless too (plugins' overlays)
     ffcc::hud::warmup::configure(config);  // the warm-up hold's panel's font (windowed, pipeline_warmup on)
+    ffcc::optmenu::configure(config);      // the options during the game (options_menu)
     ffcc::cmdreq::init();             // direct command buttons (direct_commands)
     // the planted control (Aurora patch 0015), before Aurora builds any shader: a TEV register
     // first written by a colour op is not loaded from GXSetTevColor again, as upstream did (its
@@ -1655,61 +1822,9 @@ int main(int argc, char** argv) {
     aurora_set_os_time_callback(&virtual_time, nullptr);
     if (!(headless && !std::strcmp(headless, "1"))) ffcc::testwin::report(aurora_get_window());   // the status keys
     texture_pack_start(user, headless && !std::strcmp(headless, "1"));   // (port/options.h)
-    // the anisotropy option (Aurora patch 0040): the game's linear-filtered textures (trilinear
-    // with real mipmaps; bilinear without, at their one level: the dungeon route's are all bilinear)
-    // sampled at least at this anisotropy (the game asks GX_ANISO_1 everywhere; its texture objects
-    // are not touched). E9, the resampler option (patch 0041): the EFB into the window with the area
-    // sampler where it downscales (resolution above the window), bilinear otherwise (upstream's default)
-    {
-        const std::string& an = ffcc::options::get("anisotropy");
-        const uint16_t level = an == "16x" ? 16 : an == "4x" ? 4 : 1;
-        aurora_set_texture_anisotropy(level);
-        ffcc::status::set("anisotropy_level", static_cast<long long>(aurora_get_texture_anisotropy()));
-        if (ffcc::options::get("resampler") == "area") aurora_set_resampler(SAMPLER_AREA);
-    }
-    // The picture's shape (FIX3, Aurora patch 0019). The game draws a 640x448 EFB that the console's
-    // VI shows as a 4:3 picture; Aurora sized the EFB to the whole window, so play showed it
-    // stretched (1.33x too wide in 16:9). In a window the EFB is now the largest 4:3
-    // rectangle, centred, the rest black. FFCC_ASPECT=stretch is the old behaviour (the check's
-    // control); FFCC_ASPECT=W:H another shape (headless too). Headless runs keep their EFB by
-    // default, so every picture check (EFB captures, present logs) reads what it always did.
-    {
-        const char* as = env("FFCC_ASPECT");
-        const bool windowed = !(headless && !std::strcmp(headless, "1"));
-        float aspect = windowed ? 4.0f / 3.0f : 0.0f;
-        // widescreen (port/p5/picture.cpp): the EFB takes the picture's shape, headless too, so
-        // the margins are drawn and read back; `auto` follows the window (update_auto_aspect)
-        if (ffcc::p5::widescreen_aspect() > 0.0f) {
-            aspect = ffcc::p5::widescreen_aspect();
-            if (ffcc::p5::widescreen_auto() && windowed) {
-                const AuroraWindowSize ws = aurora_get_window_size();
-                if (ws.width && ws.height) ffcc::p5::set_display_aspect(float(ws.width) / float(ws.height));
-                aspect = ffcc::p5::widescreen_aspect() > 0.0f ? ffcc::p5::widescreen_aspect() : 4.0f / 3.0f;
-                g_auto_aspect = true;
-            }
-        }
-        if (as) {
-            unsigned aw = 0, ah = 0;
-            if (!std::strcmp(as, "stretch") || !std::strcmp(as, "0")) aspect = 0.0f;
-            else if (std::sscanf(as, "%u:%u", &aw, &ah) == 2 && aw && ah) aspect = static_cast<float>(aw) / static_cast<float>(ah);
-        }
-        aurora_set_display_aspect(aspect);
-        char text[32] = "stretch";
-        if (aspect > 0.0f) std::snprintf(text, sizeof text, "%.6f", aspect);
-        ffcc::status::set("display_aspect", text);   // "1.333333" (4:3) or "stretch"
-    }
-    // the resolution option (port/options.h): "window" (off) keeps the EFB at the window's
-    // size (today's play; 640x448 headless); Nx fixes it at the game's 640x448 times N whatever the
-    // window (Aurora's VISetFrameBufferScale; with the 4:3 display aspect the height is 448 x N and
-    // the width 4:3 of it), resampled to the window at present. Nothing rendered is read back into
-    // the game: EFB copies scale with it and are sampled by normalised coordinates.
-    {
-        const std::string& res = ffcc::options::get("resolution");
-        float scale = 0.0f;
-        if (res != "window") scale = static_cast<float>(std::atoi(res.c_str()));
-        if (scale > 0.0f) VISetFrameBufferScale(scale);
-        ffcc::status::set("efb_scale", static_cast<long long>(scale));   // 0 = the window's size
-    }
+    apply_sampling();
+    apply_aspect();
+    apply_resolution();
     // the post-processing pass (port/p5/post.h, Aurora patch 0045): fxaa, sharpen,
     // color_space, gamma, crt, at the present's resample, before the port's ImGui overlays
     ffcc::p5::post_configure();
@@ -1769,11 +1884,13 @@ int main(int argc, char** argv) {
         }
         ffcc::fr::init(hl, hz);
         ffcc::ffwd::init(hl, hz);   // the fast-forward key (fast_forward, _pad, _speed); presents <= hz
+        ffcc::droid::start(aurora_get_window(), hz);
     }
     port_vi_set_hooks(&on_vi_wait, &on_retrace);
     ffcc::debug::register_dump("mem1", g_mem1, kMem1Size);
     ffcc::runtime::init(user);       // card, pad/load replay, RTC, capture (port/runtime/runtime.h)
     ffcc::gbapads::init(headless && !std::strcmp(headless, "1"));   // host controllers -> the GBAs' keys; the keyboard
+    ffcc::optmenu::init(user, disc, &apply_option);
     ffcc::hud::buttons::init();      // the button pictures in the texts: which device each player uses
     ffcc::presents::init();          // FFCC_PRESENT_LOG (port/present_log.h)
     ffcc::shot::init(user);          // the screenshot key (screenshot_key; PNG to <user>/screenshots/)

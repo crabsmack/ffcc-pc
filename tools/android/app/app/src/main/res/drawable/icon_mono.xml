@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- the same crystal in one colour, for themed icons -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF" android:pathData="M52.15,28.46 L39.26,42.07 L47.14,46.37 Z M54,28.54 L48.89,46.8 L59.11,46.8 Z M55.85,28.46 L60.86,46.37 L68.74,42.07 Z M38.7,43.82 L46.8,48.23 L46.8,59.77 L38.7,64.18 Z M48.6,48.6 L59.4,48.6 L59.4,59.4 L48.6,59.4 Z M61.2,48.23 L69.3,43.82 L69.3,64.18 L61.2,59.77 Z M39.26,65.93 L47.14,61.63 L52.15,79.54 Z M48.89,61.2 L59.11,61.2 L54,79.46 Z M60.86,61.63 L68.74,65.93 L55.85,79.54 Z" />
+</vector>

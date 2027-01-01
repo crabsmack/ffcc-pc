@@ -1,0 +1,4 @@
+# Gradle writes elsewhere (tools/android/build.py); an IDE writes here
+.gradle/
+build/
+local.properties

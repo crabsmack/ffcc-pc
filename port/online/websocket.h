@@ -1,6 +1,7 @@
 // port/online/websocket.h: one WebSocket connection to a Nostr relay (gamelist.h), on threads of its own: opening, sending
 // and closing never wait on the network. Windows: WinHTTP (the system's TLS and proxy settings). Linux: libcurl, loaded at
-// run time as port/achievements/http.cpp does, for the TLS connection; the WebSocket protocol (RFC 6455) is here.
+// run time as port/achievements/http.cpp does, for the TLS connection; Android: its own (compat/linux/android_net.h). The
+// WebSocket protocol (RFC 6455) is here for both.
 // Text messages only. A message over kMaxMessage, or more than kMaxWaiting of them unread, ends the connection.
 #pragma once
 #include <memory>

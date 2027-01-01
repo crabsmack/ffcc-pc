@@ -46,6 +46,7 @@ void port_p5_2d_zoom(float cx, float cy, float s);
 namespace ffcc::p5 {
 float widescreen_aspect();   // 0 = off
 bool widescreen_auto();
+void picture_reread();       // widescreen, draw_distance and hud_placement changed during the game: between two frames
 void set_display_aspect(float aspect);   // `auto`: the window's shape (port/main.cpp)
 }  // namespace ffcc::p5
 #endif

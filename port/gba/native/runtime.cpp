@@ -903,7 +903,12 @@ void check_irq(w2c_env* in)
 // a snapshot copies it, and a restore copies it back and sets *slot. x64 Windows ABI: the slot
 // in rcx, the fiber to switch to in rdx, SwitchToFiber in r8, the side stack's top (16-aligned) in r9.
 extern "C" void gba_park_switch(uint64_t* slot, void* to, void(WINAPI* sw)(void*), void* side_top);
-#if defined(__linux__)
+#if defined(__aarch64__)
+#include "../../compat/linux/arm64_switch.h"
+#endif
+#if defined(__aarch64__)
+FFCC_ARM64_PARK("gba_park_switch");   // the Android build
+#elif defined(__linux__)
 // The same park for the System V ABI (the Linux build; SwitchToFiber is
 // port/compat/linux/win32_lite.cpp's): callee-saved rbx, rbp, r12-r15, MXCSR and the x87 control
 // word; the slot in rdi, the fiber in rsi, SwitchToFiber in rdx, the side stack's top in rcx; no

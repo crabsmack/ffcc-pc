@@ -30,7 +30,7 @@ remain inside the decompiled code itself.
 | [Aurora](https://github.com/encounter/aurora), with the patches in `tools/aurora/patches/` | The GameCube SDK's graphics, input, disc and card calls on a PC | MIT |
 | [Dawn](https://github.com/encounter/dawn) | WebGPU, under Aurora | BSD-3-Clause |
 | [SDL3](https://github.com/libsdl-org/SDL) | Windows, input, audio | Zlib |
-| [nod](https://github.com/encounter/nod) | Reading the disc image | MIT or Apache-2.0 |
+| [nod](https://github.com/encounter/nod) | Reading the disc image | MIT or Apache-2.0 (the Android app's is built from source, with its Rust crates: MIT, Apache-2.0, BSD, Zlib and similar) |
 | DirectX Shader Compiler, dxil.dll (in Dawn's package) | Shaders on Direct3D 12 | NCSA; Microsoft's terms |
 | Dear ImGui, FreeType, fmt, Abseil, libpng, zlib-ng, Zstandard, xxHash, SQLite, nlohmann/json | Aurora's own dependencies | MIT, FTL, MIT, Apache-2.0, libpng, Zlib, BSD-3-Clause, BSD-2-Clause, public domain, MIT |
 | [mGBA](https://github.com/mgba-emu/mgba) (its GBA core, unmodified) | The Game Boy Advances, when emulated | MPL-2.0 |

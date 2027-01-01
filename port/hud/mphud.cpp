@@ -528,7 +528,9 @@ void compose(long long row) {
         // y 144 / from 312 of 448), rows a little tighter so a top and a bottom strip of 8 commands
         // never meet
         const float inner = extra ? bw + std::round(4 * s) : 0.0f;
-        const float x = right ? float(width) - std::round(4 * s) - bw - inner : std::round(4 * s) + inner;
+        float a[4];
+        ffcc::panes::corner_area(width, height, a);
+        const float x = right ? std::round(a[0] + a[2]) - std::round(4 * s) - bw - inner : std::round(a[0]) + std::round(4 * s) + inner;
         const float top = eight ? 152.0f : 112.0f, end = eight ? 304.0f : 376.0f;
         const float y = bottom ? std::round(float(height) * (end / 448.0f)) - bh : std::round(float(height) * (top / 448.0f));
         list->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + bh), IM_COL32(8, 16, 40, 150), 4.0f * s);

@@ -26,7 +26,8 @@
 // player at its centre, one map unit = one GBA pixel, exactly the range the filter keeps) at the
 // overlay scale (port/gba/panes.h overlay_scale(), the overlay_scale option), in the top right
 // corner with the panes' margin; the map half-blended (white walkable ground), enemies red,
-// treasure gold, the player a blue diamond, the kind's name on a tab under the panel.
+// treasure gold, the player a blue diamond. No name for the kind: the GBA's radar has none. Behind the
+// single-player menu, a shop or the smith it is hidden, as the hearts are (view.h hud_alpha).
 //
 // Env (checks only):
 //   FFCC_RADAR_LOG=PATH   a CSV per present: "S,row,HEX" GbaQue's radar bytes when they changed
@@ -57,6 +58,7 @@ bool on();   // tv_radar is not off
 // shared map has it (panes.h bonus_text). The original sent it to a GBA on port 2 in single player too. Seen and hidden with
 // the game's own hearts, whatever tv_radar and the map button say.
 bool bonus_shown();
+void reread();   // tv_radar and bonus_condition changed during the game
 // Each present between aurora_begin_frame and aurora_end_frame (`row`: the game frames so far).
 void compose(long long row);
 // At exit: the status counters, the log closed.

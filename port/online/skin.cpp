@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../hud/menuart.h"
+#include "../hud/texture.h"
 #include "discfile.h"
 #include "gbapreview.h"
 
@@ -17,14 +18,15 @@ namespace ffcc::skin {
 namespace {
 
 struct Pic {
-    SDL_Texture* tex = nullptr;
+    ImTextureID tex = 0;   // SDL's in the launcher, Aurora's in the game
     int w = 0, h = 0;
-    ImTextureID id() const { return static_cast<ImTextureID>(reinterpret_cast<intptr_t>(tex)); }
+    ImTextureID id() const { return tex; }
 };
 
 SDL_Renderer* g_ren = nullptr;
 float g_s = 1;
-bool g_art = false;
+bool g_art = false, g_phone = false;
+float g_left = 0, g_right = 0;
 Pic g_map, g_frame, g_plate, g_plate_on, g_leaf[2], g_pill[2], g_news[2], g_logo, g_sheet;
 
 float px(float v) { return v * g_s; }
@@ -33,12 +35,22 @@ ImU32 flat(unsigned c, float a = 1) { return ImGui::GetColorU32(rgb(c, a)); }
 
 Pic upload(const std::vector<uint32_t>& px4, int w, int h) {
     Pic p;
-    p.tex = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
-    if (!p.tex) return p;
-    SDL_UpdateTexture(p.tex, nullptr, px4.data(), w * 4);
-    SDL_SetTextureBlendMode(p.tex, SDL_BLENDMODE_BLEND);
+    if (g_ren) {
+        SDL_Texture* t = SDL_CreateTexture(g_ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (!t) return p;
+        SDL_UpdateTexture(t, nullptr, px4.data(), w * 4);
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        p.tex = static_cast<ImTextureID>(reinterpret_cast<intptr_t>(t));
+    } else {
+        p.tex = hud::update_texture(0, uint32_t(w), uint32_t(h), px4.data());
+    }
     p.w = w, p.h = h;
     return p;
+}
+
+void drop(Pic& p) {
+    if (p.tex && g_ren) SDL_DestroyTexture(reinterpret_cast<SDL_Texture*>(static_cast<intptr_t>(p.tex)));
+    p = {};
 }
 
 using Image = hud::menuart::Image;
@@ -63,7 +75,7 @@ bool cut(Pic& to, const Image& i, int x0, int y0, int x1, int y1) {
     const auto p = crop(i, x0, y0, x1, y1);
     if (p.empty()) return false;
     to = upload(p, x1 - x0, y1 - y0);
-    return to.tex;
+    return to.tex != 0;
 }
 
 const Image* named(const std::vector<Image>& set, const char* name, int w, int h) {
@@ -204,6 +216,9 @@ bool over(const char* label, ImVec2 size, const ImVec4& ink, float pad, float up
 
 bool art() { return g_art; }
 float button_pad() { return px(14); }
+void phone() { g_phone = true; }
+void safe(float left, float right) { g_left = left, g_right = right; }
+float tabs_at() { return px(g_phone ? 5 : 14); }
 
 void open(SDL_Renderer* ren, const char* disc, float scale) {
     g_ren = ren, g_s = scale;
@@ -213,27 +228,23 @@ void open(SDL_Renderer* ren, const char* disc, float scale) {
 }
 
 void close() {
-    for (Pic* p : {&g_map, &g_frame, &g_plate, &g_plate_on, &g_leaf[0], &g_leaf[1], &g_pill[0], &g_pill[1], &g_news[0], &g_news[1], &g_logo, &g_sheet}) {
-        if (p->tex) SDL_DestroyTexture(p->tex);
-        *p = {};
-    }
+    for (Pic* p : {&g_map, &g_frame, &g_plate, &g_plate_on, &g_leaf[0], &g_leaf[1], &g_pill[0], &g_pill[1], &g_news[0], &g_news[1], &g_logo, &g_sheet}) drop(*p);
     g_art = false, g_ren = nullptr;
 }
 
-void backdrop(ImDrawList* dl, ImVec2 at, ImVec2 size, ImVec2* inner_min, ImVec2* inner_max) {
-    const ImVec2 end(at.x + size.x, at.y + size.y), a(at.x + px(10), at.y + px(58)), b(end.x - px(10), end.y - px(10));
-    *inner_min = ImVec2(a.x + px(38), a.y + px(42)), *inner_max = ImVec2(b.x - px(36), b.y - px(35));
-    if (g_art) {
-        const float k = std::max(size.x / float(g_map.w), size.y / float(g_map.h)) * 1.2f, w = size.x / k, h = size.y / k;
-        const float u = (float(g_map.w) - w) * 0.5f, v = (float(g_map.h) - h) * 0.4f;
-        part(dl, g_map, at.x, at.y, end.x, end.y, u, v, u + w, v + h, IM_COL32(205, 205, 205, 255));
-        sliced(dl, g_frame, a, b, 34, 34, px(34), px(34), IM_COL32_WHITE);
-        const float lw = px(150), lh = lw * 200 / 288, rw = px(215), rh = rw * 200 / 288;
-        part(dl, g_leaf[0], at.x - px(8), at.y + px(46), at.x - px(8) + lw, at.y + px(46) + lh, 0, 0, 288, 200, IM_COL32_WHITE);
-        part(dl, g_leaf[1], end.x + px(4) - rw, end.y + px(4) - rh, end.x + px(4), end.y + px(4), 0, 0, 288, 200, IM_COL32_WHITE);
+void open_in_game(const char* disc, float scale) {
+    g_s = scale;
+    if (g_frame.tex || g_sheet.tex) return;
+    const auto world2 = disc && *disc ? set_of(disc, "dvd/menu/world2.tex") : std::vector<Image>{};
+    if (const Image* frame = named(world2, "world27", 416, 424); !frame || !cut(g_frame, *frame, 0, 0, 416, 262)) make_sheet();
+}
+
+void panel(ImDrawList* dl, ImVec2 a, ImVec2 b) {
+    if (g_frame.tex) {
+        const float edge = px(g_phone ? 26 : 34);
+        sliced(dl, g_frame, a, b, 34, 34, edge, edge, IM_COL32_WHITE);
         return;
     }
-    dl->AddRectFilled(at, end, IM_COL32(74, 98, 86, 255));
     dl->AddRectFilled(ImVec2(a.x, a.y + px(4)), ImVec2(b.x, b.y + px(4)), IM_COL32(0, 0, 0, 70), px(10));
     dl->AddRectFilled(a, b, IM_COL32(104, 88, 40, 255), px(10));
     dl->AddRect(a, b, IM_COL32(56, 46, 18, 255), px(10), 0, px(2));
@@ -244,6 +255,34 @@ void backdrop(ImDrawList* dl, ImVec2 at, ImVec2 size, ImVec2* inner_min, ImVec2*
         const float d = px(float(i) * 1.5f);
         dl->AddRect(ImVec2(sa.x + d, sa.y + d), ImVec2(sb.x - d, sb.y - d), IM_COL32(70, 48, 18, 70 - i * 8), px(4), 0, px(1.5f));
     }
+}
+
+void groove(ImDrawList* dl, ImVec2 a, ImVec2 b, float at, bool hot) {
+    const float h = b.y - a.y, r = std::round(h * 0.34f), th = std::round(h * 0.13f);
+    const float y = (a.y + b.y) * 0.5f, x0 = a.x + r + 2, x1 = b.x - r - 2, x = x0 + (x1 - x0) * at;
+    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), ImGui::GetColorU32(ImVec4(1, 0.97f, 0.86f, 0.60f)), th);
+    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x, y + th), flat(0x9CC43C), th);
+    dl->AddRect(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), flat(0x4A3312, 0.8f), th, 0, std::max(1.f, px(1)));
+    dl->AddCircleFilled(ImVec2(x, y), r, flat(hot ? 0xF8DC9C : 0xECCB80), 32);
+    dl->AddCircle(ImVec2(x, y), r, flat(0x4A3312, 0.9f), 32, std::max(1.f, px(1.4f)));
+}
+
+void backdrop(ImDrawList* dl, ImVec2 at, ImVec2 size, ImVec2* inner_min, ImVec2* inner_max) {
+    const ImVec2 end(at.x + size.x, at.y + size.y), a(at.x + g_left + px(10), at.y + px(g_phone ? 45 : 58)), b(end.x - g_right - px(10), end.y - px(g_phone ? 4 : 10));
+    *inner_min = ImVec2(a.x + px(g_phone ? 34 : 38), a.y + px(g_phone ? 30 : 42)), *inner_max = ImVec2(b.x - px(g_phone ? 30 : 36), b.y - px(g_phone ? 22 : 35));
+    if (g_art) {
+        const float k = std::max(size.x / float(g_map.w), size.y / float(g_map.h)) * 1.2f, w = size.x / k, h = size.y / k;
+        const float u = (float(g_map.w) - w) * 0.5f, v = (float(g_map.h) - h) * 0.4f;
+        part(dl, g_map, at.x, at.y, end.x, end.y, u, v, u + w, v + h, IM_COL32(205, 205, 205, 255));
+        panel(dl, a, b);
+        const float lw = px(g_phone ? 105 : 150), lh = lw * 200 / 288, rw = px(g_phone ? 130 : 215), rh = rw * 200 / 288;
+        const ImVec2 l(at.x + g_left - px(8), a.y - px(12)), r(end.x - g_right + px(4), end.y + px(4));
+        part(dl, g_leaf[0], l.x, l.y, l.x + lw, l.y + lh, 0, 0, 288, 200, IM_COL32_WHITE);
+        part(dl, g_leaf[1], r.x - rw, r.y - rh, r.x, r.y, 0, 0, 288, 200, IM_COL32_WHITE);
+        return;
+    }
+    dl->AddRectFilled(at, end, IM_COL32(74, 98, 86, 255));
+    panel(dl, a, b);
 }
 
 int tabs(const char* const* names, int count, int on, ImVec2 at, float wide) {
@@ -295,7 +334,7 @@ bool news(const char* what, const char* then, ImVec2 size, bool click, float don
         const int w = int(std::lround(b.x - a.x)), h = int(std::lround(b.y - a.y));
         Pic& p = g_news[tall];
         if (p.w != w || p.h != h) {
-            if (p.tex) SDL_DestroyTexture(p.tex);
+            drop(p);
             p = make_crystal(w, h);
         }
         a = ImVec2(std::floor(a.x), std::floor(a.y)), b = ImVec2(a.x + float(w), a.y + float(h));
@@ -353,21 +392,14 @@ bool radio(const char* label, bool on) {   // ImGui's item, its mark drawn small
 bool slider(const char* id, int* value, int min, int max, float wide) {   // ImGui's item (dragged, clicked, arrow keys), drawn by us
     for (ImGuiCol c : {ImGuiCol_FrameBg, ImGuiCol_FrameBgHovered, ImGuiCol_FrameBgActive, ImGuiCol_SliderGrab, ImGuiCol_SliderGrabActive, ImGuiCol_Border})
         ImGui::PushStyleColor(c, ImVec4(0, 0, 0, 0));
-    const float h = ImGui::GetFrameHeight(), r = std::round(h * 0.34f), th = std::round(h * 0.13f);
+    const float r = std::round(ImGui::GetFrameHeight() * 0.34f);
     ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 2 * r);
     ImGui::SetNextItemWidth(wide);
     const bool moved = ImGui::SliderInt(id, value, min, max, "", ImGuiSliderFlags_AlwaysClamp);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(6);
-    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
-    const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
-    const float y = (a.y + b.y) * 0.5f, x0 = a.x + r + 2, x1 = b.x - r - 2, x = x0 + (x1 - x0) * float(*value - min) / float(max - min);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), ImGui::GetColorU32(ImGuiCol_FrameBgHovered), th);
-    dl->AddRectFilled(ImVec2(x0 - r, y - th), ImVec2(x, y + th), flat(0x9CC43C), th);
-    dl->AddRect(ImVec2(x0 - r, y - th), ImVec2(x1 + r, y + th), flat(0x4A3312, 0.8f), th, 0, std::max(1.f, px(1)));
-    dl->AddCircleFilled(ImVec2(x, y), r, flat(hot ? 0xF8DC9C : 0xECCB80), 32);
-    dl->AddCircle(ImVec2(x, y), r, flat(0x4A3312, 0.9f), 32, std::max(1.f, px(1.4f)));
+    groove(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), float(*value - min) / float(max - min),
+           ImGui::IsItemHovered() || ImGui::IsItemActive());
     return moved;
 }
 
@@ -386,6 +418,7 @@ void theme() {
     s.FramePadding = ImVec2(8, 5);
     s.ItemSpacing = ImVec2(8, 7);
     s.PopupRounding = 4;
+    if (g_phone) s.FramePadding.y = 9, s.ItemSpacing.y = 9, s.ScrollbarSize = 10;
     ImVec4* c = s.Colors;
     const ImVec4 none(0, 0, 0, 0);
     c[ImGuiCol_Text] = kInk;

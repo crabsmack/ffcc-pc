@@ -10,9 +10,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <vector>
 
+#include "../compat/linux/android_app.h"
 #include "../gba/core.h"
+#include "../p5/options_menu.h"
 #include "../p7/mog.h"
 #include "../sdk/port_sdk.h"
 #include "../status.h"
@@ -40,7 +44,9 @@ unsigned g_upper = 0;      // GBA ports 5-8 (bit k = channel 4 + k; max_players 
 int g_drop = -1;           // the planted control's channel
 bool g_sent[8];
 uint16_t g_last[8];
-bool g_enhanced = false;   // the enhanced layout: X (the right stick up) is Mog's alone, never a second B
+// the enhanced layout: X (the right stick up) is Mog's alone, never a second B. The options menu changes it while playing
+// (set_layout): named g_present_* to stay out of the snapshots
+bool g_present_enhanced = false;
 
 // The option gba_menu_close=map (the players' default): the GBA is always on its map when Select gives it the keys, and its menu
 // is a B away. That B is pressed here, once the GBA has the keys, so that Select opens the menu. Only a key: a session's other
@@ -98,6 +104,48 @@ void test_error(const char* what) {
     std::fprintf(stderr, "[gba_pads] %s\n", what);
 }
 
+// "ROW ACTION ARGS" (gba_pads.h)
+bool parse(const char* line, Action& act) {
+    long long row = 0;
+    char what[32] = {}, a[64] = {}, b[64] = {}, c[64] = {};
+    const int got = std::sscanf(line, "%lld %31s %63s %63s %63s", &row, what, a, b, c);
+    act = {row, Action::Attach, 0, 0, 0};
+    bool ok = got >= 3;
+    const int pad = std::atoi(a) - 1;
+    if (!std::strcmp(what, "attach") || !std::strcmp(what, "detach")) {
+        act.kind = what[0] == 'a' ? Action::Attach : Action::Detach;
+        act.pad = pad;
+        act.code = got >= 4 && !std::strcmp(b, "touch");
+        ok = ok && pad >= 0 && pad < kVirtualPads;
+    } else if (!std::strcmp(what, "button")) {
+        act.kind = Action::Button;
+        act.pad = pad;
+        act.code = SDL_GetGamepadButtonFromString(b);
+        act.value = std::atoi(c);
+        ok = got == 5 && pad >= 0 && pad < kVirtualPads && act.code >= 0 && act.code < SDL_GAMEPAD_BUTTON_COUNT;
+    } else if (!std::strcmp(what, "axis")) {
+        act.kind = Action::Axis;
+        act.pad = pad;
+        act.code = SDL_GetGamepadAxisFromString(b);
+        act.value = std::atoi(c);
+        ok = got == 5 && pad >= 0 && pad < kVirtualPads && act.code >= 0 && act.code < SDL_GAMEPAD_AXIS_COUNT;
+    } else if (!std::strcmp(what, "gbakeys")) {
+        act.kind = Action::GbaKeys;
+        act.pad = pad;
+        act.value = int(std::strtol(b, nullptr, 16));
+        // KEYINPUT's 10 bits, and bits 14-15: the seat's Mog bits (port/p7/mog.h)
+        ok = got == 4 && pad >= 0 && pad < 8 && act.value >= 0 && (act.value & ~0xC3FF) == 0;
+    } else if (!std::strcmp(what, "key")) {
+        act.kind = Action::Key;
+        act.code = std::atoi(a);
+        act.value = std::atoi(b);
+        ok = got == 4 && act.code > SDL_SCANCODE_UNKNOWN && act.code < SDL_SCANCODE_COUNT;
+    } else {
+        ok = false;
+    }
+    return ok;
+}
+
 void load_script(const char* path) {
     // io: a test pad script of a few lines: small reads are fine (tools/port/lowio_scan.py)
     FILE* f = std::fopen(path, "r");
@@ -110,44 +158,9 @@ void load_script(const char* path) {
     while (std::fgets(line, sizeof line, f)) {
         ++n;
         if (char* h = std::strchr(line, '#')) *h = 0;
-        long long row = 0;
-        char what[32] = {}, a[64] = {}, b[64] = {}, c[64] = {};
-        const int got = std::sscanf(line, "%lld %31s %63s %63s %63s", &row, what, a, b, c);
-        if (got <= 0) continue;
-        Action act{row, Action::Attach, 0, 0, 0};
-        bool ok = got >= 3;
-        const int pad = std::atoi(a) - 1;
-        if (!std::strcmp(what, "attach") || !std::strcmp(what, "detach")) {
-            act.kind = what[0] == 'a' ? Action::Attach : Action::Detach;
-            act.pad = pad;
-            ok = ok && pad >= 0 && pad < kVirtualPads;
-        } else if (!std::strcmp(what, "button")) {
-            act.kind = Action::Button;
-            act.pad = pad;
-            act.code = SDL_GetGamepadButtonFromString(b);
-            act.value = std::atoi(c);
-            ok = got == 5 && pad >= 0 && pad < kVirtualPads && act.code >= 0 && act.code <= SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
-        } else if (!std::strcmp(what, "axis")) {
-            act.kind = Action::Axis;
-            act.pad = pad;
-            act.code = SDL_GetGamepadAxisFromString(b);
-            act.value = std::atoi(c);
-            ok = got == 5 && pad >= 0 && pad < kVirtualPads && act.code >= 0 && act.code < SDL_GAMEPAD_AXIS_COUNT;
-        } else if (!std::strcmp(what, "gbakeys")) {
-            act.kind = Action::GbaKeys;
-            act.pad = pad;
-            act.value = int(std::strtol(b, nullptr, 16));
-            // KEYINPUT's 10 bits, and bits 14-15: the seat's Mog bits (port/p7/mog.h)
-            ok = got == 4 && pad >= 0 && pad < 8 && act.value >= 0 && (act.value & ~0xC3FF) == 0;
-        } else if (!std::strcmp(what, "key")) {
-            act.kind = Action::Key;
-            act.code = std::atoi(a);
-            act.value = std::atoi(b);
-            ok = got == 4 && act.code > SDL_SCANCODE_UNKNOWN && act.code < SDL_SCANCODE_COUNT;
-        } else {
-            ok = false;
-        }
-        if (!ok) {
+        if (line[std::strspn(line, " \t\r\n")] == 0) continue;
+        Action act;
+        if (!parse(line, act)) {
             char msg[96];
             std::snprintf(msg, sizeof msg, "FFCC_TEST_PADS line %d not understood", n);
             test_error(msg);
@@ -161,16 +174,17 @@ void load_script(const char* path) {
         for (size_t j = i; j > 0 && g_actions[j - 1].row > g_actions[j].row; --j) std::swap(g_actions[j - 1], g_actions[j]);
 }
 
-void attach(int pad) {
+void attach(int pad, bool touch) {
     if (g_vjoy[pad]) return test_error("attach: that virtual pad is attached already");
     SDL_VirtualJoystickDesc d;
     SDL_INIT_INTERFACE(&d);
     d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     d.naxes = SDL_GAMEPAD_AXIS_COUNT;
-    d.nbuttons = SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;   // south .. dpad right: index = SDL_GamepadButton
+    d.nbuttons = touch ? SDL_GAMEPAD_BUTTON_COUNT : SDL_GAMEPAD_BUTTON_DPAD_RIGHT + 1;   // south .. dpad right: index = SDL_GamepadButton
     d.button_mask = (1u << d.nbuttons) - 1;
     d.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
-    d.name = "FFCC test pad";   // one model for all four (one GUID): the harder case for keep_ports()
+    if (touch) d.vendor_id = ffcc::pads::kTouchVendor, d.product_id = ffcc::pads::kTouchProduct;
+    d.name = touch ? "Touch" : "FFCC test pad";   // one model for all four (one GUID): the harder case for keep_ports()
     const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
     if (!id) return test_error(SDL_GetError());
     SDL_Joystick* j = SDL_OpenJoystick(id);
@@ -180,12 +194,14 @@ void attach(int pad) {
     SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, SDL_JOYSTICK_AXIS_MIN);
     g_vid[pad] = id;
     g_vjoy[pad] = j;
+    if (touch) ffcc::pads::touch_pad(id);
 }
 
 void detach(int pad) {
     if (!g_vjoy[pad]) return test_error("detach: that virtual pad is not attached");
     SDL_CloseJoystick(g_vjoy[pad]);
     if (!SDL_DetachVirtualJoystick(g_vid[pad])) test_error(SDL_GetError());
+    ffcc::pads::touch_gone(g_vid[pad]);
     g_vjoy[pad] = nullptr;
     g_vid[pad] = 0;
 }
@@ -210,7 +226,7 @@ void run(const Action& a) {
                                                                             : "key");
     switch (a.kind) {
     case Action::GbaKeys: port_gba_set_keys(a.pad, static_cast<uint16_t>(a.value), -1); break;
-    case Action::Attach: attach(a.pad); break;
+    case Action::Attach: attach(a.pad, a.code != 0); break;
     case Action::Detach: detach(a.pad); break;
     case Action::Button:
         if (!g_vjoy[a.pad]) return test_error("button: that virtual pad is not attached");
@@ -340,6 +356,7 @@ PADStatus extra_status(aurora::input::SourceId id) {
         st.err = PAD_ERR_NO_CONTROLLER;
         return st;
     }
+    if (ffcc::optmenu::holds_raw()) return st;   // read past Aurora's layers, which keep the other players' from the game
     struct Map {
         SDL_GamepadButton b;
         uint16_t pad;
@@ -565,8 +582,8 @@ void init(bool headless) {
     // Single player: the keyboard plays too. Until 2026-12-26 only play.py's input.json gave it keys, so a package's
     // single player had none. Not headless (nobody types there, and a port with keys counts as a connected pad)
     g_single = !(g_mask & 1) && !env("FFCC_PAD_REPLAY") && (!headless || env("FFCC_TEST_PADS"));
-    g_enhanced = ffcc::options::get("controls_layout") == "enhanced";
-    ffcc::pads::set_controller_defaults(g_enhanced);
+    g_present_enhanced = ffcc::options::get("controls_layout") == "enhanced";
+    ffcc::pads::set_controller_defaults(g_present_enhanced);
     g_opens_menu = g_live && ffcc::options::get("gba_menu_close") == "map";
     if (const char *net = env("FFCC_NET"), *seat = env("FFCC_NET_SEAT"); net && std::strcmp(net, "0") && seat) g_seat = std::atoi(seat);
     if (g_single) ffcc::pads::set_keyboard_defaults(0);
@@ -585,7 +602,36 @@ void init(bool headless) {
     if (g_mask & 2) ffcc::pads::set_keyboard_defaults(1);
 }
 
+void set_layout(const std::string& dir, const std::string& from, const std::string& to) {
+    namespace pad = aurora::pad;
+    const std::filesystem::path user(reinterpret_cast<const char8_t*>(dir.c_str()));
+    const bool swapped = ffcc::pads::swap_layouts(user, from, to);
+    g_present_enhanced = to == "enhanced";
+    ffcc::pads::set_controller_defaults(g_present_enhanced);
+    if (!swapped) return;
+    // reading the file starts the ports over: each player keeps the controller they have
+    pad::PortPreference was[4];
+    aurora::input::SourceId held[4];
+    for (uint32_t p = 0; p < 4; ++p) was[p] = pad::port_preference(p), held[p] = pad::port_controller(p);
+    pad::load_profiles(user);
+    ffcc::pads::touch_bind(true);
+    for (uint32_t p = 0; p < 4; ++p)
+        if (held[p]) pad::set_port_controller(p, held[p]);
+    for (uint32_t p = 0; p < 4; ++p) {
+        if (was[p].state == pad::PortAssignment::Auto) pad::set_port_auto(p);
+        else if (was[p].state == pad::PortAssignment::None) pad::clear_port(p);
+    }
+}
+
+bool test_action(const char* line) {
+    Action a;
+    const bool ok = parse(("0 " + std::string(line)).c_str(), a);
+    if (ok) run(a);
+    return ok;
+}
+
 void before_pump(long long row) {
+    ffcc::pads::touch_bind();
     typed_keys();
     g_present_row = row;
     while (g_test && g_next_action < g_actions.size() && g_actions[g_next_action].row <= row) run(g_actions[g_next_action++]);
@@ -612,10 +658,11 @@ unsigned sample_rows(uint16_t rows[4]) {
     keep_ports();
     PADStatus st[PAD_MAX_CONTROLLERS];
     PADRead(st);
+    if (ffcc::droid::away()) std::fill(std::begin(st), std::end(st), PADStatus{});   // what was held when the player left isn't any more
     for (int c = 0; c < 4; ++c) {
         if (!(g_mask >> c & 1)) continue;
         if ((st[c].button & PAD_TRIGGER_Z) && ffcc::pads::z_input_taken(uint32_t(c))) st[c].button = uint16_t(st[c].button & ~PAD_TRIGGER_Z);
-        if (g_enhanced && !ffcc::mog::on()) st[c].button = uint16_t(st[c].button & ~PAD_BUTTON_X);
+        if (g_present_enhanced && !ffcc::mog::on() && !ffcc::pads::touch(uint32_t(c))) st[c].button = uint16_t(st[c].button & ~PAD_BUTTON_X);
         uint16_t keys = open_menu(c, st[c].err == PAD_ERR_NONE ? gba_keys(st[c]) : 0);
         // a held command button holds the GBA's A; its request reaches the GameCube's command()
         // through port_cmd_input, or online through the seat's row (command() below)

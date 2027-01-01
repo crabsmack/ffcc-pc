@@ -27,6 +27,7 @@
 //                             gamepad, 15 buttons, 6 axes, triggers at rest; all one model,
 //                             "FFCC test pad"): Aurora sees a hotplugged controller and assigns it
 //                             (pads past the GBA ports 1-4's go to players 5-8, above)
+//   ROW attach N touch        ... as the buttons on a phone's screen (pad_defaults.h touch_pad)
 //   ROW detach N              detach it (SDL_DetachVirtualJoystick: a hot unplug)
 //   ROW button N NAME 0|1     SDL's gamepad button name (a, b, x, y, back, start, leftshoulder,
 //                             rightshoulder, dpup, dpdown, dpleft, dpright, ...)
@@ -45,6 +46,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 struct PADStatus;
 
@@ -53,6 +55,10 @@ namespace ffcc::gbapads {
 void pre_aurora();                  // before aurora_initialize: the test driver's SDL subsystems
 void init(bool headless);           // after aurora_initialize and the runtime's init: ports, defaults
 void before_pump(long long row);    // VIWaitForRetrace, before aurora_update: the test driver's actions
+bool test_action(const char* line);  // one "ACTION ARGS" now (the options menu's script: rows stand still in it); false: not understood
+// The options menu: every controller from one layout ("classic", "enhanced") to the other, with <dir>/input.json as the
+// launcher's Controls page leaves it. Each player keeps their controller
+void set_layout(const std::string& dir, const std::string& from, const std::string& to);
 void sample();                      // each VI retrace, before port_gba_field: host -> GBA keys
 // The host pads' GBA key rows now (live play only) in rows[seat], and the seats whose row changed (a mask);
 // sample() applies those at once, the sim step (port/p6/sim.cpp) at its boundary.

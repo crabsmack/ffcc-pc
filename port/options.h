@@ -27,6 +27,7 @@ namespace ffcc::options {
 // One registry row as the launcher reads it.
 struct Info {
     std::string name, group, cls;
+    std::string label;                 // the name players see ("Draw distance"), in the launcher and in the menu during the game
     std::vector<std::string> values;   // off first
     std::string play, play_if, env, needs, desc;
     bool path = false;
@@ -39,6 +40,9 @@ inline bool is_experimental(const Info& o, const std::string& value) {
     return false;
 }
 std::vector<Info> registry();
+const char* label(const std::string& name);   // Info::label by name; "" for one with none
+// A value as players see it: "all in one"
+std::string value_text(std::string value);
 // `--option NAME=VALUE` on the command line: each sets NAME's env var (overriding the environment).
 // "" when every one names a registered option, else why not (nothing more is set after a bad one).
 std::string apply_args(int argc, char** argv);
@@ -46,6 +50,9 @@ std::string apply_args(int argc, char** argv);
 std::string init();
 // The option's value as the run has it ("off" or the registry's off value when not set).
 const std::string& get(const char* name);
+// The menu during the game (port/p5/options_menu.h) changed it: what get() gives from now on. The code that keeps a
+// copy of the value is told by the menu.
+void set_live(const char* name, const std::string& value);
 // True when the option's value is not its off value.
 bool on(const char* name);
 // The registry's values of the option, off first (empty for an unknown name).

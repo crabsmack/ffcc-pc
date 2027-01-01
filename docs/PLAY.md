@@ -21,61 +21,69 @@ Back it up to keep your saves.
 **A save from Dolphin or a GameCube:** on the Play page, beside **Your save**, press **Import...**, then the save's `.gci` file or a whole memory
 card image (`.raw`). Only a save from the USA release works.
 
-Close the window to quit: killing the process can lose the last save.
+**On Android** the files are in the app's own folder, which most file managers can't open. On the start screen, **Import** takes a save
+from Dolphin or the PC (`.gci` or `.raw`), **Export** puts a copy of yours where you choose, and **Share the log** is for reporting a problem.
+Removing the app removes your save: export it first.
+
+**To quit,** press Esc, or hold the right stick's click, and choose Quit game at the bottom of the list, or close the
+window. A save being written is finished first. Killing the process can lose the last save. The host leaving an online game ends it for everyone.
 
 ## Options
 
-The launcher's Options and GBA screens pages have them, each with a line on what it does. The names here are the ones in
-`settings.ini`, and for `--option NAME=VALUE` on the command line. Options that change the controls or the gameplay are off until you turn them on, except
-`gba_fast_boot`, which only shortens the GBAs' start.
+The launcher's Options and GBA screens pages have them, each with a line on what it does. The name in brackets is the one in
+`settings.ini`, and for `--option NAME=VALUE` on the command line; the launcher shows a value's `_` as a space. Options that change the controls or the gameplay are off until you turn them on, except
+GBA fast boot, which only shortens the GBAs' start.
 
 | Option | Values | What it does |
 |---|---|---|
-| `widescreen` | `off`, `16:9`, `21:9`, `auto` | shows more of the scene to the sides (`auto`: the window's shape); off is the original 4:3 |
-| `frame_rate` | `off`, `60`, `120`, `auto`, `display` | draws frames in between the game's 30 a second. `auto` picks 60, 90 or 120 to suit the display. On a G-Sync or FreeSync screen choose `120`; on a 144 or 165 Hz screen without either, choose `60` if motion looks uneven. It adds about 33 ms of input delay. `display` is experimental |
-| `resolution` | `window`, `1x` to `4x` | the picture's own resolution: the window's, or a multiple of the console's |
-| `msaa` | `off`, `4x` | smoother edges |
-| `anisotropy` | `off`, `4x`, `16x` | sharper floors and paths into the distance |
-| `draw_distance` | `off`, `far` | keeps distant monsters drawn instead of fading them out |
-| `shadow_resolution` | `game`, `auto`, `2x`, `4x`, `8x` | smoother shadow edges |
-| `lighting` | `vertex`, `pixel` | `pixel` lights torches, lamps and spells per pixel (experimental) |
-| `resampler` | `bilinear`, `area` | how a picture larger than the window is scaled down |
-| `lens_flare` | `off`, `occluded` | lens flares hidden behind scenery, as on the console |
-| `movie_filter` | `game`, `smooth` | the opening movie's scaling |
-| `fxaa`, `sharpen`, `color_space`, `gamma`, `crt` | see the launcher | effects on the finished picture, all off by default |
-| `pipeline_warmup` | `off`, `on` | compiles the shaders it knows before the game starts, so nothing pops in |
-| `texture_pack`, `texture_dump` | `off`, `on` | texture packs (below) |
-| `hud_placement` | `edges`, `16:9` | where the status blocks sit on ultrawide screens |
-| `button_prompts` | `auto`, `gamecube`, `xbox`, `playstation`, `switch`, `keyboard` | the buttons the game's texts show: yours, controller or keyboard, or always one kind. Use `gamecube` with a texture pack that has its own buttons |
-| `gba_screens` | `panels`, `full`, `corner` | multiplayer: how your GBA is drawn over the game: only its map and windows, the whole screen, or the whole screen in the window's corner |
-| `gba_maps` | `shared`, `each` | several players on one PC: one map with what everyone's GBA shows, or a screen each |
-| `gba_online` | `own`, `shared`, `all` | online: only your own GBA, one shared map, or everyone's |
-| `gba_map_place` | `bottom`, `top` | where the shared map sits, in the middle of the picture |
-| `gba_own_place` | `bottom`, `top`, `side` | online: where your own GBA screen sits (`side`: by your hearts) |
-| `gba_menu_close` | `map`, `stay` | `map`: the menu button opens your menu straight away, and closing it goes back to the map. `stay`: as in the original, your GBA stays on the section you closed, and B there opens the menu |
-| `gba_stats` | `hidden`, `shown` | the strength, defence and magic panel beside the map and menus. Hidden, it still shows on the Equip screen |
-| `gba_bonus`, `gba_bonus_font` | see the launcher | where each player's bonus condition is written, and its lettering |
-| `overlay_scale` | `auto`, `0.75`, `1.5`, `2` | the size of the maps, the GBA screens and the radar |
-| `tv_radar` | `off`, `faithful`, `all_in_one` | the GBA's radar in single player. `all_in_one` shows every monster and chest in range, more than the original did |
-| `bonus_condition` | `shown`, `hidden` | single player: what earns bonus points in this dungeon, by your hearts |
-| `volume` | `100` to `0` | how loud the game is, from the title screen on, on top of the game's own sound settings |
-| `menu_view` | `native`, `large`, `off` | online: your menus (items, shops, the smithy) over the whole window, as an enlarged GBA screen, or on the GBA screen as it is. Several players on one PC use their GBAs' menus |
-| `hud` | `off`, `native` | multiplayer: each player's map, commands and status drawn in the window instead of the GBA screens (experimental) |
-| `mes_windows` | `all`, `own` | online: `all` shows every player's message windows, `own` yours larger and the others' as small boxes |
-| `screenshot_key`, `photo_mode` | keys | below |
-| `npc_talk` | `off`, `concurrent` | several players can talk to the same merchant, smith or simple town character at once (experimental) |
-| `max_players`, `player_hp_scaling`, `party_circle` | see the launcher | 5-8 players (experimental) |
-| `mog_path` | `game`, `remembered` | single player: with `remembered`, when Mog falls far behind he walks the way you went, instead of heading straight for you as in the original (experimental) |
-| `mog_multiplayer`, `mog_spell_counters` | see the launcher | Mog in multiplayer (experimental) |
-| `split_camera` | `off`, `on` | online, in towns: your picture follows your own character (experimental) |
-| `town_split` | `off`, `on` | multiplayer: players may walk apart in towns (experimental) |
-| `gba_fast_boot` | `on`, `off` | multiplayer: the GBAs start without the console's 15-second transfer |
+| Widescreen (`widescreen`) | `off`, `16:9`, `21:9`, `auto` | shows more of the scene to the sides (`auto`: the window's shape); off is the original 4:3 |
+| Frame rate (`frame_rate`) | `off`, `60`, `120`, `auto`, `display` | draws frames in between the game's 30 a second. `auto` picks 60, 90 or 120 to suit the display. On a G-Sync or FreeSync screen choose `120`; on a 144 or 165 Hz screen without either, choose `60` if motion looks uneven. It adds about 33 ms of input delay. `display` is experimental |
+| Resolution (`resolution`) | `window`, `1x` to `4x` | the picture's own resolution: the window's, or a multiple of the console's |
+| MSAA (`msaa`) | `off`, `4x` | smoother edges |
+| Anisotropy (`anisotropy`) | `off`, `4x`, `16x` | sharper floors and paths into the distance |
+| Draw distance (`draw_distance`) | `off`, `far` | keeps distant monsters drawn instead of fading them out |
+| Shadow resolution (`shadow_resolution`) | `game`, `auto`, `2x`, `4x`, `8x` | smoother shadow edges |
+| Lighting (`lighting`) | `vertex`, `pixel` | `pixel` lights torches, lamps and spells per pixel (experimental) |
+| Resampler (`resampler`) | `bilinear`, `area` | how a picture larger than the window is scaled down |
+| Lens flare (`lens_flare`) | `off`, `occluded` | lens flares hidden behind scenery, as on the console |
+| Movie filter (`movie_filter`) | `game`, `smooth` | the opening movie's scaling |
+| FXAA (`fxaa`), Sharpen (`sharpen`), Color space (`color_space`), Gamma (`gamma`), CRT (`crt`) | see the launcher | effects on the finished picture, all off by default |
+| Graphics warm-up (`pipeline_warmup`) | `off`, `on` | compiles the shaders it knows before the game starts, so nothing pops in |
+| Texture pack (`texture_pack`), Texture dump (`texture_dump`) | `off`, `on` | texture packs (below) |
+| HUD placement (`hud_placement`) | `edges`, `16:9` | where the status blocks sit on ultrawide screens |
+| Button prompts (`button_prompts`) | `auto`, `gamecube`, `xbox`, `playstation`, `switch`, `keyboard` | the buttons the game's texts show: yours, controller or keyboard, or always one kind. Use `gamecube` with a texture pack that has its own buttons |
+| GBA screens (`gba_screens`) | `panels`, `full`, `corner` | multiplayer: how your GBA is drawn over the game: only its map and windows, the whole screen, or the whole screen in the window's corner |
+| GBA maps (`gba_maps`) | `shared`, `each` | several players on one PC: one map with what everyone's GBA shows, or a screen each |
+| GBA online (`gba_online`) | `own`, `shared`, `all` | online: only your own GBA, one shared map, or everyone's |
+| GBA map place (`gba_map_place`) | `bottom`, `top` | where the shared map sits, in the middle of the picture |
+| GBA own place (`gba_own_place`) | `bottom`, `top`, `side` | online: where your own GBA screen sits (`side`: by your hearts) |
+| GBA menu close (`gba_menu_close`) | `map`, `stay` | `map`: the menu button opens your menu straight away, and closing it goes back to the map. `stay`: as in the original, your GBA stays on the section you closed, and B there opens the menu |
+| GBA stats (`gba_stats`) | `hidden`, `shown` | the strength, defence and magic panel beside the map and menus. Hidden, it still shows on the Equip screen |
+| GBA bonus (`gba_bonus`), GBA bonus font (`gba_bonus_font`) | see the launcher | where each player's bonus condition is written, and its lettering |
+| Overlay scale (`overlay_scale`) | `auto`, `0.75`, `1.5`, `2` | the size of the maps, the GBA screens and the radar |
+| TV radar (`tv_radar`) | `off`, `faithful`, `all_in_one` | the GBA's radar in single player. `all_in_one` shows every monster and chest in range, more than the original did |
+| Bonus condition (`bonus_condition`) | `shown`, `hidden` | single player: what earns bonus points in this dungeon, by your hearts |
+| Volume (`volume`) | `100` to `0` | how loud the game is, from the title screen on, on top of the game's own sound settings |
+| Menu view (`menu_view`) | `native`, `large`, `off` | online: your menus (items, shops, the smithy) over the whole window, as an enlarged GBA screen, or on the GBA screen as it is. Several players on one PC use their GBAs' menus |
+| HUD (`hud`) | `off`, `native` | multiplayer: each player's map, commands and status drawn in the window instead of the GBA screens (experimental) |
+| Message windows (`mes_windows`) | `all`, `own` | online: `all` shows every player's message windows, `own` yours larger and the others' as small boxes |
+| Screenshot (`screenshot_key`), Photo mode (`photo_mode`), Options menu (`options_menu`) | keys | below |
+| NPC talk (`npc_talk`) | `off`, `concurrent` | several players can talk to the same merchant, smith or simple town character at once (experimental) |
+| Max players (`max_players`), Player HP scaling (`player_hp_scaling`), Party circle (`party_circle`) | see the launcher | 5-8 players (experimental) |
+| Mog path (`mog_path`) | `game`, `remembered` | single player: with `remembered`, when Mog falls far behind he walks the way you went, instead of heading straight for you as in the original (experimental) |
+| Mog in multiplayer (`mog_multiplayer`), Mog spell counters (`mog_spell_counters`) | see the launcher | Mog in multiplayer (experimental) |
+| Split camera (`split_camera`) | `off`, `on` | online, in towns: your picture follows your own character (experimental) |
+| Town split (`town_split`) | `off`, `on` | multiplayer: players may walk apart in towns (experimental) |
+| GBA fast boot (`gba_fast_boot`) | `on`, `off` | multiplayer: the GBAs start without the console's 15-second transfer |
 
 Online, the host's gameplay options apply to everyone; picture, HUD and key options stay each player's own.
 
 ## Keys
 
 - **Full screen:** F11, and again for the window. The window comes back as you left it: its size, its place (on Windows), maximized or full screen.
+- **Options during the game:** Esc, or hold the right stick's click. Offline the game pauses; online it goes on. Rows marked "next start" change
+  when you start the game again. Single buttons are changed in the launcher.
+  On Android it is the Options button, or Back.
 - **Screenshot:** F12.
 - **Photo mode:** F8 stops the game on the current picture and gives you a free camera; a panel lists the
   controls, and F8 or Esc goes back to the game. Not online.
@@ -103,7 +111,7 @@ Controllers go to players in the order they are found, and an unplugged one's pl
 else is the same. For now only a [build of your own](#building-it-yourself) finds the dump by itself; for the downloads, set the
 environment variable `FFCC_GBA_BIOS` to its path.
 
-**5-8 players** (experimental): set `max_players` to 8. Player N plays the caravan's N-th character, so the save needs that many.
+**5-8 players** (experimental): set Max players (`max_players`) to 8. Player N plays the caravan's N-th character, so the save needs that many.
 
 ## Online
 
@@ -133,13 +141,18 @@ address, and the host theirs, as with a code.
 When a player drops out, the game goes on for everyone else after a short pause: their character follows player 1, and player 1's L and R
 together press A for them. To bring them back, save and host again. When the host leaves, the session ends.
 
-The launcher asks the host's router to open the port and says whether it worked. If it didn't, forward UDP port 7000 on the router
-to the host's PC, or have everyone join one VPN.
+On Android an online game goes on while you are in another app or the screen is off; a game of your own waits for you. At your first online game Android asks
+whether the app may show a notice while it does; the game goes on either way.
+
+The launcher asks the host's router to open the port and says whether it worked. If it didn't, the two PCs can
+often still reach each other directly (STUN and hole punching). From the lobby list that happens by itself. With a code, the guest's launcher
+shows a reply code after a few seconds: send it to the host, who pastes it under "A player can't reach you?" on the Online page. If
+that fails too, forward UDP port 7000 on the router to the host's PC, or have everyone join one VPN.
 
 ## Texture packs
 
-Packs in Dolphin's format work as they are: put the `tex1_...` PNG or DDS files in `user/textures/GCCE01/`, in any
-sub-folders. The option `texture_dump` writes each texture the game draws to `user/texture_dumps/`, under the name its
+Packs in Dolphin's format work as they are. For more than one, give each its own folder in `user/textures/` and pick one with the option Texture pack (`texture_pack`). For a single pack: put the `tex1_...` PNG or DDS files in `user/textures/GCCE01/`, in any
+sub-folders. The option Texture dump (`texture_dump`) writes each texture the game draws to `user/texture_dumps/`, under the name its
 replacement needs. The game draws each paletted texture (the logo, menu text) as two halves, so those need both
 halves replaced.
 

@@ -5,7 +5,11 @@
 
 #include <dirent.h>
 #include <errno.h>
+#if defined(__ANDROID__)
+#include "bionic_backtrace.h"
+#else
 #include <execinfo.h>
+#endif
 #include <fcntl.h>
 #include <link.h>
 #include <limits.h>
@@ -25,9 +29,18 @@
 #include <mutex>
 #include <vector>
 
+#include "android_app.h"
+
 extern "C" char __ehdr_start;   // lld/ld: the ELF header, i.e. the image's base
+#include "arm64_switch.h"
 
 namespace {
+#if defined(__ANDROID__)
+// 4 KB on most phones, 16 KB on some since Android 15: what mprotect takes
+uintptr_t page_mask() { return uintptr_t(sysconf(_SC_PAGESIZE)) - 1; }
+#else
+constexpr uintptr_t page_mask() { return 4095; }
+#endif
 thread_local DWORD t_last_error = 0;
 
 DWORD from_errno(int e) {
@@ -188,6 +201,22 @@ thread_local Fiber* t_fiber = nullptr;
 
 extern "C" void ffcc_lite_switch(void** save_sp, void* load_sp);
 extern "C" void ffcc_lite_fiber_entry();
+#if defined(__aarch64__)
+__asm__(".text\n"
+        ".globl ffcc_lite_switch\n"
+        ".type ffcc_lite_switch,%function\n"
+        ".p2align 4\n"
+        "ffcc_lite_switch:\n" FFCC_ARM64_SAVE
+        "  mov x9, sp\n  str x9, [x0]\n  mov sp, x1\n" FFCC_ARM64_LOAD
+        "  ret\n"
+        ".size ffcc_lite_switch, .-ffcc_lite_switch\n"
+        // a new fiber's first switch returns here with its Fiber* in x19 (prepared by CreateFiberEx)
+        ".globl ffcc_lite_fiber_entry\n"
+        ".type ffcc_lite_fiber_entry,%function\n"
+        "ffcc_lite_fiber_entry:\n"
+        "  mov x0, x19\n  mov x29, xzr\n  mov x30, xzr\n  bl ffcc_lite_fiber_run\n  brk #1\n"
+        ".size ffcc_lite_fiber_entry, .-ffcc_lite_fiber_entry\n");
+#else
 __asm__(".text\n"
         ".globl ffcc_lite_switch\n"
         ".type ffcc_lite_switch,@function\n"
@@ -210,6 +239,7 @@ __asm__(".text\n"
         "  callq ffcc_lite_fiber_run\n"
         "  ud2\n"
         ".size ffcc_lite_fiber_entry, .-ffcc_lite_fiber_entry\n");
+#endif
 
 extern "C" __attribute__((used)) void ffcc_lite_fiber_run(Fiber* f) {
     t_fiber = f;
@@ -408,6 +438,9 @@ DWORD GetFullPathNameA(LPCSTR path, DWORD n, LPSTR out, LPSTR* file_part) {
     return DWORD(len);
 }
 DWORD GetModuleFileNameA(HMODULE, LPSTR out, DWORD n) {
+#ifdef __ANDROID__
+    return DWORD(std::snprintf(out, n, "%s", ffcc::droid::library()));
+#endif
     const ssize_t r = readlink("/proc/self/exe", out, n ? n - 1 : 0);
     if (r < 0) return fail(errno), 0;
     out[r] = 0;
@@ -573,7 +606,7 @@ BOOL VirtualProtect(LPVOID p, SIZE_T size, DWORD protect, DWORD* old) {
         }
         *old = m ? m->prot : PAGE_READWRITE;
     }
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~uintptr_t(4095);
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~page_mask();
     const bool ok = mprotect(reinterpret_cast<void*>(a), size + (reinterpret_cast<uintptr_t>(p) - a), prot_of(protect)) == 0;
     std::lock_guard<std::mutex> g(g_maps_m);
     g_maps.clear();
@@ -589,7 +622,7 @@ SIZE_T VirtualQuery(LPCVOID p, MEMORY_BASIC_INFORMATION* out, SIZE_T n) {
         m = find_map(a);
     }
     std::memset(out, 0, sizeof *out);
-    const uintptr_t page = a & ~uintptr_t(4095);
+    const uintptr_t page = a & ~page_mask();
     if (!m) {   // a free region up to the next mapping
         uintptr_t next = ~uintptr_t(0);
         for (const Map& x : g_maps)
@@ -620,10 +653,11 @@ unsigned ResetWriteWatch(LPVOID, SIZE_T) {
 }
 
 LPVOID CreateFiberEx(SIZE_T, SIZE_T reserve, DWORD, LPFIBER_START_ROUTINE fn, LPVOID arg) {
-    const size_t size = (reserve ? reserve : (1u << 20)) + 4096;
+    const size_t guard = page_mask() + 1;
+    const size_t size = (((reserve ? reserve : (1u << 20)) + page_mask()) & ~page_mask()) + guard;
     void* st = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
     if (st == MAP_FAILED) return fail(errno), nullptr;
-    mprotect(st, 4096, PROT_NONE);   // a guard page under the stack
+    mprotect(st, guard, PROT_NONE);   // a guard page under the stack
     Fiber* f = new Fiber;
     f->stack = st;
     f->stack_size = size;
@@ -631,9 +665,20 @@ LPVOID CreateFiberEx(SIZE_T, SIZE_T reserve, DWORD, LPFIBER_START_ROUTINE fn, LP
     f->arg = arg;
     auto* top = reinterpret_cast<uint64_t*>((reinterpret_cast<uintptr_t>(st) + size) & ~uintptr_t(15));
     f->tib.StackBase = top;
-    f->tib.StackLimit = static_cast<char*>(st) + 4096;
+    f->tib.StackLimit = static_cast<char*>(st) + guard;
     f->tib.FiberData = arg;
     f->tib.Self = &f->tib;
+#if defined(__ANDROID__)
+    top -= 16;   // what a call into Java may read above its caller (android_java.cpp)
+#endif
+#if defined(__aarch64__)
+    // the frame ffcc_lite_switch loads (arm64_switch.h): x19 (= f), ..., x30 (the entry), d8-d15, FPCR
+    uint64_t* sp = top - FFCC_ARM64_FRAME / 8;
+    std::memset(sp, 0, FFCC_ARM64_FRAME);
+    sp[0] = reinterpret_cast<uint64_t>(f);
+    sp[11] = reinterpret_cast<uint64_t>(&ffcc_lite_fiber_entry);
+    __asm__ volatile("mrs %0, fpcr" : "=r"(sp[20]));
+#else
     // the frame ffcc_lite_switch pops: MXCSR/x87 CW, r15, r14, r13, r12 (= f), rbx, rbp, return address
     uint64_t* sp = top - 9;
     uint32_t csr[2];
@@ -647,6 +692,7 @@ LPVOID CreateFiberEx(SIZE_T, SIZE_T reserve, DWORD, LPFIBER_START_ROUTINE fn, LP
     sp[6] = 0;                                    // rbp
     sp[7] = reinterpret_cast<uint64_t>(&ffcc_lite_fiber_entry);
     sp[8] = 0;
+#endif
     f->sp = sp;
     return f;
 }
@@ -714,12 +760,22 @@ int image_segs(Seg* out, int max) {
     } c{out, max, 0};
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* p) -> int {
         auto* c = static_cast<Ctx*>(p);
+#if defined(__ANDROID__)
+        bool ours = false;   // libffcc.so is one library among many: the one that holds the ELF header's symbol
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+            const uintptr_t at = info->dlpi_addr + ph.p_vaddr;
+            ours |= ph.p_type == PT_LOAD && uintptr_t(&__ehdr_start) >= at && uintptr_t(&__ehdr_start) < at + ph.p_memsz;
+        }
+        if (!ours) return 0;
+#else
         if (info->dlpi_name && info->dlpi_name[0]) return 0;   // the exe is the one without a name
+#endif
         for (int i = 0; i < info->dlpi_phnum && c->n < c->max; ++i) {
             const ElfW(Phdr)& ph = info->dlpi_phdr[i];
             if (ph.p_type != PT_LOAD) continue;
-            const uintptr_t lo = (info->dlpi_addr + ph.p_vaddr) & ~uintptr_t(4095);
-            const uintptr_t hi = (info->dlpi_addr + ph.p_vaddr + ph.p_memsz + 4095) & ~uintptr_t(4095);
+            const uintptr_t lo = (info->dlpi_addr + ph.p_vaddr) & ~page_mask();
+            const uintptr_t hi = (info->dlpi_addr + ph.p_vaddr + ph.p_memsz + page_mask()) & ~page_mask();
             c->out[c->n++] = {lo, hi, (ph.p_flags & PF_W) != 0};
         }
         return 1;

@@ -33,6 +33,8 @@ typedef SOCKET sock_t;
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+
+#include "../compat/linux/android_app.h"
 typedef int sock_t;
 #define SOCK_BAD (-1)
 #endif
@@ -286,6 +288,8 @@ std::string exe_path() {
     char p[MAX_PATH * 2] = {};
     GetModuleFileNameA(nullptr, p, sizeof p);
     return p;
+#elif defined(__ANDROID__)
+    return ffcc::droid::library();
 #else
     char p[4096] = {};
     const ssize_t n = readlink("/proc/self/exe", p, sizeof p - 1);

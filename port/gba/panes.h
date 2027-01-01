@@ -60,6 +60,7 @@ namespace ffcc::panes {
 // Before aurora_initialize: reads the env and the GBA ports; when panes are on, sets
 // config.imGuiInitCallback (ImGui headless too, Aurora patch 0010).
 void configure(AuroraConfig& config);
+void reread();   // gba_stats, gba_bonus and gba_bonus_font, at the start and when changed during the game
 bool enabled();
 // the overlays' scale for a W x H present target (window pixels per GBA pixel), above.
 float overlay_scale(int width, int height);
@@ -83,6 +84,9 @@ void shared_map_rect(int width, int height, float r[4]);
 // The part of a width x height window the game's corner blocks sit in: x, y, w, h. The picture (`widescreen`), and with
 // hud_placement=16:9 no more than its middle 16:9.
 void block_area(int width, int height, float r[4]);
+// What the port draws in a corner of its own (the TV radar, the HUD's strips) lines up with those blocks: block_area when the
+// picture is 16:9 or wider, else the whole window (a 4:3 picture's bars stay in use), with hud_placement=16:9 no more than its middle 16:9.
+void corner_area(int width, int height, float r[4]);
 // With one map for all, a player's bonus condition in the area a (block_area), u pixels per unit of the picture's 448 lines:
 // over the hearts of players 1 and 2 at the top (chan 0, 1), under the names of 3 and 4 (chan 2, 3). In the game's lettering
 // (returns how far it reaches from its side, in those units), or where the GBA's own line goes (r: x and y; w and h given;

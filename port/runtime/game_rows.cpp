@@ -140,6 +140,12 @@ void vm_log(uint32_t frame) {
 
 }  // namespace
 
+// The game is at its memory card: from the mount to the unmount of a save, a load or the file list (McUnmount and McEnd
+// leave the state 2 or 0 and no slot). A save writes its header some frames before its data, so an end between the two loses it.
+extern "C" int port_card_busy(void) {
+    return static_cast<signed char>(MemoryCardMan.m_currentSlot) != -1 || MemoryCardMan.m_state == 1;
+}
+
 // The VM's system-function calls under FFCC_VM_LOG (cflat_runtime.cpp objectFrame, TARGET_PC):
 // the calling object's class, the function's kind/index/name, its return and result.
 extern "C" void port_vm_syscall_log(int cls, int kind, int index, int ret, int result, const char* name) {

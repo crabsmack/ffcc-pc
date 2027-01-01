@@ -1,0 +1,164 @@
+ffcc-pc patch 0079: a game that goes on without a surface
+
+Why: on Android a window loses its surface while another app is in front, and Aurora waits for it. An online game can't wait: the
+others wait with it. Switched on, frames are made as before and not shown. Off by default, and nothing changes where a window keeps
+its surface.
+
+At the start, the surface is made before the GPU is opened and asked about after it. A player who left in between crashed the game
+(a null window, in Dawn's CreateVulkanSurface; seen in the emulator): the start now waits for the next window.
+
+diff --git a/include/aurora/keep_running.h b/include/aurora/keep_running.h
+new file mode 100644
+--- /dev/null
++++ b/include/aurora/keep_running.h
+@@ -0,0 +1,16 @@
++#pragma once
++
++/* ffcc-pc patch 0079: a game that goes on while its window has no surface (Android: another app is in front).
++ * On: the events aren't waited for, frames are begun and ended as before, and nothing is presented until the surface is
++ * back. Off (the default): Aurora waits for the surface.
++ */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++void aurora_set_keep_running(bool on);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/lib/webgpu/gpu.cpp b/lib/webgpu/gpu.cpp
+--- a/lib/webgpu/gpu.cpp
++++ b/lib/webgpu/gpu.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <map>
++#include <optional>
+ #include <cstdint>
+ #include <cstring>
+ #include <mutex>
+@@ -15,6 +16,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include <SDL3/SDL_events.h>
++#include <SDL3/SDL_timer.h>
+ #include <aurora/aurora.h>
+ #include <aurora/webgpu.hpp>
+ #include <aurora/gfx.h>
+@@ -1183,8 +1186,10 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+   g_adapter = {};
+   g_device = {};
+   g_queue = {};
++  void* startupWindow = nullptr; // ffcc-pc patch 0079
+   auto startupSurface = [&] {
+     window::SurfaceLock activityLock{g_config.surface.type == AURORA_SURFACE_SDL_MANAGED};
++    startupWindow = window::native_window(); // ffcc-pc patch 0079
+     return create_surface(g_instance, g_config.surface, "Startup surface");
+   }();
+   if (!startupSurface && g_config.surface.type != AURORA_SURFACE_HEADLESS) {
+@@ -1442,6 +1447,26 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+   }
+   g_queue = g_device.GetQueue();
+ 
++  // ffcc-pc patch 0079: Android's window may be gone since (the player is in another app), and its surface with it: wait for
++  // the next one. The lock keeps it until it is bound.
++  std::optional<window::SurfaceLock> windowLock;
++  if (startupSurface && g_config.surface.type == AURORA_SURFACE_SDL_MANAGED) {
++    windowLock.emplace();
++    if (window::native_window() != startupWindow) {
++      startupSurface = {};
++      while (!window::native_window()) {
++        windowLock.reset();
++        SDL_PumpEvents();
++        SDL_Delay(10);
++        windowLock.emplace();
++      }
++      startupSurface = create_surface(g_instance, g_config.surface, "Startup surface");
++      if (!startupSurface) {
++        return false;
++      }
++    }
++  }
++
+   g_efbFormat = wgpu::TextureFormat::RGBA8Unorm;
+   if (startupSurface) {
+     wgpu::SurfaceCapabilities caps;
+@@ -1471,6 +1496,7 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
+   if (startupSurface && !gfx::present::bind_xfb_surface(std::move(startupSurface), g_config.surface)) {
+     return false;
+   }
++  windowLock.reset();
+   copy_pipeline(g_efbFormat);
+ 
+   create_resample_pipeline();
+diff --git a/lib/window.cpp b/lib/window.cpp
+--- a/lib/window.cpp
++++ b/lib/window.cpp
+@@ -64,6 +64,7 @@ AuroraWindowSize g_windowSize;
+ std::vector<AuroraEvent> g_events;
+ std::deque<std::string> g_eventStrings;
+ std::atomic_bool g_backgrounded = false;
++std::atomic_bool g_keepRunning = false; // ffcc-pc patch 0079
+ #if defined(SDL_PLATFORM_ANDROID)
+ std::atomic_bool g_surfaceReady = false;
+ #else
+@@ -642,7 +643,7 @@ bool is_paused() noexcept {
+   }
+ #endif
+   if (!is_presentable()) {
+-    return true;
++    return !g_keepRunning.load(std::memory_order_relaxed); // ffcc-pc patch 0079
+   }
+   const auto flags = SDL_GetWindowFlags(g_window);
+   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
+@@ -685,7 +686,7 @@ bool prepare_frame() {
+   if (gfx::present::is_sdl_xfb()) {
+     if (!is_presentable()) {
+       gfx::present::release_sdl_surfaces("not presentable");
+-      return false;
++      return g_keepRunning.load(std::memory_order_relaxed); // ffcc-pc patch 0079: a frame that isn't shown
+     }
+     if (is_paused()) {
+       return false;
+@@ -714,6 +715,15 @@ SurfaceLock::~SurfaceLock() {
+ #endif
+ }
+ 
++void* native_window() noexcept { // ffcc-pc patch 0079
++#if defined(SDL_PLATFORM_ANDROID)
++  return g_window ? SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)
++                  : nullptr;
++#else
++  return nullptr;
++#endif
++}
++
+ bool push_custom_event(CustomEvent eventType) {
+   if (!g_sdlCustomEventsStart || !SDL_WasInit(SDL_INIT_EVENTS)) {
+     return false;
+@@ -805,6 +815,9 @@ void set_background_input(bool value) { SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACK
+ 
+ } // namespace aurora::window
+ 
++// ffcc-pc patch 0079 (include/aurora/keep_running.h)
++extern "C" void aurora_set_keep_running(bool on) { aurora::window::g_keepRunning.store(on, std::memory_order_relaxed); }
++
+ // ffcc-pc patch 0019: the picture's display aspect (include/aurora/display_aspect.h)
+ extern "C" void aurora_set_display_aspect(float aspect) {
+ #ifdef AURORA_ENABLE_GX
+diff --git a/lib/window.hpp b/lib/window.hpp
+--- a/lib/window.hpp
++++ b/lib/window.hpp
+@@ -36,6 +36,9 @@ private:
+   bool m_locked = false;
+ };
+ 
++// ffcc-pc patch 0079: Android's window, null while the app has none; always null elsewhere. Under a SurfaceLock.
++void* native_window() noexcept;
++
+ bool initialize();
+ bool initialize_event_watch();
+ bool push_custom_event(CustomEvent eventType);

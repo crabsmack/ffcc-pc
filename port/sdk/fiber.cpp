@@ -16,6 +16,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#if defined(__aarch64__)
+#include "../compat/linux/arm64_switch.h"
+#endif
 
 // Rollback: the park (the gba_park_switch, port/gba/native/runtime.cpp, the same
 // routine under its own name): the leaving fiber pushes every callee-saved register (rbx, rbp, rdi,
@@ -24,7 +27,9 @@
 // again. So a parked fiber is exactly [*slot, stack top), and a restore is a copy plus the slot.
 // x64 Windows ABI: slot in rcx, the fiber to switch to in rdx, SwitchToFiber in r8, side top in r9.
 extern "C" void port_rb_park_switch(uint64_t* slot, void* to, void(WINAPI* sw)(void*), void* side_top);
-#if defined(__linux__)
+#if defined(__aarch64__)
+FFCC_ARM64_PARK("port_rb_park_switch");   // the Android build
+#elif defined(__linux__)
 // System V: callee-saved rbx, rbp, r12-r15, MXCSR, the x87 control word; slot in rdi, the fiber in
 // rsi, SwitchToFiber in rdx, the side stack's top in rcx (as port/gba/native/runtime.cpp's park)
 __asm__(".text\n"

@@ -58,6 +58,9 @@
 #include <windows.h>
 #else
 #include <sys/utsname.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #endif
 
 #include "achievements_game.h"
@@ -520,6 +523,10 @@ std::string os_for_agent(void)
     }
     if (nt && GetProcAddress(nt, "wine_get_version")) s += "; Wine";   /* Proton, a Steam Deck */
     return s;
+#elif defined(__ANDROID__)
+    char v[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.build.version.release", v);
+    return "Android " + clean(v);
 #else
     std::string s;
     // io: /etc/os-release, a few lines: small reads are fine (tools/port/lowio_scan.py)

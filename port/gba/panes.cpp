@@ -197,7 +197,7 @@ int pane_columns(int chan) { return on_radar(chan) && !g_stats ? layout::kStatus
 // The one screen of an online player goes where the shared map would, unless gba_own_place=side; players 5-8's second row of
 // blocks leaves no room there
 bool own_middle(int chan) {
-    static const bool side = ffcc::options::get("gba_own_place") == "side";
+    const bool side = ffcc::options::get("gba_own_place") == "side";
     return !side && !eight_layout() && !other_seats(chan) && other_seats(chan ^ 1);
 }
 
@@ -587,13 +587,18 @@ void pane_rect(int chan, int width, int height, float r[4]) {
     g.rect(chan, r);
 }
 
-void configure(AuroraConfig& config) {
-    g_hud = ffcc::options::on("hud");
-    const std::string& screens = ffcc::options::get("gba_screens");
+void reread() {
     g_stats = ffcc::options::get("gba_stats") != "hidden";
     g_bonus_on_map = ffcc::options::get("gba_bonus") == "map";
     const std::string& lettering = ffcc::options::get("gba_bonus_font");
     g_bonus_font = lettering == "bold" ? 0 : lettering == "thin" ? 1 : -1;
+    for (Panels& p : g_panels) p.full.clear();   // the next picture is drawn again, changed or not
+}
+
+void configure(AuroraConfig& config) {
+    g_hud = ffcc::options::on("hud");
+    const std::string& screens = ffcc::options::get("gba_screens");
+    reread();
     g_shared = shared_map();
     g_screens = screens == "panels" || g_shared ? Screens::Panels : screens == "full" ? Screens::Full : Screens::Corner;
     const char* v = env("FFCC_GBA_PANES");
@@ -653,7 +658,7 @@ bool shared_map() {
 }
 
 void shared_map_rect(int width, int height, float r[4]) {
-    static const bool top = ffcc::options::get("gba_map_place") == "top";
+    const bool top = ffcc::options::get("gba_map_place") == "top";
     float area[4];
     block_area(width, height, area);
     const float s = overlay_scale(width, height);
@@ -679,6 +684,15 @@ void block_area(int width, int height, float r[4]) {
     r[2] = r[3] * (ffcc::options::get("hud_placement") == "16:9" ? std::min(aspect, wide) : aspect);
     r[0] = (w - r[2]) * 0.5f;
     r[1] = (h - r[3]) * 0.5f;
+}
+
+void corner_area(int width, int height, float r[4]) {
+    block_area(width, height, r);
+    if (r[2] >= r[3] * (16.0f / 9.0f) - 1.0f) return;
+    r[1] = 0.0f;
+    r[3] = float(height);
+    r[2] = ffcc::options::get("hud_placement") == "16:9" ? std::min(float(width), r[3] * (16.0f / 9.0f)) : float(width);
+    r[0] = (float(width) - r[2]) * 0.5f;
 }
 
 void before_capture() {

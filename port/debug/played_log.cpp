@@ -18,6 +18,7 @@
 #include <aurora/aurora.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +86,7 @@ pacer::Counts s_pace0;
 long long s_part[kParts];
 long long s_inner = 0;         // the time of the parts inside the current one
 int s_after_hold = 0;   // frames left whose missed fields are photo mode's
+const char* s_hold_what = "";
 long long s_held = 0, s_hold_t0 = -1, s_hold_part[kParts];
 long long s_peers = 0, s_alive = -1;
 unsigned long long s_events = 0;
@@ -92,6 +94,12 @@ long long s_resized = -1;
 uint32_t s_map = 0, s_variant = 0;
 bool s_have_map = false, s_sound_said = false;
 SDL_PowerState s_power = SDL_POWERSTATE_UNKNOWN;
+struct Input {
+    char text[112];
+};
+constexpr uint32_t kInputs = 32;
+Input s_inputs[kInputs];
+std::atomic<uint32_t> s_input_count{0};
 
 double seconds() { return static_cast<double>(pacer::now_us() - s_t0) / 1e6; }
 long long waits() { return pacer::counts().wait_us; }
@@ -328,8 +336,70 @@ void event(const char* fmt, ...) {
     std::fflush(stderr);
 }
 
+void input(const char* fmt, ...) {
+    if (!s_on) return;
+    char b[80];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    clean(b);
+    Input& i = s_inputs[s_input_count.fetch_add(1) % kInputs];
+    std::snprintf(i.text, sizeof i.text, "%.2f s, frame %lld: %s", seconds(), s_row, b);
+}
+
+static void inputs(const SDL_Event& ev) {
+    const auto place = [](SDL_WindowID id, float x, float y) {   // a finger's is 0-1
+        int w = 0, h = 0;
+        if (SDL_Window* win = SDL_GetWindowFromID(id)) SDL_GetWindowSize(win, &w, &h);
+        return SDL_Point{static_cast<int>(x * static_cast<float>(w)), static_cast<int>(y * static_cast<float>(h))};
+    };
+    switch (ev.type) {
+    case SDL_EVENT_WINDOW_FOCUS_LOST: input("the focus lost"); break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: input("the focus back"); break;
+    case SDL_EVENT_GAMEPAD_ADDED: input("a controller in"); break;
+    case SDL_EVENT_GAMEPAD_REMOVED: input("a controller out"); break;
+    case SDL_EVENT_FINGER_DOWN:
+    case SDL_EVENT_FINGER_UP:
+    case SDL_EVENT_FINGER_CANCELED: {
+        const SDL_Point p = place(ev.tfinger.windowID, ev.tfinger.x, ev.tfinger.y);
+        input("finger %s at %d,%d", ev.type == SDL_EVENT_FINGER_DOWN ? "down" : ev.type == SDL_EVENT_FINGER_UP ? "up" : "taken away", p.x, p.y);
+        break;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (ev.button.which != SDL_TOUCH_MOUSEID)
+            input("mouse button %d %s at %.0f,%.0f", ev.button.button, ev.button.down ? "down" : "up", static_cast<double>(ev.button.x), static_cast<double>(ev.button.y));
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        const char* name = SDL_GetGamepadStringForButton(static_cast<SDL_GamepadButton>(ev.gbutton.button));
+        input("button %s %s", name ? name : "?", ev.gbutton.down ? "down" : "up");
+        break;
+    }
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
+        static bool s_far[SDL_GAMEPAD_AXIS_COUNT];
+        const int a = ev.gaxis.axis, v = ev.gaxis.value;
+        if (a >= SDL_GAMEPAD_AXIS_COUNT) break;
+        const bool out = std::abs(v) > (s_far[a] ? 8000 : 16000);
+        if (out == s_far[a]) break;
+        s_far[a] = out;
+        const char* name = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(a));
+        input("%s %s", name ? name : "?", !out ? "back" : v > 0 ? "far +" : "far -");
+        break;
+    }
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if (ev.key.repeat || SDL_TextInputActive(SDL_GetWindowFromID(ev.key.windowID))) break;   // a name, a password, a code
+        input("key %s %s", SDL_GetScancodeName(ev.key.scancode), ev.key.down ? "down" : "up");
+        break;
+    default: break;
+    }
+}
+
 void sdl_event(const SDL_Event& ev) {
     if (!s_on) return;
+    inputs(ev);
     switch (ev.type) {
     case SDL_EVENT_WINDOW_FOCUS_LOST: event("the window lost focus"); break;
     case SDL_EVENT_WINDOW_FOCUS_GAINED: event("the window has focus"); break;
@@ -438,10 +508,11 @@ void waited_late(long long us) {
     s_win.over.add(static_cast<double>(us) / 1000.0);
 }
 
-void hold_begin() {
+void hold_begin(const char* what) {
+    s_hold_what = what;
     s_hold_t0 = pacer::now_us();
     std::memcpy(s_hold_part, s_part, sizeof s_part);
-    event("photo mode");
+    if (what) event("%s", what);
 }
 
 void hold_end() {
@@ -451,14 +522,17 @@ void hold_end() {
     s_held += us;
     s_after_hold = 2;
     std::memcpy(s_part, s_hold_part, sizeof s_part);
-    event("photo mode left after %.1f s", static_cast<double>(us) / 1e6);
+    if (s_hold_what) event("%s left after %.1f s", s_hold_what, static_cast<double>(us) / 1e6);
 }
 
 void crash_note() {
     if (!s_on) return;
-    static char b[240];
-    const int n = std::snprintf(b, sizeof b, "[crash] played %.1f s, frame %lld, map %u/%u, late frames %lld, stalls %lld, events %llu\n",
+    static char b[kInputs * (sizeof(Input) + 16) + 240];
+    int n = std::snprintf(b, 240, "[crash] played %.1f s, frame %lld, map %u/%u, late frames %lld, stalls %lld, events %llu\n",
                                 seconds(), s_row, s_map, s_variant, s_total.late, s_total.stalls, s_events);
+    const uint32_t count = s_input_count.load();
+    for (uint32_t i = count > kInputs ? count - kInputs : 0; i < count; ++i)
+        n += std::snprintf(b + n, sizeof b - static_cast<size_t>(n), "[crash] input %.111s\n", s_inputs[i % kInputs].text);
 #ifdef _WIN32   // never through stderr's lock: the thread that crashed may hold it
     _write(2, b, static_cast<unsigned>(n));
 #else

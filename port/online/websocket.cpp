@@ -2,6 +2,7 @@
 #include "websocket.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 
 #include <atomic>
@@ -17,8 +18,12 @@
 #include <windows.h>
 #include <winhttp.h>
 #else
+#if defined(__ANDROID__)
+#include "../compat/linux/android_net.h"
+#else
 #include <dlfcn.h>
 #include <poll.h>
+#endif
 #include "relay_crypto.h"   // random_bytes: a frame's mask
 #endif
 
@@ -229,6 +234,24 @@ using Impl = Win;
 
 #else
 
+// The connection under the protocol: Android's own (android_net.h), libcurl's elsewhere
+#if defined(__ANDROID__)
+struct Wire {
+    ffcc::droid::Line line;
+    std::string open(bool tls, const std::string& rest) {
+        std::string host = rest.substr(0, rest.find('/'));
+        int port = tls ? 443 : 80;
+        if (const size_t c = host.rfind(':'); c != std::string::npos) port = std::atoi(host.c_str() + c + 1), host.resize(c);
+        return line.open(host, port, tls, kTimeoutMs);
+    }
+    template <class Over> bool write(const std::string& s, Over) { return line.send(s); }
+    int read(std::string* onto, int ms) {   // 1 some, 0 none within ms, -1 the end
+        const int n = line.receive(onto, ms);
+        return n > 0 ? 1 : n;
+    }
+};
+void wire_start() {}
+#else
 // the few libcurl entry points and constants used (curl.h's values, the same across libcurl 7 and 8)
 enum { O_URL = 10002, O_USERAGENT = 10018, O_CONNECTTIMEOUT = 78, O_HTTP_VERSION = 84, O_NOSIGNAL = 99, O_CONNECT_ONLY = 141,
        I_ACTIVESOCKET = 0x500000 + 44, HTTP_1_1 = 2, GLOBAL_DEFAULT = 3, E_AGAIN = 81 };
@@ -265,39 +288,45 @@ const Curl* curl() {
     return c;
 }
 
-struct Lin : Base {
-    std::string url;
+struct Wire {
     void* h = nullptr;
-    std::string inbuf;   // received, not yet taken apart
     int fd = -1;
 
-    void close() override { ended("closed"); }
-
-    static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-
-    bool write_all(const std::string& s) {
+    std::string open(bool tls, const std::string& rest) {
+        if (!curl()) return "no libcurl on this system";
+        if (!(h = curl()->init())) return "libcurl didn't start";
+        const std::string u = (tls ? "https://" : "http://") + rest;
+        curl()->setopt(h, O_URL, u.c_str());
+        curl()->setopt(h, O_NOSIGNAL, 1L);
+        curl()->setopt(h, O_CONNECTTIMEOUT, long(kTimeoutMs / 1000));
+        curl()->setopt(h, O_HTTP_VERSION, long(HTTP_1_1));   // the upgrade is HTTP/1.1's
+        curl()->setopt(h, O_CONNECT_ONLY, 1L);
+        if (const int e = curl()->perform(h)) return std::string("connecting: ") + curl()->strerror(e);
+        if (curl()->getinfo(h, I_ACTIVESOCKET, &fd) || fd < 0) return "no connection";
+        return "";
+    }
+    template <class Over> bool write(const std::string& s, Over over) {   // over: it has waited long enough
         size_t at = 0;
-        const double end = now() + kTimeoutMs / 1000.0;
         while (at < s.size()) {
             size_t n = 0;
             const int e = curl()->send(h, s.data() + at, s.size() - at, &n);
             if (e && e != E_AGAIN) return false;
             at += n;
             if (!e) continue;
-            if (stop || now() > end) return false;
+            if (over()) return false;
             pollfd p = {fd, POLLOUT, 0};
             poll(&p, 1, 100);
         }
         return true;
     }
     // what has arrived, waiting up to ms for something: 1 some, 0 none, -1 the end
-    int read_some(int ms) {
+    int read(std::string* onto, int ms) {
         char buf[16384];
         for (int turn = 0; turn < 2; ++turn) {
             size_t n = 0;
             const int e = curl()->recv(h, buf, sizeof buf, &n);
             if (!e && n) {
-                inbuf.append(buf, n);
+                onto->append(buf, n);
                 return 1;
             }
             if (e != E_AGAIN) return -1;
@@ -308,6 +337,26 @@ struct Lin : Base {
         }
         return 0;
     }
+    ~Wire() {
+        if (h) curl()->cleanup(h);
+    }
+};
+void wire_start() { curl(); }   // its global start, on the caller's thread
+#endif
+
+struct Lin : Base {
+    std::string url;
+    std::unique_ptr<Wire> wire;   // the run's thread's alone
+    std::string inbuf;            // received, not yet taken apart
+
+    void close() override { ended("closed"); }
+
+    static double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+    bool write_all(const std::string& s) {
+        return wire->write(s, [this, end = now() + kTimeoutMs / 1000.0] { return stop || now() > end; });
+    }
+    int read_some(int ms) { return wire->read(&inbuf, ms); }
     bool frame(int opcode, const std::string& body) {
         std::string f(1, char(0x80 | opcode));
         if (body.size() < 126) f += char(0x80 | body.size());
@@ -321,20 +370,12 @@ struct Lin : Base {
     }
 
     std::string connect() {
-        if (!curl()) return "no libcurl on this system";
         const bool tls = url.compare(0, 6, "wss://") == 0;
         const std::string rest = url.substr(tls ? 6 : 5);
         const size_t slash = rest.find('/');
         const std::string host = rest.substr(0, slash), path = slash == std::string::npos ? "/" : rest.substr(slash);
-        if (!(h = curl()->init())) return "libcurl didn't start";
-        const std::string u = (tls ? "https://" : "http://") + rest;
-        curl()->setopt(h, O_URL, u.c_str());
-        curl()->setopt(h, O_NOSIGNAL, 1L);
-        curl()->setopt(h, O_CONNECTTIMEOUT, long(kTimeoutMs / 1000));
-        curl()->setopt(h, O_HTTP_VERSION, long(HTTP_1_1));   // the upgrade is HTTP/1.1's
-        curl()->setopt(h, O_CONNECT_ONLY, 1L);
-        if (const int e = curl()->perform(h)) return std::string("connecting: ") + curl()->strerror(e);
-        if (curl()->getinfo(h, I_ACTIVESOCKET, &fd) || fd < 0) return "no connection";
+        wire = std::make_unique<Wire>();
+        if (std::string why = wire->open(tls, rest); !why.empty()) return why;
         uint8_t k[18];
         if (!ffcc::relaycrypto::random_bytes(k, 16)) return "no random numbers";
         static const char d[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -417,8 +458,7 @@ struct Lin : Base {
             }
         }
         ended(why.empty() ? "closed" : why);
-        if (h) curl()->cleanup(h);
-        h = nullptr;
+        wire.reset();
     }
 };
 using Impl = Lin;
@@ -438,7 +478,7 @@ std::shared_ptr<Socket> open(const std::string& url) {
     auto s = std::make_shared<Impl>();
     s->url = url;
 #ifndef _WIN32
-    curl();   // its global start on this thread
+    wire_start();
 #endif
     std::thread([s] { s->run(); }).detach();
     return s;

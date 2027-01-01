@@ -49,6 +49,7 @@ void port_p5_flare_end(void);
 
 namespace ffcc::p5 {
 void flare_configure();   // after aurora_initialize
+void flare_reread();      // lens_flare changed during the game: between two frames
 void flare_status();      // per present: the counters into the status record
 }  // namespace ffcc::p5
 #endif

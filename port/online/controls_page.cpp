@@ -12,13 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <iterator>
 #include <optional>
 #include <tuple>
 #include <vector>
 
+#include "../options.h"
+#include "../phone.h"
 #include "../runtime/pad_defaults.h"
 #include "gbapreview.h"
 #include "skin.h"
@@ -410,14 +410,14 @@ std::string reserved(const PhysicalInput& in) {
     if (const auto* k = in.control.get_if<PhysicalInput::Key>()) {
         if (k->scancode == SDL_SCANCODE_F11) return "full screen";
         const std::pair<const char*, const char*> keys[] = {
-            {"screenshot_key", "the screenshot"}, {"photo_mode", "photo mode"}};
+            {"screenshot_key", "the screenshot"}, {"photo_mode", "photo mode"}, {"options_menu", "the options"}};
         for (const auto& [name, what] : keys) {
             const std::string v = opt(name);
             const SDL_Scancode s = v == "Backquote" ? SDL_SCANCODE_GRAVE : v.empty() || v == "off" ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(v.c_str());
-            if (s != SDL_SCANCODE_UNKNOWN && s == k->scancode) return std::string(what) + " (the Options page's " + name + ")";
+            if (s != SDL_SCANCODE_UNKNOWN && s == k->scancode) return std::string(what) + " (the Options page's " + ffcc::options::label(name) + ")";
         }
         if (opt("direct_commands") == "on" && k->scancode >= SDL_SCANCODE_1 && k->scancode <= SDL_SCANCODE_8)
-            return "the command slots (the Options page's direct_commands)";
+            return "the command slots (the option direct_commands)";
     }
     return "";
 }
@@ -465,49 +465,17 @@ void reset(Target t) {
 
 // Every controller to a layout, those not connected too. What the player changed in the one they leave is kept beside
 // input.json, and comes back when they pick it again
-std::filesystem::path input_file(const std::string& name) {
-    return std::filesystem::path(reinterpret_cast<const char8_t*>(g.dir.c_str())) / name;
-}
-std::string read_text(const std::filesystem::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    return f ? std::string(std::istreambuf_iterator<char>(f), {}) : std::string();
-}
-// where the controllers' list is in an input.json, its brackets not counted
-bool controllers_list(const std::string& s, size_t& at, size_t& n) {
-    const std::string key = "\n  \"controllers\": [";
-    const size_t a = s.find(key);
-    if (a == std::string::npos) return false;
-    at = a + key.size();
-    if (at < s.size() && s[at] == ']') return n = 0, true;
-    const size_t b = s.find("\n  ]", at);
-    n = b == std::string::npos ? 0 : b - at;
-    return b != std::string::npos;
-}
-
 void set_layout(const char* name) {
     const std::string before = enhanced() ? "enhanced" : "classic";
     if (g.loaded) {
         save();
-        std::ofstream(input_file("input-" + before + ".json"), std::ios::binary) << read_text(input_file("input.json"));
+        ffcc::pads::swap_layouts(std::filesystem::path(reinterpret_cast<const char8_t*>(g.dir.c_str())), before, name);
     }
     if (g.set_option) g.set_option("controls_layout", name);
     ffcc::pads::set_controller_defaults(enhanced());
     g.wait = nullptr;
     g.message.clear();
-    if (!g.loaded) return;
-    for (const auto& c : aurora::input::sources())
-        if (c.kind == aurora::input::InputSource::Kind::Controller && pad::controller_identity(c.id)) pad::reset_to_defaults(Target::controller(c.id));
-    save();
-    std::string s = read_text(input_file("input.json"));
-    const std::string kept = read_text(input_file(std::string("input-") + name + ".json"));
-    size_t at = 0, n = 0, kept_at = 0, kept_n = 0;
-    if (!controllers_list(s, at, n)) return;
-    std::string list;
-    if (controllers_list(kept, kept_at, kept_n)) list = kept.substr(kept_at, kept_n);
-    s.replace(at, n, list);
-    if (!list.empty() && s.compare(at + list.size(), 1, "]") == 0) s.insert(at + list.size(), "\n  ");
-    std::ofstream(input_file("input.json"), std::ios::binary) << s;
-    load();
+    if (g.loaded) load();
 }
 
 // ---- the players' controllers ------------------------------------------------------------------------
@@ -722,7 +690,8 @@ std::string short_text(Target t, const Row& r, SDL_Gamepad* gp) {
     return s;
 }
 
-// The controller, and every action under it with the button it has: a click on an action, then the button's press
+// The controller, and every action under it with the button it has: a click on an action, then the button's press. On a
+// phone, wide and low, the first two columns stand at the controller's sides and the commands under it, in two lines
 void picture(float s) {
     SDL_Gamepad* gp = player_pad() ? SDL_GetGamepadFromID(aurora::input::gamepad_for_source(player_pad())) : nullptr;
     const Target t = Target::controller(player_pad());
@@ -731,15 +700,17 @@ void picture(float s) {
                                                         {"command1", "command2", "command3", "command4"},
                                                         {"command5", "command6", "command7", "command8"}};
     constexpr int kLines = 6, kCols = int(std::size(kColumns));
+    const bool phone = ffcc::phone::on();
     const float frame = ImGui::GetFrameHeight();
     const auto& fonts = ImGui::GetIO().Fonts->Fonts;
     ImGui::PushFont(fonts.Size > 1 ? fonts[1] : nullptr);   // the launcher's smaller one
     const ImVec2 o = ImGui::GetCursorScreenPos();
-    const float gap = 4 * s, line = ImGui::GetTextLineHeight() + 9 * s, w = ImGui::GetContentRegionAvail().x, cw = (w - (kCols - 1) * gap) / kCols;
+    const float gap = 4 * s, line = ImGui::GetTextLineHeight() + (phone ? 14 : 9) * s, w = ImGui::GetContentRegionAvail().x, cw = (w - (kCols - 1) * gap) / kCols;
     // as high as the page has room for, over the actions and the buttons below them
     const float room = ImGui::GetContentRegionAvail().y - kLines * line - frame - 3 * ImGui::GetStyle().ItemSpacing.y;
-    const float high = std::clamp(room, 150 * s, 420 * s), k = std::min(w / 284, high / 204);
-    const ImVec2 m(o.x + w / 2, o.y + high / 2 - 2 * k);
+    const float side = w * 0.28f, high = phone ? kLines * line - gap : std::clamp(room, 150 * s, 420 * s);
+    const float k = std::min((phone ? w - 2 * (side + gap) : w) / 284, (phone ? high - line : high) / 204);
+    const ImVec2 m(o.x + w / 2, o.y + (phone ? high - line : high) / 2 - 2 * k);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     bool down[kPartCount], hot[kPartCount] = {};
     for (int i = 0; i < kPartCount; ++i) down[i] = pressed(kParts[i], gp);
@@ -772,10 +743,14 @@ void picture(float s) {
     for (int c = 0; c < kCols; ++c)
         for (size_t i = 0; i < kColumns[c].size(); ++i) {
             const Row& r = *row_named(kColumns[c][i]);
-            const ImVec2 a(o.x + c * (cw + gap), o.y + high + float(i) * line), b(a.x + cw, a.y + line - gap);
+            const bool beside = phone && c < 2;
+            const int col = phone && c >= 2 ? int(i) : c;
+            const ImVec2 a(beside ? o.x + (c ? w - side : 0) : o.x + col * (cw + gap),
+                           beside ? o.y + float(i) * line : phone ? o.y + float(kLines + c - 2) * line : o.y + high + float(i) * line);
+            const ImVec2 b(a.x + (beside ? side : cw), a.y + line - gap);
             ImGui::SetCursorScreenPos(a);
             const bool waiting = g.wait == &r && !g.wait_key;
-            if (ImGui::InvisibleButton((std::string("##") + r.id).c_str(), ImVec2(cw, line - gap))) {
+            if (ImGui::InvisibleButton((std::string("##") + r.id).c_str(), ImVec2(b.x - a.x, line - gap))) {
                 if (waiting) g.wait = nullptr;
                 else wait_for(r, false), g.wait_move = true;
             }
@@ -792,7 +767,11 @@ void picture(float s) {
             dl->PopClipRect();
         }
     draw_pad(dl, m, k, gp, hot, down);
-    ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + high + kLines * line + 2 * s));
+    if (phone) {
+        const char* say = "Tap an action to change its button.";
+        dl->AddText(ImVec2(m.x - ImGui::CalcTextSize(say).x / 2, o.y + (kLines - 1) * line + 7 * s), ImGui::GetColorU32(kDim), say);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + (phone ? (kLines + 2) * line : high + kLines * line) + 2 * s));
     ImGui::Dummy(ImVec2(w, 0));
     ImGui::EndDisabled();
     ImGui::PopFont();
@@ -864,7 +843,7 @@ void layout_choice(const Host& h) {
 void draw(const Host& h, bool locked) {
     open(h);
     const float s = h.scale;
-    text(kDim, "In online play, you are always player 1.");
+    if (!ffcc::phone::on()) text(kDim, "In online play, you are always player 1.");
     if (!g.loaded) {
         text(kWarn, "The controls file can't be read: " + g.dir + "/input.json. The game would play with the default controls.");
         if (ffcc::skin::button("Start again from the defaults")) {   // the unreadable file is kept beside it
@@ -884,66 +863,84 @@ void draw(const Host& h, bool locked) {
         if (ffcc::skin::radio(n.c_str(), g.player == p)) g.player = p, g.wait = nullptr, g.message.clear();
     }
     const auto all = controllers();
-    const auto pref = pad::port_preference(uint32_t(g.player));
-    const bool pinned = pref.state == pad::PortAssignment::Controller;
-    const std::string now = assigned_name(all);
-    std::string preview = pinned ? (now.empty() ? pref.identity.name + " (not connected)" : now)
-                                 : now.empty() ? "Automatic (none for this player yet)" : "Automatic: " + now;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Controller");
-    ImGui::SameLine(110 * s);
-    ImGui::SetNextItemWidth(360 * s);
-    if (ImGui::BeginCombo("##controller", preview.c_str())) {
-        if (ImGui::Selectable("Automatic (in the order they connect)", !pinned)) g.wait = nullptr, assign(0);
-        for (const Controller& c : all)
-            if (ImGui::Selectable((c.name + "##" + std::to_string(c.id)).c_str(), pinned && c.id == player_pad())) g.wait = nullptr, assign(c.id);
-        ImGui::EndCombo();
-    }
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Layout");
-    ImGui::SameLine(110 * s);
-    layout_choice(h);
-    const bool list = g.view < 0 ? !player_pad() : g.view == 1;
-    for (int v = 0; v < 2; ++v) {
-        ImGui::SameLine(v ? 0 : 500 * s, v ? 6 * s : -1);
-        if (ffcc::skin::radio(v ? "List and keys" : "Picture", list == (v == 1))) g.view = v, g.wait = nullptr;
-    }
-    if (all.empty()) text(kDim, "No controller is connected. Plug one in and it appears here.");
-    if (!g.message.empty()) text(kWarn, g.message);
-    else if (g.wait) text(kGold, std::string(g.wait_add ? "Which other " : "Which ") + (g.wait_key ? "key is \"" : "button is \"") + brief(*g.wait) +
-                                 (g.wait_key ? "\"? Press it. Esc cancels." : list ? "\"? Press it, or move the stick. Esc cancels." : "\"? Press it, or click it in the picture. Esc cancels."));
-    if (g.wait) {
+    const bool keys = !ffcc::phone::on(), list = g.view < 0 ? !player_pad() : g.view == 1;
+    const auto views = [&](float first, float gap) {
+        for (int v = 0; v < 2; ++v) {
+            ImGui::SameLine(v ? 0 : first, v ? 6 * s : gap);
+            if (ffcc::skin::radio(v ? keys ? "List and keys" : "List" : "Picture", list == (v == 1))) g.view = v, g.wait = nullptr;
+        }
+    };
+    if (!keys && !all.empty()) views(0, 60 * s);
+    const auto asked = [&] {   // what the page waits for, and what else can be done with that action
+        text(kGold, std::string(g.wait_add ? "Which other " : "Which ") + (g.wait_key ? "key is \"" : "button is \"") + brief(*g.wait) +
+                        (g.wait_key ? "\"? Press it. Esc cancels." : !keys ? "\"? Press it now." : list ? "\"? Press it, or move the stick. Esc cancels." : "\"? Press it, or click it in the picture. Esc cancels."));
         const Target on = g.wait_key ? key_target() : Target::controller(player_pad());
         const Row* other = g.wait_move ? twin(*g.wait) : nullptr;
-        if (!text_of(on, *g.wait).empty() || (other && !text_of(on, *other).empty())) {
-            if (!g.wait_add) {
-                ImGui::SameLine(0, 10 * s);
-                if (ImGui::SmallButton(g.wait_key ? "Add a key" : "Add a button")) g.wait_add = true;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the one it has too.");
-            }
-            if (!list) {
-                ImGui::SameLine(0, 6 * s);
-                if (ImGui::SmallButton("No button")) {
-                    clear(on, *g.wait);
-                    if (other) clear(on, *other);
-                    g.wait = nullptr;
-                    save();
-                }
+        const auto small = [&](const char* t) { return keys ? ImGui::SmallButton(t) : ffcc::skin::button(t); };   // a finger needs more
+        if (text_of(on, *g.wait).empty() && (!other || text_of(on, *other).empty())) return;
+        if (!g.wait_add) {
+            ImGui::SameLine(0, 10 * s);
+            if (small(g.wait_key ? "Add a key" : "Add a button")) g.wait_add = true;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keep the one it has too.");
+        }
+        if (!list) {
+            ImGui::SameLine(0, 6 * s);
+            if (small("No button")) {
+                clear(on, *g.wait);
+                if (other) clear(on, *other);
+                g.wait = nullptr;
+                save();
             }
         }
+    };
+    if (!keys && g.wait) {   // in the next line's place, so nothing moves under the finger
+        ImGui::AlignTextToFramePadding();
+        asked();
+    } else {
+        const auto pref = pad::port_preference(uint32_t(g.player));
+        const bool pinned = pref.state == pad::PortAssignment::Controller;
+        const std::string now = assigned_name(all);
+        std::string preview = pinned ? (now.empty() ? pref.identity.name + " (not connected)" : now)
+                                     : now.empty() ? "Automatic (none for this player yet)" : "Automatic: " + now;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Controller");
+        ImGui::SameLine(110 * s);
+        ImGui::SetNextItemWidth((keys ? 360 : 320) * s);
+        if (ImGui::BeginCombo("##controller", preview.c_str())) {
+            if (ImGui::Selectable("Automatic (in the order they connect)", !pinned)) g.wait = nullptr, assign(0);
+            for (const Controller& c : all)
+                if (ImGui::Selectable((c.name + "##" + std::to_string(c.id)).c_str(), pinned && c.id == player_pad())) g.wait = nullptr, assign(c.id);
+            ImGui::EndCombo();
+        }
+        if (!keys) ImGui::SameLine(0, 30 * s);   // a phone is wide and low
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Layout");
+        if (keys) ImGui::SameLine(110 * s);
+        else ImGui::SameLine(0, 14 * s);
+        layout_choice(h);
     }
-    if (g.message.empty() && !g.wait) text(kDim, list ? "Click an action's button or key to change it." : "Click an action, then press its button. The buttons you hold light up.");
+    if (!keys && all.empty()) {   // a phone's own buttons are where they are
+        text(kDim, "No controller is connected. Connect one by Bluetooth or USB and it appears here.");
+        ImGui::EndDisabled();
+        return;
+    }
+    if (keys) views(500 * s, -1);
+    if (all.empty()) text(kDim, "No controller is connected. Plug one in and it appears here.");
+    if (!g.message.empty()) text(kWarn, g.message);
+    else if (keys && g.wait) asked();
+    if (keys && g.message.empty() && !g.wait) text(kDim, list ? "Click an action's button or key to change it." : "Click an action, then press its button. The buttons you hold light up.");
     if (list) {
     // the list scrolls by itself: the line above it (what to press, a refusal) and the buttons below stay in view
     const float below = ImGui::GetFrameHeightWithSpacing() + 3 * ImGui::GetTextLineHeight() + 3 * ImGui::GetStyle().ItemSpacing.y;
     const float high = std::max(160 * s, ImGui::GetContentRegionAvail().y - below);
-    if (ImGui::BeginTable("controls", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_ScrollY, ImVec2(0, high))) {
-        ImGui::TableSetupScrollFreeze(0, 1);
+    // (on a phone the whole page scrolls)
+    if (ImGui::BeginTable("controls", keys ? 3 : 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit | (keys ? ImGuiTableFlags_ScrollY : 0), ImVec2(0, keys ? high : 0))) {
+        if (keys) ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Action", 0, 210 * s);
         ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch);
+        if (keys) ImGui::TableSetupColumn("Keyboard", ImGuiTableColumnFlags_WidthStretch);
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers, 26 * s);
-        for (int c = 0; c < 3; ++c) {
+        for (int c = 0; c < (keys ? 3 : 2); ++c) {
             ImGui::TableSetColumnIndex(c);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2 * s);
             ffcc::gbapreview::text(ImGui::GetStyle().Colors[ImGuiCol_Text], ImGui::TableGetColumnName(c));
@@ -970,8 +967,7 @@ void draw(const Host& h, bool locked) {
                 hint(r);
                 ImGui::TableNextColumn();
                 cell(r, false, s);
-                ImGui::TableNextColumn();
-                cell(r, true, s);
+                if (keys) ImGui::TableNextColumn(), cell(r, true, s);
                 ImGui::PopID();
             }
         }
@@ -981,8 +977,8 @@ void draw(const Host& h, bool locked) {
     ImGui::BeginDisabled(!player_pad());
     if (ffcc::skin::button("Reset this controller")) g.wait = nullptr, g.message.clear(), reset(Target::controller(player_pad()));
     ImGui::EndDisabled();
-    ImGui::SameLine();
-    if (ffcc::skin::button("Reset this player's keys")) g.wait = nullptr, g.message.clear(), reset(key_target());
+    if (keys) ImGui::SameLine();
+    if (keys && ffcc::skin::button("Reset this player's keys")) g.wait = nullptr, g.message.clear(), reset(key_target());
     if (list)
         text(kDim, "A command button picks that slot of the command list and uses it.");
     ImGui::EndDisabled();

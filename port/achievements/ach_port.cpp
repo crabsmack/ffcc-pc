@@ -27,9 +27,12 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+
+#include "../compat/linux/android_app.h"
 #endif
 
 #include "../hud/warmup.h"
+#include "../phone.h"
 #include "../status.h"
 #include "achievements.h"
 #include "achievements_game.h"
@@ -204,6 +207,8 @@ std::string options_exe_dir(void) {
     char p[MAX_PATH * 2] = {};
     GetModuleFileNameA(nullptr, p, sizeof p);
     std::string s(p);
+#elif defined(__ANDROID__)
+    const std::string s = ffcc::droid::library();
 #else
     std::string s;
     char p[4096] = {};
@@ -482,20 +487,21 @@ void compose() {
     const AuroraWindowSize ws = aurora_get_window_size();
     const float W = float(ws.native_fb_width), H = float(ws.native_fb_height);
     if (W <= 0 || H <= 0) return;
-    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f));
+    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f)) * ffcc::phone::kLarger;
     ImFont* font = ffcc::hud::warmup::font() ? ffcc::hud::warmup::font() : ImGui::GetFont();
     if (!font) return;
     ImDrawList* list = ImGui::GetForegroundDrawList();
     if (g_cur_on) {
         const float fs[3] = {28.0f * s, 26.0f * s, 22.0f * s};
         const float img = g_cur.w ? std::round(72.0f * s) : 0.0f, pad = std::round(14.0f * s);
-        const float wrap = W * 0.9f - img - (img ? pad : 0) - 2 * pad;   // a line past it goes on below
+        const float widest = W * (ffcc::phone::kLarger > 1 ? 0.54f : 0.9f);   // between the buttons on a phone's screen
+        const float wrap = widest - img - (img ? pad : 0) - 2 * pad;   // a line past it goes on below
         float tw = 0, more = 0, lh[3] = {fs[0], fs[1], fs[2]};
         for (int i = 0; i < g_cur.n; ++i) {
             const ImVec2 ts = font->CalcTextSizeA(fs[i], 1e9f, wrap, g_cur.lines[i].c_str());
             tw = std::max(tw, ts.x), lh[i] = std::max(fs[i], ts.y), more += lh[i] - fs[i];
         }
-        const float pw = std::min(W * 0.9f, tw + img + (img ? pad : 0) + 2 * pad);
+        const float pw = std::min(widest, tw + img + (img ? pad : 0) + 2 * pad);
         const float ph = std::max(img, fs[0] + fs[1] + fs[2] + 8 * s + more) + 2 * pad;
         const ImVec2 p0(std::round((W - pw) * 0.5f), std::round(H - ph - 40.0f * s)), p1(p0.x + pw, p0.y + ph);
         list->AddRectFilled(p0, p1, IM_COL32(8, 16, 40, 235), 10.0f * s);

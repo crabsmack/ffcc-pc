@@ -19,7 +19,11 @@
 #include <windows.h>   // port/compat/linux/win: ffcc_lite_dispatch_access_violation
 
 #include <dlfcn.h>
+#if defined(__ANDROID__)
+#include "bionic_backtrace.h"
+#else
 #include <execinfo.h>
+#endif
 #include <link.h>
 #include <pthread.h>
 #include <signal.h>
@@ -37,6 +41,7 @@
 
 #include "../../debug/textbuf.h"
 #include "../../debug/x64mem.h"
+#include "arm64_load.h"
 
 extern "C" char __ehdr_start;
 extern "C" char etext;   // the end of the exe's code (the linker's)
@@ -57,6 +62,7 @@ pid_t g_main_tid = 0;
 uintptr_t g_exe_lo = 0, g_exe_hi = 0;
 constexpr size_t kZeroBytes = kNullLimit + 0x10000;
 uint8_t* g_zero = nullptr;
+char g_build[41] = "none";   // the linker's id of this very program: which map or file of ours names a report's functions
 
 const char* env(const char* name) {
     const char* v = std::getenv(name);
@@ -132,6 +138,58 @@ std::atomic<long long> g_null_reads{0};
 std::atomic_flag g_sites_lock = ATOMIC_FLAG_INIT;
 char g_note[256];
 
+// --- the machine context, by processor: the program counter, and what a fault was doing
+#if defined(__aarch64__)
+uint64_t pc_of(const ucontext_t* uc) { return uc->uc_mcontext.pc; }
+struct Access {
+    bool exec, write;
+};
+Access access_of(const ucontext_t* uc, uint64_t addr) {
+    if (pc_of(uc) == addr) return {true, false};
+    // the kernel says it for every instruction (libc's memset clears with DC ZVA; newer ones have SET and CPY): the ESR record of
+    // the signal frame, WnR of a data abort. An emulator may leave the record out: then the instruction is decoded
+    const auto* p = reinterpret_cast<const uint8_t*>(uc->uc_mcontext.__reserved);
+    for (auto* h = reinterpret_cast<const _aarch64_ctx*>(p); h->magic && h->size; p += h->size, h = reinterpret_cast<const _aarch64_ctx*>(p))
+        if (h->magic == ESR_MAGIC) {
+            const uint64_t esr = reinterpret_cast<const esr_context*>(h)->esr;
+            if ((esr >> 26 & 63) == 0x24) return {false, (esr >> 6 & 1) != 0};
+        }
+    return {false, arm64_mem(*reinterpret_cast<const uint32_t*>(pc_of(uc))).store};
+}
+fpsimd_context* vectors_of(ucontext_t* uc) {
+    auto* p = reinterpret_cast<uint8_t*>(uc->uc_mcontext.__reserved);
+    for (auto* h = reinterpret_cast<_aarch64_ctx*>(p); h->magic && h->size;
+         p += h->size, h = reinterpret_cast<_aarch64_ctx*>(p))
+        if (h->magic == FPSIMD_MAGIC) return reinterpret_cast<fpsimd_context*>(h);
+    return nullptr;
+}
+// The null read as a load of zeros: its targets cleared, its writeback done, the next instruction next. False: not a form this
+// does (a load of one vector lane, a prefetch, no vector state in the frame).
+bool finish_load_as_zero(ucontext_t* uc, const Arm64Mem& m) {
+    if (!m.load) return false;
+    auto reg = [uc](int r) -> __u64* { return r == 31 ? &uc->uc_mcontext.sp : &uc->uc_mcontext.regs[r]; };
+    if (m.vec) {
+        fpsimd_context* v = vectors_of(uc);
+        if (!v) return false;
+        for (int r : m.rt)
+            if (r >= 0) v->vregs[r] = 0;
+    }
+    if (m.base >= 0) *reg(m.base) += m.add_reg >= 0 ? uc->uc_mcontext.regs[m.add_reg] : __u64(m.add);
+    if (!m.vec)
+        for (int r : m.rt)
+            if (r >= 0 && r != 31) uc->uc_mcontext.regs[r] = 0;   // 31 is xzr here
+    uc->uc_mcontext.pc += 4;
+    return true;
+}
+#else
+uint64_t pc_of(const ucontext_t* uc) { return uint64_t(uc->uc_mcontext.gregs[REG_RIP]); }
+struct Access {
+    bool exec, write;
+};
+Access access_of(const ucontext_t* uc, uint64_t) {
+    const uint64_t err = uint64_t(uc->uc_mcontext.gregs[REG_ERR]);
+    return {(err & 16) != 0, (err & 2) != 0};
+}
 // x64mem's register numbering (encoding order) -> ucontext gregs
 const int kGreg[16] = {REG_RAX, REG_RCX, REG_RDX, REG_RBX, REG_RSP, REG_RBP, REG_RSI, REG_RDI,
                        REG_R8,  REG_R9,  REG_R10, REG_R11, REG_R12, REG_R13, REG_R14, REG_R15};
@@ -140,6 +198,7 @@ const char* reg_name(int r) {
                                 "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
     return (r >= 0 && r < 16) ? n[r] : "-";
 }
+#endif
 
 struct Step {
     bool pending;
@@ -214,11 +273,11 @@ void crash(int sig, siginfo_t* si, ucontext_t* uc, const char* note) {
     signal(SIGALRM, SIG_DFL);
     pthread_sigmask(SIG_UNBLOCK, &al, nullptr);
     alarm(20);
-    const uint64_t pc = uc ? uint64_t(uc->uc_mcontext.gregs[REG_RIP]) : 0;
+    const uint64_t pc = uc ? pc_of(uc) : 0;
     const bool mem = sig == SIGSEGV || sig == SIGBUS;
-    const uint64_t err = uc ? uint64_t(uc->uc_mcontext.gregs[REG_ERR]) : 0;
-    const char* access = !mem ? nullptr : (err & 16) ? "execute" : (err & 2) ? "write" : "read";
     const uint64_t addr = mem && si ? uint64_t(uintptr_t(si->si_addr)) : 0;
+    const Access acc = mem && uc ? access_of(uc, addr) : Access{false, false};
+    const char* access = !mem ? nullptr : acc.exec ? "execute" : acc.write ? "write" : "read";
     static Frame frames[64];
     const int n = walk_here(frames, 64, 0);
     TextBuf t(g_report, sizeof g_report);
@@ -226,6 +285,7 @@ void crash(int sig, siginfo_t* si, ucontext_t* uc, const char* note) {
     if (mem) t.printf(" (%s of address 0x%llx%s)", access, (unsigned long long)addr, addr < kNullLimit ? ", null page" : "");
     t.raw("\n");
     if (note && *note) t.printf("note: %s\n", note);
+    t.printf("program: build id %s\n", g_build);
     t.raw("call chain (backtrace(3), this handler first):\n");
     for (int i = 0; i < n; ++i) frame_text(t, frames[i], i);
     err_write(t.p, t.n);
@@ -257,6 +317,9 @@ void crash(int sig, siginfo_t* si, ucontext_t* uc, const char* note) {
 
 void on_trap(int sig, siginfo_t* si, void* vuc) {
     auto* uc = static_cast<ucontext_t*>(vuc);
+#if defined(__aarch64__)
+    crash(sig, si, uc, nullptr);   // no single step here
+#else
     greg_t* g = uc->uc_mcontext.gregs;
     Step& st = t_step;
     if (!st.pending) {
@@ -274,14 +337,16 @@ void on_trap(int sig, siginfo_t* si, void* vuc) {
     if (uint64_t(r) == st.moved) r = greg_t(st.orig);
     else if (uint64_t(r) == (st.moved & 0xFFFFFFFFull)) r = greg_t(st.orig & 0xFFFFFFFFull);
     g[REG_EFL] &= ~greg_t(0x100);
+#endif
 }
 
 void on_fault(int sig, siginfo_t* si, void* vuc) {
     auto* uc = static_cast<ucontext_t*>(vuc);
+    const uint64_t pc = pc_of(uc);
+    const uint64_t addr = uint64_t(uintptr_t(si->si_addr));
+#if !defined(__aarch64__)
     greg_t* g = uc->uc_mcontext.gregs;
     Step& st = t_step;
-    const uint64_t pc = uint64_t(g[REG_RIP]);
-    const uint64_t addr = uint64_t(uintptr_t(si->si_addr));
     if (st.pending) {   // a fault of the redirected instruction: report it against the original one
         st.pending = false;
         if (addr >= uintptr_t(g_zero) && addr < uintptr_t(g_zero) + kZeroBytes)
@@ -291,18 +356,19 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
         crash(sig, si, uc, g_note);
         return;
     }
-    const uint64_t err = uint64_t(g[REG_ERR]);
+#endif
+    const Access acc = access_of(uc, addr);
     // the Win32 subset's vectored handlers first (the ARAM write faults: port/p6/state.cpp)
     if (sig == SIGSEGV &&
-        ffcc_lite_dispatch_access_violation(uintptr_t(pc), (err & 16) ? 8 : (err & 2) ? 1 : 0, uintptr_t(addr)) ==
+        ffcc_lite_dispatch_access_violation(uintptr_t(pc), acc.exec ? 8 : acc.write ? 1 : 0, uintptr_t(addr)) ==
             EXCEPTION_CONTINUE_EXECUTION)
         return;
     if (sig != SIGSEGV || addr >= kNullLimit || pc < g_exe_lo || pc >= g_exe_hi) {
         crash(sig, si, uc, g_note[0] ? g_note : nullptr);
         return;
     }
-    if (err & (2 | 16)) {
-        crash(sig, si, uc, (err & 16) ? "execution at a null address (a call through a null function pointer)"
+    if (acc.exec || acc.write) {
+        crash(sig, si, uc, acc.exec ? "execution at a null address (a call through a null function pointer)"
                                       : "a write through null is always a crash (FFCC_NULL_READS logs reads only)");
         return;
     }
@@ -311,6 +377,13 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
         return;
     }
     const auto* ip = reinterpret_cast<const uint8_t*>(pc);
+#if defined(__aarch64__)
+    const Arm64Mem m = arm64_mem(*reinterpret_cast<const uint32_t*>(pc));
+    const bool can = m.load;
+    char form[64];
+    std::snprintf(form, sizeof form, "%s%s to %c%d", m.load ? "load" : "not a load this handler knows", m.base >= 0 ? " with writeback" : "",
+                  m.vec ? 'v' : 'x', m.rt[0]);
+#else
     MemOperand m;
     const Locate how = locate_mem_operand(ip, &m);
     int reg = -1;
@@ -325,6 +398,11 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
         }
         if (m.addr32 && uintptr_t(g_zero) + kZeroBytes > 0xFFFFFFFFull) reg = -1;
     }
+    const bool can = reg >= 0;
+    char form[64];
+    if (can) std::snprintf(form, sizeof form, "map %d op %02x, moved %s", m.map, m.opcode, reg_name(reg));
+    else std::snprintf(form, sizeof form, "%s", how == Locate::Ok ? "address register unusable" : locate_name(how));
+#endif
     while (g_sites_lock.test_and_set(std::memory_order_acquire)) {}
     Site* s = nullptr;
     bool added = false;
@@ -341,17 +419,15 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
         if (added) {
             s->first_addr = addr;
             std::memcpy(s->bytes, ip, sizeof s->bytes);
-            s->decoded = reg >= 0;
-            if (reg >= 0) {
-                s->approx = !pure_load(m) && m.reg == reg;
-                std::snprintf(s->form, sizeof s->form, "map %d op %02x, moved %s", m.map, m.opcode, reg_name(reg));
-            } else {
-                std::snprintf(s->form, sizeof s->form, "%s", how == Locate::Ok ? "address register unusable" : locate_name(how));
-            }
+            s->decoded = can;
+#if !defined(__aarch64__)
+            if (can) s->approx = !pure_load(m) && m.reg == reg;
+#endif
+            std::snprintf(s->form, sizeof s->form, "%s", form);
             s->nframes = walk_here(s->frames, kSiteFrames, 2);
             char buf[1024];
             TextBuf t(buf, sizeof buf);
-            if (reg >= 0)
+            if (can)
                 t.printf("null read of 0x%llx at %016llx, continued with 0 (FFCC_NULL_READS=log, %s%s):\n",
                          (unsigned long long)addr, (unsigned long long)pc, s->form, s->approx ? ", approximate" : "");
             else
@@ -362,12 +438,15 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
         }
     }
     g_sites_lock.clear(std::memory_order_release);
-    if (reg < 0) {
-        std::snprintf(g_note, sizeof g_note, "null read in a form log mode can't continue: %s", s ? s->form : locate_name(how));
+    if (!can) {
+        std::snprintf(g_note, sizeof g_note, "null read in a form log mode can't continue: %s", form);
         crash(sig, si, uc, g_note);
         return;
     }
     ++g_null_reads;
+#if defined(__aarch64__)
+    if (!finish_load_as_zero(uc, m)) crash(sig, si, uc, "no vector registers in the signal frame");
+#else
     st.pending = true;
     st.reg = reg;
     st.orig = uint64_t(g[kGreg[reg]]);
@@ -376,10 +455,30 @@ void on_fault(int sig, siginfo_t* si, void* vuc) {
     st.pc = pc;
     g[kGreg[reg]] = greg_t(st.moved);
     g[REG_EFL] |= greg_t(0x100);   // trap after this one instruction
+#endif
 }
 
 void on_abort(int sig, siginfo_t* si, void* vuc) {
     crash(sig, si, static_cast<ucontext_t*>(vuc), "abort() (std::terminate, assert, or an explicit abort)");
+}
+
+void read_build() {
+    const auto* e = reinterpret_cast<const ElfW(Ehdr)*>(&__ehdr_start);
+    const auto* p = reinterpret_cast<const ElfW(Phdr)*>(&__ehdr_start + e->e_phoff);
+    for (int i = 0; i < e->e_phnum; ++i) {
+        if (p[i].p_type != PT_NOTE) continue;
+        const char* at = &__ehdr_start + (p[i].p_vaddr - p[0].p_vaddr + (p[0].p_type == PT_PHDR ? p[0].p_offset : 0));
+        for (const char* end = at + p[i].p_memsz; at + sizeof(ElfW(Nhdr)) <= end;) {
+            const auto* n = reinterpret_cast<const ElfW(Nhdr)*>(at);
+            const char* name = at + sizeof *n;
+            const auto* id = reinterpret_cast<const unsigned char*>(name + ((n->n_namesz + 3) & ~3u));
+            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && !std::memcmp(name, "GNU", 4)) {
+                for (unsigned k = 0; k < n->n_descsz && k < 20; ++k) std::snprintf(g_build + 2 * k, 3, "%02x", id[k]);
+                return;
+            }
+            at = reinterpret_cast<const char*>(id) + ((n->n_descsz + 3) & ~3u);
+        }
+    }
 }
 
 void copy_env(const char* name, char* dst, size_t cap) {
@@ -405,6 +504,7 @@ void install() {
     g_zero = z == MAP_FAILED ? nullptr : static_cast<uint8_t*>(z);
     g_exe_lo = uintptr_t(&__ehdr_start);
     g_exe_hi = uintptr_t(&etext);
+    read_build();
     thread_init();
     struct sigaction sa{};
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;

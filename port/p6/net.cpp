@@ -42,6 +42,7 @@
 #include "../debug/debug.h"
 #include "../options.h"
 #include "../pacer.h"
+#include "../phone.h"
 #include "../p7/mods.h"
 #include "../runtime/cmd_request.h"
 #include "../runtime/gba_pads.h"
@@ -2596,7 +2597,7 @@ void regroup_guest(Plan p) {
         if (p.h.wrong & me) fail_desync(p.h.base, "the others go on with the host's copy of the game");
         if (!(p.h.alive & me))
             fail("the host lost this seat and the others went on",
-                 "nothing arrived from this PC for too long, so the other players went on without it.");
+                 "nothing arrived from " FFCC_THIS_DEVICE " for too long, so the other players went on without it.");
         if (!here) {   // the host's tick is the same in every plan of one regroup
             std::string why;
             here = true;
@@ -2883,6 +2884,16 @@ namespace ffcc::net {
 
 bool active() { return g_active; }
 bool seat_here(int seat) { return g_active && seat >= 0 && seat < g_cfg.seats && (!g_alone || seat == g_cfg.seat) && !absent(seat); }
+// What check_peers does on the other seats when this one says goodbye. A guest: the host alone goes on by itself, and with
+// others left they go on together only where can_regroup says so (3-4 seats, nobody watching)
+bool quit_ends_game() {
+    if (!g_active || g_alone || g_cfg.spectator) return false;
+    int guests = 0;
+    for (int s = 1; s < g_cfg.seats; ++s) guests += s != g_cfg.seat && !absent(s);
+    if (g_cfg.seat == 0) return guests > 0;
+    return !env_on("FFCC_NET_KEEP_PLAYING") || (guests > 0 && !can_regroup());
+}
+bool host_saves() { return g_active && !g_alone && g_cfg.seat != 0; }
 long long stall_ms() { return static_cast<long long>(g_stall_ms); }
 bool spectator() { return g_active && g_cfg.spectator; }
 unsigned desync_at_end() { return g_end_desync; }

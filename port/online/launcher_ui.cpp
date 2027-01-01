@@ -5,9 +5,11 @@
 #include "launcher_ui.h"
 
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_system.h>
 #include <backends/imgui_impl_sdl3.h>
 #include <backends/imgui_impl_sdlrenderer3.h>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -44,10 +46,13 @@
 #include "../achievements/http.h"
 #include "../gba/pane_layout.h"   // the GBA's size
 #include "../achievements/options.h"
+#include "../compat/linux/android_app.h"
 #include "../debug/played_log.h"   // os_name
 #include "../options.h"
+#include "../phone.h"
 #include "../p6/savefile.h"
 #include "../p6/saves.h"   // staying()
+#include "../texture_packs.h"
 #include "controls_page.h"
 #include "gamelist.h"
 #include "gbapreview.h"
@@ -67,6 +72,8 @@ using ffcc::updater::release_newer, ffcc::updater::release_number;
 namespace {
 
 // ---- settings (<user>/online.ini) ---------------------------------------------------------------------
+const bool kPhone = ffcc::phone::on();   // Android's app: its layout, and what can't apply there left out
+const char* const kHere = kPhone ? "this phone" : "this PC";
 std::string g_ini;
 std::map<std::string, std::string> g_set;
 
@@ -117,6 +124,7 @@ std::map<std::string, std::string> g_choice;   // name -> the player's value (on
 std::vector<std::string> g_settings_keep;      // settings.ini's other lines
 std::string g_mods_dir;                         // "" = <user>/mods
 char g_mods_buf[400] = "";
+bool g_touch = true;                            // a phone: buttons on the screen while no controller is connected (settings.ini touch=)
 
 std::string settings_path() { return user_dir() + "/settings.ini"; }
 
@@ -150,7 +158,7 @@ std::string mods_dir() { return g_mods_dir.empty() ? user_dir() + "/mods" : g_mo
 
 void settings_load() {
     for (auto& o : ffcc::options::registry())
-        if (!o.desc.empty()) g_reg.push_back(o);
+        if (!o.desc.empty() && !(kPhone && !ffcc::phone::offered(o.name))) g_reg.push_back(o);
     // io: the settings file, a few KB: small reads are fine (tools/port/lowio_scan.py)
     FILE* f = fopen(settings_path().c_str(), "rb");
     if (!f) return;
@@ -164,6 +172,8 @@ void settings_load() {
             if (opt_find(s.substr(7, eq - 7))) g_choice[s.substr(7, eq - 7)] = s.substr(eq + 1);
         } else if (s.compare(0, 5, "mods=") == 0) {
             g_mods_dir = s.substr(5);
+        } else if (kPhone && s.compare(0, 6, "touch=") == 0) {
+            g_touch = s != "touch=off";
         } else {
             g_settings_keep.push_back(s);
         }
@@ -178,12 +188,14 @@ void settings_save() {
     std::string t = "; ffcc-pc settings: the disc (the front door's) and the launcher's options (the Options page)\n";
     for (const std::string& s : g_settings_keep) t += s + "\n";
     if (!g_mods_dir.empty()) t += "mods=" + g_mods_dir + "\n";
+    if (!g_touch) t += "touch=off\n";
     for (const auto& o : g_reg)
         if (g_choice.count(o.name) && g_choice[o.name] != "?") t += "option." + o.name + "=" + g_choice[o.name] + "\n";
     write_text(settings_path(), t);
 }
 
 std::string opt_default(const ffcc::options::Info& o) {
+    if (const std::string v = kPhone ? ffcc::phone::default_of(o.name) : ""; !v.empty()) return v;
     return o.play_if.empty() || is_dir(user_dir() + "/" + o.play_if) ? o.play : o.values[0];
 }
 
@@ -241,14 +253,15 @@ std::string plan_options(std::vector<std::string>& p, const std::map<std::string
         if (host && o.cls == "controls") {
             auto it = host->find(o.name);
             v = it != host->end() ? it->second : o.values[0];
-            if (!valid_value(o, v)) return "The host plays with " + o.name + "=" + v + ", which this game doesn't know.";
+            if (!valid_value(o, v)) return "The host plays with " + o.label + ": " + ffcc::options::value_text(v) + ", which this game doesn't know.";
             if (!usable(o, v))
-                return "The host plays with " + o.name + "=" + v + ", which needs the " + o.needs +
+                return "The host plays with " + o.label + ": " + ffcc::options::value_text(v) + ", which needs the " + o.needs +
                        " scripts mod: this game has none (ask the host to turn it off on the Options page).";
         }
         if (v != o.values[0]) p.insert(p.end(), {"--option", o.name + "=" + v});
     }
     if (!g_mods_dir.empty()) p.insert(p.end(), {"--mods", g_mods_dir});
+    if (kPhone) p.insert(p.end(), {"--option", "options_menu=Escape"});   // Android's Back opens it
     return "";
 }
 
@@ -1159,6 +1172,7 @@ std::string store_bytes(const std::string& path, const saveimport::Bytes& b) {
 }
 
 std::string base_name(const std::string& p) {
+    if (ffcc::droid::picked(p.c_str())) return "the file you chose";   // Android gives an address, no name
     const size_t s = p.find_last_of("/\\");
     return s == std::string::npos ? p : p.substr(s + 1);
 }
@@ -1309,6 +1323,11 @@ std::string dolphin_gc() {
     return "";
 }
 
+#if !defined(__ANDROID__)
+bool SDL_SendAndroidMessage(Uint32, int) { return false; }   // the phone's layout on a PC (port/phone.h)
+#endif
+enum : Uint32 { MSG_EXPORT = 0x8001, MSG_SHARE = 0x8002, MSG_LOBBY = 0x8003 };   // LauncherActivity.java
+
 void pick_open(State& S) {
     Pick* p = S.imp.pick;
     {
@@ -1318,7 +1337,7 @@ void pick_open(State& S) {
         p->path.clear(), p->error.clear();
         p->where = dolphin_gc();
     }
-    SDL_ShowOpenFileDialog(picked, p, S.win, p->filters, 2, p->where.empty() ? nullptr : p->where.c_str(), false);
+    SDL_ShowOpenFileDialog(picked, p, S.win, kPhone ? nullptr : p->filters, kPhone ? 0 : 2, p->where.empty() ? nullptr : p->where.c_str(), false);
 }
 
 // every frame: the picker's answer
@@ -1352,7 +1371,7 @@ void save_section(State& S) {
     // save for both; the Online page's host plays from it and its saves come back into it
     characters_refresh(S);
     const bool asking = I.state == "ask", busy = pick_open_now(S), drawn = I.cur == 1 && S.chars.newest >= 0;
-    const float row = ImGui::GetCursorPosY(), beside = ImGui::GetContentRegionAvail().x - px(120);
+    const float row = ImGui::GetCursorPosY(), beside = ImGui::GetContentRegionAvail().x - px(120), line = row + (drawn && S.faces ? (px(36) - ImGui::GetFrameHeight()) / 2 : 0);
     if (drawn) {   // the village saved last: who lives there
         const Characters::File& f = S.chars.file[S.chars.newest];
         field_label("Your save");
@@ -1369,15 +1388,19 @@ void save_section(State& S) {
         else ImGui::TextUnformatted("None yet");
     }
     const float below = ImGui::GetCursorPosY();
-    ImGui::SetCursorPos(ImVec2(beside, row + (drawn && S.faces ? (px(36) - ImGui::GetFrameHeight()) / 2 : 0)));
+    if (kPhone && I.cur == 1) {   // no folder to open: the save goes where the player says
+        ImGui::SetCursorPos(ImVec2(beside - px(130), line));
+        if (ffcc::skin::button("Export...", ImVec2(px(120), 0))) SDL_SendAndroidMessage(MSG_EXPORT, 0);
+    }
+    ImGui::SetCursorPos(ImVec2(beside, line));
     ImGui::BeginDisabled(asking || busy || S.room || S.join);
     if (ffcc::skin::button("Import...", ImVec2(px(120), 0))) pick_open(S);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A .gci or .raw file. You can also drop it on this window.");
+    if (!kPhone && ImGui::IsItemHovered()) ImGui::SetTooltip("A .gci or .raw file. You can also drop it on this window.");
     ImGui::EndDisabled();
     ImGui::SetCursorPosY(std::max(below, ImGui::GetCursorPosY()));
     if (busy) {
         ImGui::SetCursorPosX(px(170));
-        ImGui::TextColored(C_DIM, "Choose the file in the window that opened.");
+        ImGui::TextColored(C_DIM, kPhone ? "Choose a .gci or .raw file." : "Choose the file in the window that opened.");
     }
     if (I.legacy == 1) {   // the separate online card of earlier versions, offered (it is never changed)
         mark_line(2, "Your online card from earlier versions (MemoryCardA.USA.raw) holds another save: %s. Online play now "
@@ -1580,7 +1603,7 @@ void play_page(State& S) {
     // the disc was chosen and checked in the front door's window before this one (the game's files are completed from it
     // first); Change... closes this window with the plan "disc", and the front door asks again
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float top = ImGui::GetCursorPosY(), wide = ImGui::GetContentRegionAvail().x, high = px(128), bw = px(200), left = wide - px(40) - bw;
+    const float top = ImGui::GetCursorPosY(), wide = ImGui::GetContentRegionAvail().x, high = px(kPhone ? 96 : 128), bw = px(200), left = wide - px(kPhone ? 0 : 40) - bw;
     if (!ffcc::skin::logo(ImGui::GetWindowDrawList(), ImVec2(at.x + px(2), at.y), high * 576 / 224)) {
         const auto& fonts = ImGui::GetIO().Fonts->Fonts;
         ImGui::SetCursorPosY(top + px(26));
@@ -1590,14 +1613,15 @@ void play_page(State& S) {
     }
     ImGui::SetCursorPos(ImVec2(left, top + px(8)));
     ImGui::BeginDisabled(S.room || S.join);
-    if (ffcc::skin::button(start_text(S).c_str(), ImVec2(bw, px(42)), true)) S.press = PRESS_PLAY;
+    if (ffcc::skin::button(start_text(S).c_str(), ImVec2(bw, px(kPhone ? 52 : 42)), true)) S.press = PRESS_PLAY;
     ImGui::EndDisabled();
     if (news_shown(S)) {
         ImGui::SetCursorPos(ImVec2(left, top + px(56)));
         news_get(S, ImVec2(bw, px(66)));
-    } else {
+    } else if (!kPhone) {
         // the keys while playing, as the options have them
         std::vector<std::string> keys;
+        if (const std::string k = option_named("options_menu"); !k.empty() && k != "off") keys.push_back((k == "Escape" ? "Esc" : k) + " options");
         if (option_named("screenshot_key") != "F11") keys.push_back("F11 full screen");
         const std::pair<const char*, const char*> uses[] = {{"screenshot_key", " screenshot"}, {"photo_mode", " photo mode"}};
         for (const auto& [name, what] : uses)
@@ -1607,7 +1631,7 @@ void play_page(State& S) {
             ImGui::TextColored(C_DIM, "%s", keys[i].c_str());
         }
     }
-    ImGui::SetCursorPosY(top + high + px(14));
+    ImGui::SetCursorPosY(top + high + px(kPhone ? 6 : 14));
     field_label("Players");
     for (int n = 1, most = option_named("max_players") == "8" ? 8 : 4; n <= most; ++n) {
         if (n > 1) ImGui::SameLine(0, px(16));
@@ -1615,28 +1639,39 @@ void play_page(State& S) {
     }
     ImGui::SameLine(0, px(26));
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(C_DIM, "%s", S.pads == 1 ? "1 controller connected" : (std::to_string(S.pads) + " controllers connected").c_str());
+    if (kPhone && !S.pads && g_touch) ImGui::NewLine();   // the buttons on the screen are used
+    else ImGui::TextColored(C_DIM, "%s", S.pads == 1 ? "1 controller connected" : (std::to_string(S.pads) + " controllers connected").c_str());
     if (const int n = local_players(S); n > 1 && n > S.pads) {
         ImGui::SetCursorPosX(px(170));
-        ImGui::TextColored(C_DIM, "The keyboard can be player 1, its number pad player 2.");
+        ImGui::TextColored(C_DIM, kPhone ? "Each player needs a controller." : "The keyboard can be player 1, its number pad player 2.");
     }
-    ImGui::Dummy(ImVec2(0, px(4)));
+    const auto gap = [] { if (!kPhone) ImGui::Dummy(ImVec2(0, px(4))); };
+    gap();
     const char* disc = getenv("FFCC_DISC");
     field_label("Your game");
-    ImGui::TextUnformatted(disc && *disc ? base_name(disc).c_str() : "(the disc given on the command line)");
-    if (disc && *disc && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", native_path(disc).c_str());
+    const char* called = kPhone ? getenv("FFCC_DISC_NAME") : nullptr;   // StartActivity.java
+    ImGui::TextUnformatted(called && *called ? called : disc && *disc ? base_name(disc).c_str() : "(the disc given on the command line)");
+    if (!kPhone && disc && *disc && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", native_path(disc).c_str());
     ImGui::SameLine(0, px(12));
     if (ImGui::GetCursorPosX() + ImGui::CalcTextSize("Verified").x < wide - px(130)) ImGui::TextColored(C_OK, "Verified");
     ImGui::SameLine(wide - px(120));
     if (ffcc::skin::button("Change...", ImVec2(px(120), 0))) S.press = PRESS_DISC;
-    ImGui::Dummy(ImVec2(0, px(4)));
+    gap();
     save_section(S);
-    ImGui::Dummy(ImVec2(0, px(4)));
+    gap();
     // where the logs are, the fallback named (the front door's FFCC_USER_DIR_KIND)
     const char* kind = getenv("FFCC_USER_DIR_KIND");
     if (kind && !strcmp(kind, "fallback"))
         wrapped(C_WARN, "The game's folder can't be written to, so your saves, settings and logs are in %s instead.",
                 native_path(user_dir()).c_str());
+    if (kPhone) {   // Android shows no app's folder; the log goes where the player sends it
+        field_label("Version");
+        ImGui::TextUnformatted(room_release().c_str());
+        ImGui::SameLine(wide - px(150));
+        if (ffcc::skin::button("Share the log", ImVec2(px(150), 0))) SDL_SendAndroidMessage(MSG_SHARE, 0);
+        if (!S.relays.empty() && !S.room && !S.join) list_page(S);
+        return;
+    }
     field_label("Your files");
     const std::pair<const char*, std::string> folders[] = {{"Logs", "/logs"}, {"Screenshots", "/screenshots"}, {"Saves, settings", ""}};
     for (const auto& [name, sub] : folders) {
@@ -1658,11 +1693,24 @@ std::string opt_heading(const ffcc::options::Info& o) {
     if (o.cls == "controls") return "Gameplay";
     if (o.group == "picture") return "Picture";
     if (o.group == "hud") return "HUD and menus";
-    if (o.group == "controls") return "Keys and overlays";
+    if (o.group == "controls") return kPhone ? "Overlays" : "Keys and overlays";
     if (o.group == "textures") return "Textures";
     std::string g = o.group;
     if (!g.empty()) g[0] = (char)toupper((unsigned char)g[0]);
     return g;
+}
+
+// looked for again every two seconds, so a pack put there while the launcher is open appears
+const std::vector<ffcc::texpacks::Pack>& found_packs() {
+    static std::vector<ffcc::texpacks::Pack> packs;
+    static uint64_t at = 0;
+    if (const uint64_t now = SDL_GetTicks(); !at || now - at > 2000) packs = ffcc::texpacks::find(user_dir()), at = now + 1;
+    return packs;
+}
+
+ImFont* small_font() {
+    const auto& fonts = ImGui::GetIO().Fonts->Fonts;
+    return fonts.Size > 1 ? fonts[1] : nullptr;
 }
 
 void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // tag: say which values are experimental
@@ -1671,32 +1719,51 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     S.shown.push_back(o.name);
     ImGui::PushID(o.name.c_str());
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(g_choice.count(o.name) ? C_TITLE : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", o.name.c_str());
-    ImGui::SameLine(px(200));
-    ImGui::SetNextItemWidth(px(250));
+    ImGui::TextColored(g_choice.count(o.name) ? C_TITLE : ImGui::GetStyleColorVec4(ImGuiCol_Text), "%s", o.label.c_str());
+    const float left = px(kPhone ? 160 : 200), wide = px(kPhone ? 190 : 250);
+    ImGui::SameLine(left);
+    ImGui::SetNextItemWidth(wide);
     // a path option (texture_pack): "a folder..." keeps the typed folder as the choice ("?" while empty); the
     // game gets it once it exists, the default until then (opt_value)
     const auto ch = g_choice.find(o.name);
     const bool folder = o.path && ch != g_choice.end() &&
                         std::find(o.values.begin(), o.values.end(), ch->second) == o.values.end();
-    const std::string preview = folder ? "a folder" : v + (v == def ? "  (default)" : "");
+    // the packs in <user>/textures by name; "on" (GCCE01) loads nothing while that folder has no pack
+    const std::vector<ffcc::texpacks::Pack>* packs = o.name == "texture_pack" ? &found_packs() : nullptr;
+    const bool main_pack = packs && !packs->empty() && packs->front().value == "on";
+    const bool listed = folder && packs && std::any_of(packs->begin(), packs->end(), [&](const auto& p) { return p.value == ch->second; });
+    const std::string preview = listed ? ffcc::texpacks::folder_name(ch->second)
+                                : folder ? "a folder"
+                                : packs && v == "on" && !main_pack ? "off"
+                                : ffcc::options::value_text(v) + (v == def ? "  (default)" : "");
     if (o.name == "volume") {
         int n = atoi(v.c_str());
-        if (ffcc::skin::slider("##v", &n, 0, 100, px(250))) opt_set(o, std::to_string(n));
+        if (ffcc::skin::slider("##v", &n, 0, 100, wide)) opt_set(o, std::to_string(n));
         ImGui::SameLine();
         ImGui::Text("%d%%", n);
     } else if (ImGui::BeginCombo("##v", preview.c_str())) {
         for (const std::string& x : o.values) {
-            const bool ok = usable(o, x);
-            const std::string label = x + (x == def ? "  (default)" : "") +
+            const bool ok = usable(o, x) && !(packs && x == "on" && !main_pack);
+            const std::string label = ffcc::options::value_text(x) + (x == def && ok ? "  (default)" : "") +
                                       (ffcc::options::is_experimental(o, x) ? "  (Experimental)" : "") +
-                                      (ok ? "" : "  (needs a mod)");
+                                      (ok ? "" : packs ? "  (no pack in textures/GCCE01)" : "  (needs a mod)");
             if (ImGui::Selectable(label.c_str(), x == v && !folder, ok ? 0 : ImGuiSelectableFlags_Disabled)) opt_set(o, x);
         }
-        if (o.path && ImGui::Selectable("a folder...", folder) && !folder) g_choice[o.name] = "?";
+        if (packs)
+            for (const auto& p : *packs)
+                if (p.value != "on" && ImGui::Selectable(p.name.c_str(), ch != g_choice.end() && ch->second == p.value)) opt_set(o, p.value);
+        if (o.path && ImGui::Selectable("a folder...", folder && !listed) && (!folder || listed)) g_choice[o.name] = "?";
         ImGui::EndCombo();
     }
-    if (folder) {
+    if (packs && packs->empty() && !folder) {
+        ImGui::SetCursorPosX(px(200));
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(C_WARN, "No texture pack found. Put one made for Dolphin (its GCCE01 folder) here:");
+        ImGui::PopTextWrapPos();
+        ImGui::SetCursorPosX(px(200));
+        if (ffcc::skin::button("Open the folder")) open_folder(user_dir() + "/textures");
+    }
+    if (folder && !listed) {
         char buf[400];
         snprintf(buf, sizeof buf, "%s", ch->second == "?" ? "" : ch->second.c_str());
         ImGui::SetCursorPosX(px(200));
@@ -1707,11 +1774,14 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
             ImGui::TextColored(C_WARN, "No such folder: the game uses %s until it exists.", def.c_str());
         }
     }
-    if (!o.desc.empty()) {
-        ImGui::SetCursorPosX(px(200));
+    if (!o.desc.empty() && !(packs && packs->empty() && !folder)) {
+        if (kPhone) ImGui::SameLine(left + wide + px(12));   // beside it: a low screen
+        else ImGui::SetCursorPosX(left);
+        if (kPhone) ImGui::PushFont(small_font());
         ImGui::PushTextWrapPos(0);
         ImGui::TextColored(C_DIM, "%s", o.desc.c_str());
         ImGui::PopTextWrapPos();
+        if (kPhone) ImGui::PopFont();
     }
     // release 1: shipped to try, off by default. The planted control (tools/p8/launcher_tests.py):
     // FFCC_LAUNCHER_PLANT=untag:NAME draws that option without its tag (the page's judge must fail)
@@ -1722,11 +1792,13 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     }
     if (!o.experimental.empty() && !untag && tag) {
         std::string vals;
-        for (const std::string& x : o.experimental) vals += (vals.empty() ? "" : ", ") + o.name + "=" + x;
-        ImGui::SetCursorPosX(px(200));
+        for (const std::string& x : o.experimental) vals += (vals.empty() ? "" : ", ") + ffcc::options::value_text(x);
+        ImGui::SetCursorPosX(kPhone ? left + wide + px(12) : left);
+        if (kPhone) ImGui::PushFont(small_font());
         ImGui::PushTextWrapPos(0);
         ImGui::TextColored(C_WARN, "Experimental: %s", vals.c_str());
         ImGui::PopTextWrapPos();
+        if (kPhone) ImGui::PopFont();
     }
     if (!mod_ok) {
         ImGui::SetCursorPosX(px(200));
@@ -1785,10 +1857,22 @@ void options_page(State& S) {
         for (const auto& o : g_reg)
             if (here(o)) ++n, changed += (int)g_choice.count(o.name);
         if (!n || !section(h, changed)) continue;
+        if (kPhone && h == "Overlays") {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Touch controls");
+            ImGui::SameLine(px(160));
+            for (const bool to : {true, false}) {
+                if (ffcc::skin::radio(to ? "on  (default)" : "off", g_touch == to)) g_touch = to;
+                if (to) ImGui::SameLine(0, px(20));
+            }
+            ImGui::SameLine(px(160 + 190 + 12));
+            ImGui::TextColored(C_DIM, "Buttons on the screen while no controller is connected");
+            ImGui::Spacing();
+        }
         for (const auto& o : g_reg)
             if (here(o)) option_row(S, o, !ex);
     }
-    const bool folders = section("Folders", 0);
+    const bool folders = !kPhone && section("Folders", 0);
     S.open_section.clear();
     if (folders) {
     field_label("Mods folder");
@@ -1798,11 +1882,11 @@ void options_page(State& S) {
     ImGui::SameLine();
     if (ffcc::skin::button("Open##mods")) open_folder(mods_dir());
     ImGui::SetCursorPosX(px(170));
-    wrapped(C_DIM, "One sub-folder per mod, each mirroring the disc (docs: MODDING.md); left empty: %s, used when it exists.",
+    wrapped(C_DIM, "One sub-folder per mod, each mirroring the disc; left empty: %s, used when it exists.",
             native_path(user_dir() + "/mods").c_str());
     folder_line("Texture pack", user_dir() + "/textures/GCCE01", "Open##tex");
     ImGui::SetCursorPosX(px(170));
-    wrapped(C_DIM, "Put a Dolphin-format pack for GCCE01 here; texture_pack is on by default once this folder exists.");
+    wrapped(C_DIM, "One texture pack made for Dolphin goes here. More packs: a folder each beside it, chosen under Texture pack.");
     }
     ImGui::EndDisabled();
 }
@@ -1975,7 +2059,7 @@ void gba_page(State& S) {
         if (ffcc::skin::button("Reset these to defaults"))
             for (const auto* o : {maps, online, screens, stats, bonus, place, own, font, size, closed, menus}) opt_set(*o, opt_default(*o));
         ImGui::EndGroup();
-        if (hud && opt_value(*hud) != "off") wrapped(C_WARN, "The hud option (Options page) is on: the game draws its own panels instead of the GBA screens.");
+        if (hud && opt_value(*hud) != "off") wrapped(C_WARN, "The HUD option (Options page) is on: the game draws its own panels instead of the GBA screens.");
 
         const auto choice = [&](const char* label, const ffcc::options::Info* o, std::initializer_list<std::pair<const char*, const char*>> vals) {
             const std::string v = opt_value(*o);
@@ -2032,31 +2116,31 @@ void host_report(State& S, const RoomHostStatus& st) {
         mark_line(2, "Test address %s (RNET_HOST_RELAY_ENDPOINT): no router asked.", st.router_ep.c_str());
     } else {
         mark_line(0, "%s Players on your network or on a VPN with you can join; for others forward UDP %s on your router "
-                     "to this PC, or have them send you their reply code.",
-                  S.router ? "No router answered UPnP or NAT-PMP." : "You chose not to ask your router.", port.c_str());
+                     "to %s, or have them send you their reply code.",
+                  S.router ? "No router answered UPnP or NAT-PMP." : "You chose not to ask your router.", port.c_str(), kHere);
     }
     if (st.stun_state == "answered") {
-        mark_line(st.behind ? 0 : 1, "A STUN server (%s) sees this PC at %s.", st.stun_server.c_str(), st.stun_ep.c_str());
+        mark_line(st.behind ? 0 : 1, "A STUN server (%s) sees %s at %s.", st.stun_server.c_str(), kHere, st.stun_ep.c_str());
         if (ip_of(st.stun_ep) == ip_of(st.router_ep) && st.stun_ep.substr(st.stun_ep.rfind(':') + 1) != port)
             mark_line(0, "Your NAT changed the port on the way out (%s became %s): the code holds both.", port.c_str(),
                       st.stun_ep.substr(st.stun_ep.rfind(':') + 1).c_str());
     } else if (st.stun_state == "no answer") {
-        mark_line(0, "The STUN server (%s) didn't answer: this PC's public address is unknown.", st.stun_server.c_str());
+        mark_line(0, "The STUN server (%s) didn't answer: %s's public address is unknown.", st.stun_server.c_str(), kHere);
     } else if (st.stun_state == "asking") {
-        ImGui::TextUnformatted("Asking a STUN server for this PC's public address");
+        ImGui::Text("Asking a STUN server for %s's public address", kHere);
         dots();
     }
     int outside = 0;
     for (const RoomArrival& a : st.arrivals)
         if (a.kind == JA_INTERNET && a.what == "JOIN") {
-            mark_line(1, "A guest's packet arrived from %s (over the internet) after %.0f s: this PC is reachable.",
-                      joinaddr_text(a.from).c_str(), a.at_s);
+            mark_line(1, "A guest's packet arrived from %s (over the internet) after %.0f s: %s is reachable.",
+                      joinaddr_text(a.from).c_str(), a.at_s, kHere);
             ++outside;
             break;
         }
     if (!outside)
-        mark_line(2, "Nothing has arrived from the internet yet. No server here can test this PC from outside: the first "
-                     "guest's join is the test, and it shows here when it arrives.");
+        mark_line(2, "Nothing has arrived from the internet yet. No server here can test %s from outside: the first "
+                     "guest's join is the test, and it shows here when it arrives.", kHere);
     int shown = 0;
     for (const RoomArrival& a : st.arrivals) {
         if (shown++ >= 5) break;
@@ -2126,7 +2210,7 @@ void list_choice(State& S) {
     ImGui::SetNextItemWidth(px(330));
     ImGui::InputTextWithHint("##listpass", "none", S.list_pass, sizeof S.list_pass);
     ImGui::SetCursorPosX(px(170));
-    wrapped(C_DIM, "Players who join learn this PC's internet address.");
+    wrapped(C_DIM, "Players who join learn %s's internet address.", kHere);
     if (!S.post) return;
     ImGui::SetCursorPosX(px(170));
     const auto& st = S.post_st;
@@ -2160,7 +2244,7 @@ void host_page(State& S) {
                 }
             }
             ImGui::SetCursorPosX(px(170));
-            save_picker(S, "or drop a .gci or .raw file here");
+            save_picker(S, kPhone ? "a .gci or .raw file" : "or drop a .gci or .raw file here");
             save_answer(S);
         }
         list_choice(S);
@@ -2213,7 +2297,7 @@ void host_page(State& S) {
     }
     if (st.state == RoomHostStatus::OPEN || st.state == RoomHostStatus::STARTING || st.state == RoomHostStatus::STARTED) {
         if (st.code.empty()) {
-            ImGui::TextUnformatted("Measuring this PC's addresses");
+            ImGui::Text("Measuring %s's addresses", kHere);
             dots();
             return;
         }
@@ -2411,6 +2495,7 @@ void news_pump(State& S) {
         size_t at = r.status == 200 ? r.body.find("\"tag_name\":") : std::string::npos;
         if (at != std::string::npos && (at = r.body.find('"', at + 11)) != std::string::npos) v = r.body.substr(at + 1, std::min<size_t>(r.body.find('"', at + 1) - at - 1, 24));
         if (!v.empty() && v[0] == 'v') v.erase(0, 1);
+        if (r.status != 200) fprintf(stderr, "[online] the newest version isn't known: %s\n", r.status ? ("HTTP " + std::to_string(r.status)).c_str() : r.error.c_str());
         std::lock_guard lock(n->m);
         n->done = true;
         if (release_number(v)) n->version = v;
@@ -2438,7 +2523,7 @@ void news_get(State& S, ImVec2 size) {   // one button; on one line without a si
 }
 
 // the sheet's lowest line: this version on the Play page (which has the newer one under Start game), a newer one on the others
-bool has_strip(const State& S) { return S.tab == TAB_PLAY || news_shown(S); }
+bool has_strip(const State& S) { return S.tab == TAB_PLAY ? !kPhone || !S.relays.empty() : news_shown(S); }
 void strip(State& S, bool buttons) {
     if (!has_strip(S)) return;
     ImGui::SetCursorPos(ImVec2(px(S.tab == TAB_PLAY ? 2 : 8), ImGui::GetWindowHeight() - px(buttons ? 38 : 32)));
@@ -2447,7 +2532,7 @@ void strip(State& S, bool buttons) {
         news_get(S, ImVec2(0, 0));
         return;
     }
-    ImGui::TextColored(C_DIM, "Version %s", room_release().c_str());
+    if (!kPhone) ImGui::TextColored(C_DIM, "Version %s", room_release().c_str());
     if (buttons || S.relays.empty()) return;   // under the lobbies: the way to one's own
     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - px(170), ImGui::GetWindowHeight() - px(38)));
     if (ffcc::skin::button("Create a lobby", ImVec2(px(150), px(32)), true)) S.want_tab = TAB_ONLINE, S.mode = 0;
@@ -2659,8 +2744,8 @@ void join_page(State& S) {
             if (ffcc::skin::button("Copy")) SDL_SetClipboardText(st.reply_code.c_str());
             if (st.searching_s > kNoWayEnds) wrapped(C_WARN, "%s", kNoWay);
         }
-        if (!st.stun_ep.empty()) ImGui::TextColored(C_DIM, "A STUN server sees this PC at %s.", st.stun_ep.c_str());
-        if (st.punched) mark_line(1, "The host's packets reached this PC: trying the address they came from.");
+        if (!st.stun_ep.empty()) ImGui::TextColored(C_DIM, "A STUN server sees %s at %s.", kHere, st.stun_ep.c_str());
+        if (st.punched) mark_line(1, "The host's packets reached %s: trying the address they came from.", kHere);
     }
 }
 
@@ -2756,7 +2841,7 @@ bool can_cancel(const State& S) { return S.room || S.join || list_asking(S); }
 bool has_footer(const State& S) { return S.tab == TAB_PLAY ? can_cancel(S) : S.tab != TAB_ONLINE && S.tab != TAB_GBA ? true : S.tab == TAB_GBA || S.mode == 0 || can_cancel(S); }
 
 void footer(State& S) {
-    const float h = ImGui::GetWindowHeight(), bw = px(150), high = px(32);
+    const float h = ImGui::GetWindowHeight(), bw = px(150), high = px(kPhone ? 40 : 32);
     const bool buttons = has_footer(S);
     if (!S.error.empty()) {
         ImGui::SetCursorPosY(h - px(buttons ? 92 : has_strip(S) ? 76 : 42));
@@ -2784,6 +2869,82 @@ void footer(State& S) {
     if (ffcc::skin::button("Cancel", ImVec2(bw, high))) S.press = PRESS_CANCEL;
 }
 
+// ---- a phone (port/phone.h) -----------------------------------------------------------------------------
+int g_preview[3] = {};   // FFCC_LAUNCHER_PHONE: width, height, the camera's hole
+
+void phone_edges(SDL_Window* win, float wide, float* left, float* right) {
+    SDL_Rect r{};
+    if (g_preview[0]) *left = float(g_preview[2]);
+    else if (SDL_GetWindowSafeArea(win, &r)) *left = float(r.x), *right = std::max(0.f, wide - float(r.x + r.w));
+}
+
+// A finger drags the page under it, and the page runs on a little. What it pressed is let go: a drag chooses nothing.
+void finger() {
+    static ImGuiWindow* page = nullptr;
+    static bool dragging = false;
+    static float speed = 0;
+    ImGuiIO& io = ImGui::GetIO();
+    ImGuiContext& g = *ImGui::GetCurrentContext();
+    if (ImGui::IsMouseClicked(0)) {
+        for (page = g.HoveredWindow; page && page->ScrollMax.y <= 0;) page = page->Flags & ImGuiWindowFlags_ChildWindow ? page->ParentWindow : nullptr;
+        dragging = false, speed = 0;
+    }
+    if (page && !page->WasActive) page = nullptr;   // a list that closed
+    if (!page) return;
+    if (ImGui::IsMouseDown(0)) {
+        const ImVec2 d(io.MousePos.x - io.MouseClickedPos[0].x, io.MousePos.y - io.MouseClickedPos[0].y);
+        if (!dragging && fabsf(d.y) > px(8) && fabsf(d.y) > fabsf(d.x)) dragging = true, ImGui::ClearActiveID();
+        if (dragging) speed = speed * 0.6f + io.MouseDelta.y * 0.4f;
+    } else {
+        speed = dragging ? speed * powf(0.03f, io.DeltaTime) : 0;
+        if (fabsf(speed) < 0.5f) page = nullptr;
+    }
+    const float by = ImGui::IsMouseDown(0) ? dragging ? io.MouseDelta.y : 0 : speed;
+    if (page && by != 0) ImGui::SetScrollY(page, std::clamp(page->Scroll.y - by, 0.f, page->ScrollMax.y));
+}
+
+// The keyboard covers the lower half of the screen: the page moves up until its field shows
+float g_lift = 0;
+
+void keyboard(ImGuiContext* g, ImGuiViewport* v, ImGuiPlatformImeData* d) {   // in place of ImGui's own (Platform_SetImeDataFn)
+    static bool secret = false;
+    SDL_Window* win = SDL_GetWindowFromID(SDL_WindowID(intptr_t(v->PlatformHandle)));
+    const bool pass = g->InputTextState.Flags & ImGuiInputTextFlags_Password;
+    if (SDL_TextInputActive(win) && (!d->WantVisible || pass != secret)) SDL_StopTextInput(win);
+    if (!d->WantVisible) return;
+    secret = pass;
+    g_lift = std::max(0.f, d->InputPos.y + d->InputLineHeight - v->Pos.y - v->Size.y * 0.36f);
+    const SDL_PropertiesID p = SDL_CreateProperties();
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_TYPE_NUMBER, pass ? SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN : SDL_TEXTINPUT_TYPE_TEXT);   // it learns no password
+    SDL_SetNumberProperty(p, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, SDL_CAPITALIZE_NONE);
+    SDL_SetBooleanProperty(p, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, false);
+    if (!SDL_TextInputActive(win)) SDL_StartTextInputWithProperties(win, p);
+    SDL_DestroyProperties(p);
+}
+
+float lifted(SDL_Window* win) {
+    static bool was = false;
+    const bool up = SDL_ScreenKeyboardShown(win);
+    if (was && !up && ImGui::GetIO().WantTextInput) ImGui::ClearActiveID();   // closed by the player: the next tap opens it again
+    was = up;
+    return up ? g_lift : 0;
+}
+
+void lift(ImDrawData* all, float by) {
+    for (ImDrawList* l : all->CmdLists) {
+        for (ImDrawVert& v : l->VtxBuffer) v.pos.y -= by;
+        for (ImDrawCmd& c : l->CmdBuffer) c.ClipRect.y -= by, c.ClipRect.w -= by;
+    }
+}
+
+// Android's Back: out of a list, out of a room, to the first page, out of the app
+void back(State& S) {
+    if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) ImGui::ClosePopupToLevel(0, true);
+    else if (S.room || S.join || list_asking(S)) S.press = PRESS_CANCEL;
+    else if (S.tab != TAB_PLAY) S.want_tab = TAB_PLAY;
+    else S.press = PRESS_QUIT;
+}
+
 void draw(State& S) {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->Pos);
@@ -2792,11 +2953,13 @@ void draw(State& S) {
     ImGui::Begin("launcher", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PopStyleVar();
     ImVec2 a, b;
+    float left = 0, right = 0;
+    if (kPhone) phone_edges(S.win, vp->Size.x, &left, &right), ffcc::skin::safe(left, right);
     ffcc::skin::backdrop(ImGui::GetWindowDrawList(), vp->Pos, vp->Size, &a, &b);
     if (S.want_tab >= 0) S.tab = S.want_tab;
     S.want_tab = -1;
     static const char* const kNames[TAB_COUNT] = {"Play", "Online", "Options", "GBA screens", "Controls", "Achievements"};
-    S.tab = ffcc::skin::tabs(kNames, TAB_COUNT, S.tab, ImVec2(vp->Pos.x + px(12), vp->Pos.y + px(14)), vp->Size.x - px(24));
+    S.tab = ffcc::skin::tabs(kNames, TAB_COUNT, S.tab, ImVec2(vp->Pos.x + left + px(12), vp->Pos.y + ffcc::skin::tabs_at()), vp->Size.x - left - right - px(24));
     ImGui::SetCursorScreenPos(a);
     ImGui::BeginChild("sheet", ImVec2(b.x - a.x, b.y - a.y));
     ImGui::PushID(S.tab);   // each page keeps its own place
@@ -2815,7 +2978,7 @@ void draw(State& S) {
     ImGui::End();
 }
 
-constexpr float kWide = 860, kHigh = 690;
+constexpr float kWide = 860, kHigh = 690, kPhoneHigh = 432;
 
 // ---- the test script (FFCC_LAUNCHER_TEST) -------------------------------------------------------------
 struct Script {
@@ -3175,7 +3338,7 @@ int run_launcher(int argc, char** argv) {
     snprintf(S.code, sizeof S.code, "%s", ini_get("code", "").c_str());
     settings_load();
     {
-        const std::string t = ini_get("tab", "online");
+        const std::string t = ini_get("tab", kPhone ? "play" : "online");
         S.tab = t == "play" ? TAB_PLAY : t == "options" ? TAB_OPTIONS : t == "controls" ? TAB_CONTROLS : t == "achievements" ? TAB_ACHIEVEMENTS : TAB_ONLINE;
     }
     S.want_tab = S.tab;
@@ -3195,6 +3358,8 @@ int run_launcher(int argc, char** argv) {
         if (f) fclose(f);
     }
     if (sc.on) ffcc::controls_page::script_hints();
+    if (kPhone) SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    if (kPhone) SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");   // a lobby answers while its code is sent in another app
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         fprintf(stderr, "[launcher] SDL_Init: %s\n", SDL_GetError());
         return 30;
@@ -3202,13 +3367,21 @@ int run_launcher(int argc, char** argv) {
     const float ds = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     g_s = ds > 0.5f ? ds : 1.0f;
     if (const char* e = getenv("FFCC_LAUNCHER_SCALE")) g_s = (float)atof(e);
-    SDL_Window* win = SDL_CreateWindow("Final Fantasy Crystal Chronicles (ffcc-pc)", (int)px(kWide), (int)px(kHigh),
-                                       SDL_WINDOW_RESIZABLE | (sc.on ? SDL_WINDOW_HIDDEN : 0));
+    int wide = (int)px(kWide), high = (int)px(kHigh);
+    if (const char* p = getenv("FFCC_LAUNCHER_PHONE"); p && sscanf(p, "%dx%d+%d", &g_preview[0], &g_preview[1], &g_preview[2]) >= 2) wide = g_preview[0], high = g_preview[1];
+    SDL_Window* win = SDL_CreateWindow("Final Fantasy Crystal Chronicles (ffcc-pc)", wide, high,
+                                       SDL_WINDOW_RESIZABLE | (kPhone && !g_preview[0] ? SDL_WINDOW_FULLSCREEN : sc.on ? SDL_WINDOW_HIDDEN : 0));
     if (!win) {
         fprintf(stderr, "[launcher] SDL_CreateWindow: %s\n", SDL_GetError());
         return 30;
     }
     S.win = win;
+    if (kPhone) {   // as large as a low screen allows; on a tablet no larger than its letters ask for
+        SDL_GetWindowSizeInPixels(win, &wide, &high);
+        g_s = float(std::min(wide, high)) / kPhoneHigh;
+        if (!g_preview[0]) g_s = std::min(g_s, ds * 1.15f);
+        ffcc::skin::phone();
+    }
     SDL_Renderer* ren = SDL_CreateRenderer(win, nullptr);
     if (ren) SDL_SetRenderVSync(ren, 1);
     S.ren = ren;
@@ -3226,7 +3399,7 @@ int run_launcher(int argc, char** argv) {
         const UINT n = GetWindowsDirectoryA(dir, MAX_PATH);
         const std::string font = n ? std::string(dir) + "\\Fonts\\segoeui.ttf" : "";
 #else
-        const std::string font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+        const std::string font = kPhone ? "/system/fonts/Roboto-Regular.ttf" : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 #endif
         FILE* ff = font.empty() ? nullptr : fopen(font.c_str(), "rb");
         if (ff) {
@@ -3262,15 +3435,26 @@ int run_launcher(int argc, char** argv) {
     bool kept = false;   // the front door knows that this window has opened
     RoomHostStatus last_hs{};
     RoomJoinStatus last_js{};
-    bool had_host = false, had_join = false;
+    bool had_host = false, had_join = false, lobby = false;
+    if (kPhone) ImGui::GetPlatformIO().Platform_SetImeDataFn = &keyboard;
     while (S.result.empty()) {
+        const float up = kPhone ? lifted(win) : 0;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (ffcc::controls_page::on_event(e)) continue;   // the press a Controls button waits for
+            if (kPhone && e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK) {
+                back(S);
+                continue;
+            }
+            if (e.type == SDL_EVENT_MOUSE_MOTION) e.motion.y += up;
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) e.button.y += up;
+            if (kPhone && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) io.AddMousePosEvent(e.button.x, e.button.y);   // SDL sends no motion for a second tap at the same place
             ImGui_ImplSDL3_ProcessEvent(&e);
+            if (kPhone && e.type == SDL_EVENT_MOUSE_BUTTON_UP) io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);   // a finger that left points at nothing
             // a save dropped on the window, as if picked
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && !S.room && !S.join && S.imp.state != "ask" && (S.tab == TAB_PLAY || S.tab == TAB_ONLINE))
                 save_import(S.imp, e.drop.data);
+            if (kPhone && e.type == SDL_EVENT_RENDER_DEVICE_RESET) S.result = "again";   // Android took the pictures: a new window has them
             if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) S.press = PRESS_QUIT;
         }
         if (sc.on) script_step(sc, S, ren);
@@ -3338,15 +3522,22 @@ int run_launcher(int argc, char** argv) {
             break;
         }
         S.press = PRESS_NONE;
+        if (kPhone && lobby != (S.room || S.join)) lobby = !lobby, SDL_SendAndroidMessage(MSG_LOBBY, lobby);
+        if (kPhone && (SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED)) {   // another app is in front: nothing to draw on
+            SDL_Delay(16);
+            continue;
+        }
         if (ren) ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         if (!ren) io.DisplaySize = ImVec2(px(kWide), px(kHigh));
         ImGui::NewFrame();
+        if (kPhone) finger();
         draw(S);
         ImGui::Render();
         if (ren) {
             SDL_SetRenderDrawColor(ren, 74, 98, 86, 255);
             SDL_RenderClear(ren);
+            if (up > 0) lift(ImGui::GetDrawData(), up);
             ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), ren);
             SDL_RenderPresent(ren);
         } else {

@@ -44,6 +44,8 @@ int local_seat() {
 }
 }  // namespace
 
+extern "C" void port_mes_windows_changed(void) { g_local = -2; }   // the option, during the game
+
 extern "C" int port_mes_window_view(int seat) {
     const int local = local_seat();
     if (local < 0 || seat < 0) return 0;

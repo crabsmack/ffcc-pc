@@ -209,6 +209,11 @@ void flare_configure() {
     ffcc::status::set("lens_flare", st.c_str());
 }
 
+void flare_reread() {
+    g_on = ffcc::options::get("lens_flare") == "occluded";
+    ffcc::status::set("lens_flare", g_on ? "occluded" : "off");
+}
+
 void flare_status() {
     static long long s_last = -1;
     const long long draws = static_cast<long long>(GXAuroraDepthProbeDraws());

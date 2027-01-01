@@ -1,13 +1,13 @@
 # ffcc-pc
 
-**Final Fantasy Crystal Chronicles** (GameCube, 2004) as a native PC game. Play alone, with friends on one PC, or online,
+**Final Fantasy Crystal Chronicles** (GameCube, 2004) as a native game for Windows, Linux and Android. Play alone, with friends on one PC, or online,
 with no Game Boy Advances or link cables: each player's map and menus are drawn in the game's window.
 
 **Thank you to [FFCC-Decomp](https://github.com/zcanann/FFCC-Decomp).** This port is built on the decompilation of the game by
 [zcanann](https://github.com/zcanann) and its contributors, who turned the original back into readable source code. Without
 their hard work, none of this would be possible.
 
-**[Download the latest release](https://github.com/crabsmack/ffcc-pc/releases)** for Windows or Linux.
+**[Download the latest release](https://github.com/crabsmack/ffcc-pc/releases)** for Windows, Linux or Android.
 
 **You need your own copy of the game.** The port runs only from a dump of the USA disc (`GCCE01`, 1,459,978,240 bytes,
 SHA-1 `3aced85176e0d3299fc86e06fece2fc25996e914`) and refuses any other image. Neither the downloads nor this repository
@@ -37,7 +37,9 @@ hold the disc's files.
 
 One player hosts on the launcher's Online page; the others join from the list of lobbies or with the host's code. Everyone
 needs their own disc image, and brings a character of their own or plays one from the host's save. The launcher asks the
-host's router to open the port. If the router doesn't, forward UDP port 7000 to the host's PC, or have everyone join one VPN.
+host's router to open the port. If the router doesn't, the two PCs still
+try to reach each other directly (STUN and hole punching), which works with many home routers. If that fails too, forward UDP port
+7000 to the host's PC, or have everyone join one VPN.
 
 Different releases can play together unless a release says otherwise, and the launcher tells you when they can't.
 
@@ -55,6 +57,18 @@ from Dolphin.
 
 You need a GPU with Direct3D 12 or Vulkan (on Linux, Vulkan), a CPU with FMA3 (Intel Haswell, AMD Piledriver or later),
 and Windows 10 or 11 (x64) or a 64-bit Linux with glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer).
+
+### On Android
+
+You need Android 10 or later on a 64-bit ARM phone or tablet with Vulkan.
+
+1. Copy your disc image to the phone. Here a compressed one (`.rvz`, `.gcz`, `.wia`, `.ciso`) works too, if the disc in it is an exact copy.
+2. Open `ffcc-pc-android.apk` from the [releases page](https://github.com/crabsmack/ffcc-pc/releases). Android asks once whether your
+   browser may install apps.
+3. Start the app and choose the disc image. It is checked once.
+
+Play with the buttons on the screen, or with a controller, which hides them. The launcher is the same as on a PC: single player, several
+players with controllers, online games with Windows, Linux and Android, and achievements. Texture packs, mods and photo mode are only on Windows and Linux.
 
 [docs/PLAY.md](docs/PLAY.md) covers the options, the GBA keys, online play, texture packs, your saves, and how to report
 a problem.
@@ -76,7 +90,7 @@ controller. These are the defaults:
 | LB / RB, or LT / RT | Q / E | L / R | L / R |
 | Start | Enter | START | Start |
 
-Back, or M, shows and hides the map; F8 is photo mode, F12 takes a screenshot, F11 switches full screen.
+Back, or M, shows and hides the map; Esc opens the options; F8 is photo mode, F12 takes a screenshot, F11 switches full screen.
 The launcher's Controls page changes the buttons and keys.
 
 ## ⚠️ Experimental features
@@ -125,6 +139,16 @@ python -I tools/port/play.py --option widescreen=16:9 --option frame_rate=60
 
 The Linux version is built from Windows, in WSL: `python -I tools/linux/env.py` sets up a distribution of its own once, then
 `python -I tools/linux/build.py` builds it.
+
+The Android app is built on Windows too. Besides the above it needs the Android SDK with NDK 28.2.13676358 (`ANDROID_HOME`), a JDK 17 or
+later (`ANDROID_JDK`), Gradle, and Rust 1.99.1 with the target `aarch64-linux-android`. The first time:
+
+```sh
+python -I tools/android/build.py --app --fetch --online
+```
+
+It puts a test app, signed with your debug key, at `artifacts/android/port/<name>/app/ffcc-dev.apk`. That file holds bytes of your disc: keep it to
+yourself.
 
 ## How it is put together
 

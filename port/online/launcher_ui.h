@@ -77,6 +77,7 @@
 // "news": {"on", "latest", "shown"}, "update": {"state" (""|working|ready|failed|cancelled), "percent", "version", "why", "detail",
 // "page" (the download page opened instead)}, "release" (this version),
 // "gba_preview": {"real" (the GBA page last showed the game's own picture, not its drawing), "why" (not: what was wrong), "rect": [x, y, w, h]}.
+// FFCC_LAUNCHER_PHONE: the phone's layout on a PC (port/phone.h).
 // FFCC_LAUNCHER_PLANT=import_flip (one byte of an imported save changed) and import_nobackup (a replaced save not
 // kept): the planted controls of tools/p8/launcher_tests.py's saves part.
 #pragma once

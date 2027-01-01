@@ -19,6 +19,7 @@
 
 #include "../options.h"
 #include "../runtime/gba_pads.h"
+#include "../runtime/pad_defaults.h"
 #include "../status.h"
 #include "buttonart.h"
 
@@ -36,11 +37,8 @@ using buttonart::Shape;
 enum class Kind { Auto, GameCube, Xbox, PlayStation, Switch, Keyboard };
 
 Kind option() {
-    static const Kind k = [] {
-        const std::string& v = ffcc::options::get("button_prompts");
-        return v == "xbox" ? Kind::Xbox : v == "playstation" ? Kind::PlayStation : v == "switch" ? Kind::Switch : v == "keyboard" ? Kind::Keyboard : v == "auto" ? Kind::Auto : Kind::GameCube;
-    }();
-    return k;
+    const std::string& v = ffcc::options::get("button_prompts");   // the menu during the game changes it
+    return v == "xbox" ? Kind::Xbox : v == "playstation" ? Kind::PlayStation : v == "switch" ? Kind::Switch : v == "keyboard" ? Kind::Keyboard : v == "auto" ? Kind::Auto : Kind::GameCube;
 }
 
 bool online() {
@@ -264,6 +262,7 @@ std::optional<Art> key_art(const std::vector<Binding>& all, int button) {
 }
 
 std::optional<Art> art_of(int button, int port) {
+    if (ffcc::pads::touch(uint32_t(port))) return std::nullopt;   // the screen's buttons have the GameCube's names: the game's own pictures
     const Kind wanted = option();
     SDL_Gamepad* gp = pad_of(port);
     const auto set = aurora::pad::binding_set(uint32_t(port));
@@ -340,7 +339,7 @@ std::optional<Art> shown(int button, int player) {
 }  // namespace
 
 void init() {
-    if (option() == Kind::Auto) SDL_AddEventWatch(seen, nullptr);
+    SDL_AddEventWatch(seen, nullptr);
 }
 
 const char* name(int button, int player) {

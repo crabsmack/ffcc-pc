@@ -250,7 +250,9 @@ const char* kSkip = "obj:port__sdk__fiber.cpp,obj:port__sdk__irq.cpp,obj:port__s
                     "obj:port__achievements__,"
                     // the launcher's own (its process never plays) and the lobby's listing of a game being played, whose
                     // strings and connections a rewind would put back raw
-                    "obj:port__online__";
+                    "obj:port__online__,"
+                    // Android's clocks, screen and touch buttons (the pads' samples are what a rollback keeps)
+                    "obj:port__compat__linux__android_app.cpp";
 
 // ---- the small sections ----------------------------------------------------------------------------
 struct FiberSave {
@@ -411,9 +413,17 @@ int part_id(const std::string& n) {
 // A tracked page is read-only from its save on; its first write faults, marks the unit and makes the
 // page writable again. On Linux the protection is mprotect itself (the Win32 subset's VirtualProtect
 // reads /proc/self/maps for the old protection: too slow, and not for a signal handler)
+#if defined(__ANDROID__)
+// FFCC_RB_MEM1_FAULTS=0: MEM1 and ARAM compared with the last save instead of protected (slow). For the emulator only, whose
+// arm64 translation doesn't always deliver a write fault to the handler
+bool g_no_faults = false;
+#else
+constexpr bool g_no_faults = false;
+#endif
 void page_protect(void* p, size_t n, bool ro) {
+    if (g_no_faults) return;
 #if defined(__linux__)
-    mprotect(p, n, ro ? PROT_READ : PROT_READ | PROT_WRITE);
+    mprotect(p, n, ro ? PROT_READ : PROT_READ | PROT_WRITE);   // (takes a tagged address)
 #else
     DWORD old;
     VirtualProtect(p, n, ro ? PAGE_READONLY : PAGE_READWRITE, &old);
@@ -425,6 +435,14 @@ Region* g_fault_regions[2] = {};   // the regions tracked by faults (ARAM; MEM1 
 // each first write to ADDR's page after a save is logged (the writer's PC, image-relative, and the address)
 // in the digest log (FFCC_RB_DIGEST_LOG, "# watch" lines)
 uintptr_t g_watch_page = 0;
+// arm64 Android tags heap pointers in their top byte, and a fault's address comes without it: ARAM (malloc'd) is compared
+// untagged. Without this no ARAM fault found its region (measured on a Pixel 11 Pro, 2026-12-30: a crash at the first one;
+// the emulator has no tags)
+#if defined(__ANDROID__) && defined(__aarch64__)
+constexpr uintptr_t kAddrBits = (uintptr_t(1) << 56) - 1;
+#else
+constexpr uintptr_t kAddrBits = ~uintptr_t(0);
+#endif
 struct WatchHit {
     uintptr_t pc, addr;
 };
@@ -436,7 +454,7 @@ LONG WINAPI write_fault(EXCEPTION_POINTERS* e) {
     const auto a = uintptr_t(e->ExceptionRecord->ExceptionInformation[1]);
     for (Region* r : g_fault_regions) {
         if (!r) continue;
-        const auto lo = uintptr_t(r->base);
+        const auto lo = uintptr_t(r->base) & kAddrBits;
         if (a < lo || a >= lo + r->size) continue;
         // units sit on absolute page boundaries (unit 0: the partial head), so a page's unit is its index
         // counted from the page holding the region's start
@@ -798,7 +816,7 @@ void find_dirty(Region& r, bool reset) {
     }
     for (size_t u = 0; u < r.units.size(); ++u) {
         const Unit& x = r.units[u];
-        const bool fault_tracked = r.track == Track::Fault && !(uintptr_t(x.p) & (kPage - 1)) && x.n == kPage;
+        const bool fault_tracked = !g_no_faults && r.track == Track::Fault && !(uintptr_t(x.p) & (kPage - 1)) && x.n == kPage;
         if (fault_tracked ? r.dirty_mark[u] != 0 : std::memcmp(x.p, r.shadow.data() + x.off, x.n) != 0)
             r.dirty.push_back(uint32_t(u));
     }
@@ -1047,7 +1065,7 @@ void mark_clean() {
     g_clean_faults = s_fault_pages;
 }
 bool is_clean() {
-    if (!g_clean || g_clean_fields != port_vi_fields() || g_clean_faults != s_fault_pages) return false;
+    if (g_no_faults || !g_clean || g_clean_fields != port_vi_fields() || g_clean_faults != s_fault_pages) return false;
     if (!g_regions.empty() && g_regions[0].track == Track::Fault) return true;   // MEM1 by faults: the count above
     void* addr[1];
     ULONG_PTR count = 1;
@@ -1740,6 +1758,9 @@ bool build() {
     const char* mf = env("FFCC_RB_MEM1_FAULTS");
 #if defined(__linux__)
     const bool faults = true;
+#if defined(__ANDROID__)
+    g_no_faults = mf && !std::strcmp(mf, "0");
+#endif
 #else
     const bool faults = mf && std::strcmp(mf, "0");
 #endif

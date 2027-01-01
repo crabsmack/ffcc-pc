@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "../gba/audio.h"
+#include "../debug/played_log.h"
 #include "../options.h"
 #include "../p5/audio_listener.h"
 #include "../sdk/port_sdk.h"
@@ -85,7 +86,7 @@ uint64_t s_ao_dump_frames = 0;
 uint64_t s_dump_max_frames = (256ull << 20) / 4;
 uint64_t s_ao_dump_capped = 0;
 bool s_env_read = false;
-bool s_out_wanted = false;
+bool s_ao_wanted = false;
 // FFCC_AUDIO_MIX_DUMP: what goes to the device, the GBAs mixed in (port/gba/audio.h), same
 // layout as the dump; written whether or not a device is open, so the mix is testable headless
 std::FILE* s_mix_dump = nullptr;
@@ -121,13 +122,41 @@ bool s_ao_filling = true;       // nothing plays until the cushion is there
 size_t s_ao_calm = 0;           // frames played since the ring last ran dry
 double s_ao_level = 0;          // the ring's fill, smoothed
 std::atomic<bool> s_ao_mute_req{false};   // (port_audio_set_muted)
+std::atomic<bool> s_ao_held{false};       // port_audio_set_held
+std::atomic<bool> s_ao_blip_req{false};   // port_audio_volume_sound
+std::atomic<uint64_t> s_ao_blips{0};
+int s_ao_blip = 0;                        // frames of it still to play (the SDL thread's)
 int64_t s_ao_hi = 0;   // the last block that went out: a replay's blocks up to it are not sent again
 std::mutex s_ao_ring_mx;
 std::vector<s16> s_ring;          // L, R frames
 size_t s_ao_ring_r = 0, s_ao_ring_n = 0;
 constexpr size_t kRingFrames = 8192;   // 256 ms
-SDL_AudioStream* s_stream = nullptr;
+SDL_AudioStream* s_ao_stream = nullptr;
 std::vector<s16> s_pull;
+std::atomic<uint64_t> s_ao_pulls{0};
+uint64_t s_ao_pull_at = 0;             // the SDL thread's: when it last took sound
+constexpr uint64_t kMs = 1'000'000ull;   // wall: a unit, not a bound
+constexpr uint64_t kOldSound = 250 * kMs;   // the device was away this long: what waits for it is past, and it starts at the present
+
+bool out_muted() { return s_ao_mute_req.load(std::memory_order_relaxed) || s_ao_held.load(std::memory_order_relaxed); }
+
+// The volume's own sound: a soft note of 90 ms over whatever plays (nothing, while the game stands still). One asked for
+// meanwhile follows it, so holding or dragging the volume gives a row of them and the last is at the level it was left at.
+constexpr int kBlipFrames = kRate * 90 / 1000;
+void add_blip(s16* lr, size_t frames) {
+    for (size_t i = 0; i < frames; ++i) {
+        if (s_ao_blip == 0) {
+            if (!s_ao_blip_req.exchange(false, std::memory_order_relaxed)) return;
+            s_ao_blip = kBlipFrames;
+            s_ao_blips.fetch_add(1, std::memory_order_relaxed);
+        }
+        const int n = kBlipFrames - s_ao_blip--;
+        const double t = double(n) / kRate, tau = 6.283185307179586 * t;
+        const double env = std::min(1.0, n / (kRate * 0.003)) * std::exp(-t * 38.0) * std::min(1.0, s_ao_blip / (kRate * 0.005));
+        const int v = int(9000.0 * env * (std::sin(tau * 784.0) + 0.25 * std::sin(tau * 1568.0)));
+        for (int c = 0; c < 2; ++c) lr[2 * i + c] = s16(std::clamp(int(lr[2 * i + c]) + v, -32768, 32767));
+    }
+}
 
 void SDLCALL pull(void*, SDL_AudioStream* stream, int additional, int) {
     if (additional <= 0) return;
@@ -135,8 +164,12 @@ void SDLCALL pull(void*, SDL_AudioStream* stream, int additional, int) {
     s_pull.assign(want * 2, 0);
     size_t got = 0;
     double ratio = 1.0;
+    const uint64_t at = SDL_GetTicksNS(), away = at - s_ao_pull_at;
+    s_ao_pull_at = at;
+    s_ao_pulls.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(s_ao_ring_mx);
+        if (away > kOldSound) s_ao_ring_n = 0, s_ao_filling = true;
         const size_t cushion = std::max(s_ao_cushion, want + kCushionStep);   // a device that takes more at a time
         bool fade_in = false;
         if (s_ao_filling && s_ao_ring_n >= cushion) {
@@ -164,7 +197,7 @@ void SDLCALL pull(void*, SDL_AudioStream* stream, int additional, int) {
                 }
             s_ao_filling = true;
             s_ao_calm = 0;
-            if (!s_ao_mute_req.load(std::memory_order_relaxed)) {
+            if (!out_muted()) {
                 ++s_ao_dry;
                 s_ao_cushion = std::min(s_ao_cushion + kCushionStep, kCushionMax);
             }
@@ -178,6 +211,7 @@ void SDLCALL pull(void*, SDL_AudioStream* stream, int additional, int) {
             ratio = 1.0 + std::clamp((s_ao_level - double(cushion)) / double(cushion) * 0.01, -0.005, 0.005);
         }
     }
+    add_blip(s_pull.data(), want);
     SDL_SetAudioStreamFrequencyRatio(stream, float(ratio));
     SDL_PutAudioStreamData(stream, s_pull.data(), int(want * 4));
 }
@@ -197,16 +231,16 @@ void ring_push(const s16* lr, size_t frames) {
     }
 }
 
-void open_output() {
-    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+bool open_output() {
+    if (!SDL_WasInit(SDL_INIT_AUDIO) && !SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         ffcc::status::set("audio_out_error", SDL_GetError());
-        return;
+        return false;
     }
     SDL_AudioSpec spec{SDL_AUDIO_S16LE, 2, kRate};
-    s_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, pull, nullptr);
-    if (!s_stream) {
+    s_ao_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, pull, nullptr);
+    if (!s_ao_stream) {
         ffcc::status::set("audio_out_error", SDL_GetError());
-        return;
+        return false;
     }
     // A check's run plays silence, so test windows are never heard
     // on the machine they run on: the device, its stream and the ring run as in
@@ -215,15 +249,89 @@ void open_output() {
     // FFCC_TEST_AUDIO=on keeps a check audible (to listen to one).
     const char* ta = std::getenv("FFCC_TEST_AUDIO");
     if (ffcc::testwin::on() && !(ta && !std::strcmp(ta, "on"))) {
-        SDL_SetAudioStreamGain(s_stream, 0.0f);
+        SDL_SetAudioStreamGain(s_ao_stream, 0.0f);
         ffcc::status::set("audio_out_gain", "0 (a check's run: FFCC_TEST_WINDOW)");
-    } else if (const int v = std::atoi(ffcc::options::get("volume").c_str()); v < 100) {
-        // the volume option: only what the device plays, squared so that 50 sounds about half as loud
-        SDL_SetAudioStreamGain(s_stream, float(v * v) / 10000.0f);
-        ffcc::status::set("audio_out_gain", std::to_string(v * v / 10000.0).c_str());
+    } else {
+        port_audio_volume_changed();
     }
-    s_ring.assign(kRingFrames * 2, 0);
-    SDL_ResumeAudioStreamDevice(s_stream);
+    {
+        std::lock_guard<std::mutex> lk(s_ao_ring_mx);
+        s_ring.assign(kRingFrames * 2, 0);
+        s_ao_ring_r = s_ao_ring_n = 0;
+        s_ao_filling = true;
+    }
+    if (SDL_ResumeAudioStreamDevice(s_ao_stream)) return true;
+    ffcc::status::set("audio_out_error", SDL_GetError());
+    return false;
+}
+
+// The device can go away for good while the game runs, and nothing tells: Android closes the stream of an app it froze, and
+// SDL only starts the old one again and leaves its failure at that (measured on a phone, 2026-12-31: 518 s behind, then
+// silence). So the sound is opened anew when nobody has taken any for a second of the game running, on Android when SDL has
+// no output left (its list is made only as the sound starts), and, where none was there, once there is one.
+struct Watch {
+    uint64_t pulls = 0, at = 0, still = 0, since = 0, next = 0, wait = 0;   // still: how long nobody took any, away time left out
+    bool lost = false, planted = false;
+    std::string said;                                                       // the last failure logged
+} s_ao_watch;
+constexpr uint64_t kDeaf = 1000 * kMs, kTry = 2000 * kMs, kTryMost = 30000 * kMs;
+
+bool outputs_there() {
+    int n = 0;
+    SDL_free(SDL_GetAudioPlaybackDevices(&n));
+    return n > 0;
+}
+
+void watch() {
+    Watch& w = s_ao_watch;
+    const uint64_t now = SDL_GetTicksNS();
+    static const int plant = [] {   // the check's fault (tools/android/emurun.py): N seconds in, the device stops for good; -N: and stays so
+        const char* p = std::getenv("FFCC_AUDIO_PLANT");
+        return p ? std::atoi(p) : 0;
+    }();
+    if (plant && !w.planted && s_ao_stream && now >= uint64_t(std::abs(plant)) * 1000 * kMs) {
+        w.planted = true;
+        SDL_PauseAudioStreamDevice(s_ao_stream);
+    }
+    if (w.planted && plant < 0) return;
+    w.still += std::min(now - w.at, 50 * kMs);   // the time away, asleep or in a debugger doesn't count
+    w.at = now;
+    const uint64_t pulls = s_ao_pulls.load(std::memory_order_relaxed);
+    if (pulls != w.pulls) w.pulls = pulls, w.still = 0;
+    if (now < w.next) return;
+#if defined(__ANDROID__)
+    constexpr bool kListStays = true;
+#else
+    constexpr bool kListStays = false;
+#endif
+    if (!w.lost) {
+        w.next = now + 250 * kMs;
+        const bool none = kListStays && s_ao_stream && !outputs_there();
+        if (s_ao_stream && w.still < kDeaf && !none) return;
+        w.lost = true;
+        w.since = now;
+        w.wait = kTry;
+        w.said.clear();
+        if (s_ao_stream) ffcc::played::event("the sound device is lost: %s", none ? "SDL has no output left" : "it takes no sound"), ffcc::status::count("audio_device", "lost");
+    }
+    const bool had = s_ao_stream != nullptr;
+    if (had) SDL_DestroyAudioStream(s_ao_stream), s_ao_stream = nullptr;
+    if (had || kListStays) SDL_QuitSubSystem(SDL_INIT_AUDIO);   // a new list of outputs
+    else if (SDL_WasInit(SDL_INIT_AUDIO) && !outputs_there()) return void(w.next = now + kTry);
+    if (open_output()) {
+        ffcc::played::event("the sound device is open again after %.1f s", double(SDL_GetTicksNS() - w.since) / 1e9);
+        ffcc::status::count("audio_device", "opened_again");
+        w.lost = false, w.still = 0;
+        return;
+    }
+    if (const char* why = SDL_GetError(); w.said != why) {
+        w.said = why;
+        ffcc::played::event("the sound device did not open: %s", why);
+    }
+    ffcc::status::count("audio_device", "not_opened");
+    if (s_ao_stream) SDL_DestroyAudioStream(s_ao_stream), s_ao_stream = nullptr;
+    w.next = SDL_GetTicksNS() + w.wait;
+    w.wait = std::min(w.wait * 2, kTryMost);
 }
 
 void read_env() {
@@ -239,14 +347,14 @@ void read_env() {
     if (const char* ph = std::getenv("FFCC_AI_PHASE"); ph && *ph) s_phase = std::atoi(ph);
     const char* out = std::getenv("FFCC_AUDIO_OUT");
     const char* headless = std::getenv("FFCC_HEADLESS");
-    s_out_wanted = out ? std::strcmp(out, "0") != 0 : !(headless && !std::strcmp(headless, "1"));
-    if (s_out_wanted) open_output();
+    s_ao_wanted = out ? std::strcmp(out, "0") != 0 : !(headless && !std::strcmp(headless, "1"));
+    if (s_ao_wanted) open_output();
     if (const char* p = std::getenv("FFCC_AUDIO_MIX_DUMP"); p && *p) {
         s_mix_dump = std::fopen(p, "wb+");
         if (s_mix_dump) wav_header(s_mix_dump, 0);
         else ffcc::status::set("audio_mix_dump_error", p);
     }
-    if (s_stream || s_mix_dump) ffcc::gba::audio::enable_mix();
+    if (s_ao_wanted || s_mix_dump) ffcc::gba::audio::enable_mix();
 }
 
 // ---- the fast-forward key's mute (audio.h port_audio_set_muted) -------------------------
@@ -272,7 +380,7 @@ void ring_cut() {
 }
 
 void mute_check() {
-    const bool want = s_ao_mute_req.load(std::memory_order_relaxed);
+    const bool want = out_muted();
     if (want == s_ao_muted) return;
     s_ao_muted = want;
     char s[32];
@@ -280,7 +388,7 @@ void mute_check() {
     s_ao_ff_spans += s;
     if (want) {
         ++s_ao_ff_mutes;
-        if (s_stream) ring_cut();
+        if (s_ao_stream) ring_cut();
     }
 }
 
@@ -290,7 +398,7 @@ void to_output(const s16* lr, bool live) {
     mute_check();
     s_ao_frames += kBlockFrames;
     if (s_ao_muted) ++s_ao_ff_muted_blocks;
-    if (!s_stream && !s_mix_dump) return;
+    if (!s_ao_wanted && !s_mix_dump) return;
     s16 out[kBlockFrames * 2];
     std::memcpy(out, lr, sizeof out);
     ffcc::gba::audio::mix(out, kBlockFrames);
@@ -301,7 +409,7 @@ void to_output(const s16* lr, bool live) {
             out[2 * i + 1] = s16(int(out[2 * i + 1]) * s_ao_gain / kRampFrames);
         }
     }
-    if (s_stream && live && !s_ao_muted) ring_push(out, kBlockFrames);
+    if (s_ao_stream && live && !s_ao_muted) ring_push(out, kBlockFrames);
     if (s_mix_dump && s_ao_mix_frames + kBlockFrames <= s_dump_max_frames) {
         std::fwrite(out, sizeof out, 1, s_mix_dump);
         s_ao_mix_frames += kBlockFrames;
@@ -519,11 +627,29 @@ void port_audio_reboot(void) {
     s_init = false;
 }
 
+void port_audio_volume_changed(void) {
+    if (!s_ao_stream || ffcc::testwin::on()) return;   // a check's run stays silent, whatever its volume
+    // only what the device plays, squared so that 50 sounds about half as loud
+    const int v = std::atoi(ffcc::options::get("volume").c_str());
+    SDL_SetAudioStreamGain(s_ao_stream, float(v * v) / 10000.0f);
+    if (v < 100) ffcc::status::set("audio_out_gain", std::to_string(v * v / 10000.0).c_str());
+}
+
+void port_audio_watch(void) {
+    if (s_ao_wanted && s_env_read) watch();
+}
+
 void port_audio_set_muted(int on) { s_ao_mute_req.store(on != 0, std::memory_order_relaxed); }
+
+void port_audio_set_held(int on) { s_ao_held.store(on != 0, std::memory_order_relaxed); }
+
+void port_audio_volume_sound(void) {
+    if (s_ao_stream) s_ao_blip_req.store(true, std::memory_order_relaxed);
+}
 
 port_audio_out_stats port_audio_out_stats_get(void) {
     std::lock_guard<std::mutex> lk(s_ao_ring_mx);
-    return {s_stream ? 1 : 0, s_ao_dry, s_ao_dropped};
+    return {s_ao_stream ? 1 : 0, s_ao_dry, s_ao_dropped};
 }
 
 void port_audio_finish(void) {
@@ -558,7 +684,7 @@ void port_audio_finish(void) {
     ffcc::status::set("audio_compressor_frames", (long long)d.compressor_frames);
     ffcc::status::set("audio_clipped_samples", (long long)d.clipped_samples);
     ffcc::status::set("audio_addr_over_4g", (long long)s_n.addr_over_4g);
-    ffcc::status::set("audio_out", (long long)(s_stream ? 1 : 0));
+    ffcc::status::set("audio_out", (long long)(s_ao_stream ? 1 : 0));
     if (s_ao_ff_mutes) {   // (port_audio_set_muted)
         ffcc::status::set("audio_ff_mutes", (long long)s_ao_ff_mutes);
         ffcc::status::set("audio_ff_muted_blocks", (long long)s_ao_ff_muted_blocks);
@@ -570,6 +696,7 @@ void port_audio_finish(void) {
         ffcc::status::set("audio_ring_underrun_frames", (long long)s_ao_underrun);
         ffcc::status::set("audio_ring_dropped_frames", (long long)s_ao_dropped);
         ffcc::status::set("audio_ring_dry", (long long)s_ao_dry);
+        if (const uint64_t n = s_ao_blips.load(std::memory_order_relaxed)) ffcc::status::set("audio_volume_sounds", (long long)n);
         ffcc::status::set("audio_ring_cushion_ms", (long long)(s_ao_cushion * 1000 / kRate));
     }
 }

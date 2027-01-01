@@ -18,6 +18,14 @@ void open(SDL_Renderer* ren, const char* disc, float scale);
 bool art();       // the disc's pictures are there
 void close();     // before the renderer goes
 void theme();     // ImGui's colours
+// a phone's layout: a lower frame, rows a finger hits; then every frame what the camera's hole takes at each side
+void phone();
+void safe(float left, float right);
+float tabs_at();   // the tabs' distance from the top
+// The options menu in the game (port/p5/options_menu.h): only panel() and groove(), inside a frame of Aurora's ImGui.
+void open_in_game(const char* disc, float scale);
+void panel(ImDrawList* dl, ImVec2 a, ImVec2 b);   // the framed sheet alone
+void groove(ImDrawList* dl, ImVec2 a, ImVec2 b, float at, bool hot);   // the slider's look; at 0-1
 
 // the whole window: the background and the framed sheet; inner: where a page goes
 void backdrop(ImDrawList* dl, ImVec2 at, ImVec2 size, ImVec2* inner_min, ImVec2* inner_max);

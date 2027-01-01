@@ -26,6 +26,8 @@
 #include "post.h"
 #include "screenshot.h"
 
+extern "C" int port_closing(void);   // port/main.cpp
+
 namespace ffcc::photo {
 namespace {
 
@@ -657,6 +659,7 @@ bool begin_session(long long row) {
 }
 
 bool tick() {
+    if (port_closing() && !g_exiting) leave();   // the window was closed during a save: the game goes on until it is written
     const uint64_t now = SDL_GetTicksNS();
     const float dt = g_headless ? 1.0f / 60.0f : std::clamp(float(now - g_lastNs) * 1e-9f, 0.0f, 0.1f);
     g_lastNs = now;

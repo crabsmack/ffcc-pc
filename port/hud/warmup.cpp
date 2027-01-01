@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "../options.h"
+#include "../phone.h"
 #include "../status.h"
 
 namespace ffcc::hud::warmup {
@@ -58,14 +59,18 @@ void init_imgui(const AuroraWindowSize* size) {
     io.LogFilename = nullptr;
     // the default font first, so it stays every other overlay's (Fonts[0], ImGui::GetFont())
     if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
+#if defined(__ANDROID__)
+    const std::string path = "/system/fonts/Roboto-Regular.ttf";
+#else
     char dir[MAX_PATH] = {};
     const UINT n = GetWindowsDirectoryA(dir, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return;
     const std::string path = std::string(dir) + "\\Fonts\\segoeui.ttf";
+#endif
     const DWORD at = GetFileAttributesA(path.c_str());
     if (at == INVALID_FILE_ATTRIBUTES || (at & FILE_ATTRIBUTE_DIRECTORY)) return;
     const float h = size && size->native_fb_height ? float(size->native_fb_height) : 720.0f;
-    g_font_px = std::clamp(std::round(30.0f * h / 1080.0f), 16.0f, 96.0f);
+    g_font_px = std::clamp(std::round(30.0f * h / 1080.0f * ffcc::phone::kLarger), 16.0f, 96.0f);
     ImFontConfig cfg;
     cfg.OversampleH = 2;
     g_font = io.Fonts->AddFontFromFileTTF(path.c_str(), g_font_px, &cfg);
@@ -135,7 +140,7 @@ void compose() {
     const AuroraWindowSize ws = aurora_get_window_size();
     const float W = float(ws.native_fb_width), H = float(ws.native_fb_height);
     if (W <= 0 || H <= 0) return;
-    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f));
+    const float s = std::max(0.5f, std::min(H / 1080.0f, W / 1920.0f * 1.25f)) * ffcc::phone::kLarger;
     ImFont* font = g_font ? g_font : ImGui::GetFont();
     if (!font) return;
     const float fs = 30.0f * s, fs2 = 24.0f * s;

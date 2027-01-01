@@ -19,6 +19,12 @@ typedef struct {
     long double __max_align_ld __attribute__((__aligned__(__alignof__(long double))));
 } max_align_t;
 #define __CLANG_MAX_ALIGN_T_DEFINED
+#if defined(__ANDROID__)
+/* libc++'s <cstddef> insists on its own <stddef.h>, which game/include's shadows as above: say it was there, and declare the
+ * one name it would have brought (the Android build, tools/android/build.py) */
+#define _LIBCPP_STDDEF_H
+typedef decltype(nullptr) nullptr_t;
+#endif
 #endif
 #ifdef __cplusplus
 extern "C" {

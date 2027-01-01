@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "compat/linux/android_app.h"
 #include "debug/played_log.h"
 #include "sdk/port_sdk.h"
 #include "status.h"
@@ -351,6 +352,7 @@ void logic_frame(long long row) {
         std::fprintf(s_log, "%lld,%lld,%lld,%lld,%lld,%lld\n", s_frame_row, us(s_frame_start - s_qpc0),
                      us(wall - s_frame_wait), us(s_frame_wait), s_frame_missed, s_fields - s_frame_fields0);
     }
+    if (s_frame_start >= 0) ffcc::droid::logic_frame(us(now - s_frame_start - s_frame_wait), s_fields - s_frame_fields0);
     s_frame_start = now;
     s_frame_row = row;
     s_frame_wait = 0;

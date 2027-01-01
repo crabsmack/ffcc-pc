@@ -37,6 +37,8 @@ void view(ffcc::hud::GameView* v) {
     v->link_running = Joybus.IsThreadRunning() ? 1 : 0;
     if (const CMesMenu* m = MenuPcs.GetMesMenu(0)) v->hud_alpha = m->PortStageBlend();
     if (port_results_up()) v->hud_alpha = 0.0f;
+    // the single-player menu, a shop or the smith: the game puts its hearts away behind them, and so go the map and the bonus
+    if (Game.m_gameWork.m_menuStageMode != 0 && Game.m_gameWork.m_singleShopOrSmithMenuActiveFlag != 0) v->hud_alpha = 0.0f;
     // players 5-8's GbaQue and link (the second instance: seats 4-7)
     const bool seats8 = port_max_players() > 4 && port_link_seats_exist();
     if (seats8) {

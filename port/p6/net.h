@@ -110,6 +110,8 @@ namespace ffcc::net {
 void init();      // after sim::init (the driver needs the sim step), before OSInit
 bool active();    // FFCC_NET was set and the session is configured
 bool seat_here(int seat);   // that player is in the session and hasn't dropped out
+bool host_saves();       // a guest: the game is saved on the host's card, and their character goes home from it
+bool quit_ends_game();   // this player leaving ends it for the others too: the host, or a guest the rest can't go on without
 long long stall_ms();   // how long this seat has waited for the others in all (status net_stall_ms)
 bool spectator();   // ... and this process follows it without a seat (R10's FFCC_NET_SPECTATOR)
 // at exit: linger, BYE, status "net_*", the summary line; why = main.cpp's exit_reason ("rows": every seat

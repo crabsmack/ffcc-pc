@@ -12,6 +12,8 @@
 #endif
 #include <windows.h>
 #include <winhttp.h>
+#elif defined(__ANDROID__)
+#include "../compat/linux/android_net.h"
 #else
 #include <dlfcn.h>
 #endif
@@ -113,6 +115,21 @@ HttpResult request(const std::string &url, const std::string &post, const std::s
     if (req) WinHttpCloseHandle(req);
     if (con) WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
+    return r;
+}
+
+bool available(std::string *) { return true; }
+
+#elif defined(__ANDROID__)   /* Android's own, through Java */
+
+HttpResult request(const std::string &url, const std::string &post, const std::string &ctype, const std::string &ua, const Download *dl = nullptr)
+{
+    HttpResult r;
+    if (dl) { r.error = "an app isn't updated from inside"; return r; }
+    ffcc::droid::Answer a = ffcc::droid::http(url, post, ctype, ua, TIMEOUT_MS);
+    r.status = a.status;
+    r.body = std::move(a.body);
+    r.error = std::move(a.error);
     return r;
 }
 
@@ -277,7 +294,7 @@ HttpResult http_download(const std::string &url, const std::string &user_agent, 
 void http_request_async(const std::string &url, const std::string &post_data, const std::string &content_type,
                         const std::string &user_agent, std::function<void(HttpResult)> done)
 {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__ANDROID__)
     load_curl();   /* curl_global_init on this thread, before the request's */
 #endif
     s_in_flight++;

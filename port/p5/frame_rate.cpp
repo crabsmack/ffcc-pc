@@ -932,6 +932,9 @@ Resolved resolve(const std::string& v, double display_hz, bool headless, double 
     if (v == "120") r.target = 120.0, r.n = 4;
     if (v == "auto" || v == "display") {
         double hz = display_hz;
+#if defined(__ANDROID__)
+        if (v == "auto") hz = 60.0;   // a phone's 120 Hz screen says nothing about what it can draw (uneven 85 a second, 2026-12-31)
+#endif
         if (dhz_env >= 0.0) hz = dhz_env;
         else if (headless) return r;   // headless resolves auto to the original
         if (v == "auto") {

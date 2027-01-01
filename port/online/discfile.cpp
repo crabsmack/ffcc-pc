@@ -1,6 +1,8 @@
 // port/online/discfile.cpp: see discfile.h
 #include "discfile.h"
 
+#include "../compat/linux/android_app.h"
+
 #include <stdio.h>
 #include <string.h>
 
@@ -50,7 +52,7 @@ bool find(const std::vector<uint8_t>& fst, const char* path, uint32_t* at, uint3
 }  // namespace
 
 bool read(const char* disc, const char* path, std::vector<uint8_t>* out, uint32_t most) {
-    FILE* f = disc && *disc ? fopen(disc, "rb") : nullptr;
+    FILE* f = !disc || !*disc ? nullptr : ffcc::droid::picked(disc) ? ffcc::droid::open_picked(disc) : fopen(disc, "rb");
     if (!f) return false;
     std::vector<uint8_t> head, fst;
     uint32_t at = 0, size = 0;

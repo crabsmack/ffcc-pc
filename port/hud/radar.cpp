@@ -121,11 +121,15 @@ void init_imgui(const AuroraWindowSize*) {
 
 }  // namespace
 
-void configure(AuroraConfig& config) {
+void reread() {
     g_bonus = ffcc::options::on("bonus_condition");
-    if (g_bonus && !config.imGuiInitCallback) config.imGuiInitCallback = &init_imgui;
     const std::string& v = ffcc::options::get("tv_radar");
     g_mode = v == "faithful" ? Mode::Faithful : v == "all_in_one" ? Mode::AllInOne : Mode::Off;
+}
+
+void configure(AuroraConfig& config) {
+    reread();
+    if (g_bonus && !config.imGuiInitCallback) config.imGuiInitCallback = &init_imgui;
     if (g_mode == Mode::Off) return;
     if (!config.imGuiInitCallback) config.imGuiInitCallback = &init_imgui;
     if (const char* p = env("FFCC_RADAR_LOG")) g_log = std::fopen(p, "w");
@@ -189,14 +193,16 @@ void compose(long long row) {
     if (view.hud_alpha <= 0.0f || port_scene_bars() > 0.0f) return;
     ++g_drawn;
 
-    // the panel: the radar's 160 x 128 window at the overlay scale, top right
+    // the panel: the radar's 160 x 128 window at the overlay scale, top right, as far in as the hearts are on a wide screen
     const AuroraWindowSize ws = aurora_get_window_size();
     const int width = int(ws.native_fb_width), height = int(ws.native_fb_height);
     if (width <= 0 || height <= 0) return;
     const float s = ffcc::panes::overlay_scale(width, height);
     const float margin = std::round(4 * s);
     const float pw = std::round(kWinW * s), ph = std::round(kWinH * s);
-    const ImVec2 p0(float(width) - margin - pw, margin), p1(p0.x + pw, p0.y + ph);
+    float a[4];
+    ffcc::panes::corner_area(width, height, a);
+    const ImVec2 p0(std::round(a[0] + a[2]) - margin - pw, std::round(a[1]) + margin), p1(p0.x + pw, p0.y + ph);
     ImDrawList* list = ImGui::GetBackgroundDrawList();
     const int first = list->VtxBuffer.Size;
     list->AddRectFilled(p0, p1, IM_COL32(8, 16, 40, 150), 6.0f * s);
@@ -215,14 +221,6 @@ void compose(long long row) {
         else minimap::draw_treasure(list, at, s);
     }
     minimap::draw_player(list, c, s, minimap::player_colour(0));   // the player: a diamond at the centre
-    if (ImFont* font = ImGui::GetFont()) {   // the kind's name on a dark tab under the panel (never over a marker)
-        const char* name = minimap::kind_name(kind);
-        const float fs = 7.0f * s;
-        const ImVec2 ts = font->CalcTextSizeA(fs, 1e9f, 0.0f, name);
-        const ImVec2 t0(p1.x - ts.x - 4 * s, p1.y + 2 * s);
-        list->AddRectFilled(t0, ImVec2(t0.x + ts.x + 4 * s, t0.y + ts.y + 2 * s), IM_COL32(8, 16, 40, 210), 2.0f * s);
-        list->AddText(font, fs, ImVec2(t0.x + 2 * s, t0.y + 1 * s), IM_COL32(220, 230, 255, 240), name);
-    }
     if (view.hud_alpha < 1.0f)
         for (int i = first; i < list->VtxBuffer.Size; ++i) {
             ImU32& col = list->VtxBuffer[i].col;

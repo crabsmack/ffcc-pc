@@ -46,6 +46,7 @@
 #include <set>
 #include <string>
 
+#include "../options.h"
 #include "../status.h"
 
 // port/runtime/runtime.cpp: the game's last projection, in the state a rollback restores
@@ -355,6 +356,15 @@ extern "C" int port_p5_ws_2d(int mode) {
 }
 
 namespace ffcc::p5 {
+
+void picture_reread() {
+    Settings& s = settings();
+    const std::string &w = ffcc::options::get("widescreen"), &d = ffcc::options::get("draw_distance"), &h = ffcc::options::get("hud_placement");
+    s.ws_auto = w == "auto";
+    s.ws_aspect = w == "21:9" ? 21.0f / 9.0f : w == "off" ? 0.0f : 16.0f / 9.0f;
+    s.dd_far = d == "far" ? 10000.0f : 0.0f;
+    s.hud169 = h == "16:9";
+}
 
 float widescreen_aspect() { return settings().ws_aspect; }
 bool widescreen_auto() { return settings().ws_auto; }

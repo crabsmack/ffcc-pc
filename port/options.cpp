@@ -14,8 +14,10 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "phone.h"
 #include "status.h"
 
 namespace {
@@ -38,40 +40,41 @@ struct Option {
 // clang-format off
 constexpr Option kOptions[] = {
     // name            group       class           values    play   play_if            env                  path   needs   desc   experimental
-    {"texture_pack", "textures", "presentation", "off|on", "on", "textures/GCCE01", "FFCC_TEXTURE_PACK", true, "", "Loads a Dolphin-format texture pack: on = user/textures/GCCE01 (on when that folder exists), or a folder of your own"},   // T2-T4: on = <user>/textures/GCCE01
+    {"texture_pack", "textures", "presentation", "off|on", "on", "textures/GCCE01", "FFCC_TEXTURE_PACK", true, "", "Loads a texture pack made for Dolphin: on is the one in user/textures/GCCE01, and other packs go in folders beside it"},   // T2-T4: on = <user>/textures/GCCE01
     {"texture_dump", "textures", "presentation", "off|on", "off", "", "FFCC_TEXTURE_DUMP", false, "", "Writes every texture the game draws to user/texture_dumps once (for making a texture pack)"},                // T1, T3: <user>/texture_dumps/
     {"widescreen", "picture", "presentation", "off|16:9|21:9|auto", "auto", "", "FFCC_WIDESCREEN", false, "", "A wider picture than the GameCube's 4:3: 16:9, 21:9, or auto (the window's shape)"},      // E1, E2 (port/p5/picture.cpp)
     {"draw_distance", "picture", "presentation", "off|far", "far", "", "FFCC_DRAW_DISTANCE", false, "", "far draws scenery and characters farther away than the GameCube did"},             // E3 (port/p5/poses.cpp)
-    {"frame_rate", "picture", "presentation", "off|60|120|auto|display", "auto", "", "FFCC_FRAME_RATE", false, "", "More frames than the game's 30 by interpolation (about 33 ms more input delay): auto follows the display up to 120, and gives 120 above it; 60 or 120 on any display (on a G-Sync or FreeSync screen, choose 120); display is the display's full rate", "display"},             // E7 (port/p5/frame_rate.cpp "the rate rule"; auto 2-4 slots as the display holds, display uncapped; off in play: +33 ms latency)
+    {"frame_rate", "picture", "presentation", "off|60|120|auto|display", "auto", "", "FFCC_FRAME_RATE", false, "", "Smoother motion than the game's 30 frames a second, with about 33 ms more input delay. auto: your display's rate, up to 120; 60, 120: fixed (120 suits G-Sync and FreeSync); display: its full rate", "display"},             // E7 (port/p5/frame_rate.cpp "the rate rule"; auto 2-4 slots as the display holds, display uncapped; off in play: +33 ms latency)
     {"direct_commands", "controls", "controls", "off|on", "off", "", "FFCC_DIRECT_COMMANDS", false, "", ""},   // no desc: the Controls page's command buttons do this, with any button. C1: port/runtime/cmd_request.h
-    {"overlay_scale", "controls", "presentation", "auto|0.75|1.5|2", "auto", "", "FFCC_OVERLAY_SCALE", false, "", "The size of what is drawn over the game (the GBA screens and maps in multiplayer, the TV radar): auto is the same part of the picture on every screen, the others that many times it"},       // C2: port/gba/panes.h overlay_scale()
-    {"gba_maps", "hud", "presentation", "each|shared", "shared", "", "FFCC_GBA_MAPS", false, "", "Several players on one PC. shared: one map with what every player's GBA shows, and each player's bonus condition; each: every player's own GBA screen"},   // port/gba/panes.h
-    {"gba_online", "hud", "presentation", "own|shared|all", "own", "", "FFCC_GBA_ONLINE", false, "", "Online. own: only your GBA screen; shared: one map with what every player's GBA shows; all: every player's GBA screen"},   // port/gba/panes.h
+    {"overlay_scale", "controls", "presentation", "auto|0.75|1.5|2", "auto", "", "FFCC_OVERLAY_SCALE", false, "", "How big the maps, GBA screens and radar are. auto follows the picture's size; the others make them smaller or larger than that"},       // C2: port/gba/panes.h overlay_scale()
+    {"gba_maps", "hud", "presentation", "each|shared", "shared", "", "FFCC_GBA_MAPS", false, "", "Several players on one PC. shared: one map for everyone, with what each player's GBA shows; each: every player's own GBA screen"},   // port/gba/panes.h
+    {"gba_online", "hud", "presentation", "own|shared|all", "own", "", "FFCC_GBA_ONLINE", false, "", "Online. own: only your GBA screen; shared: one map for everyone, with what each player's GBA shows; all: every player's GBA screen"},   // port/gba/panes.h
     {"gba_screens", "hud", "presentation", "corner|full|panels", "panels", "", "FFCC_GBA_SCREENS", false, "", "Multiplayer: how a player's own GBA screen is shown over the game. panels: only its map and windows, the game visible around them; full: the whole screen; corner: the whole screen in the window's corner, over the hearts"},   // port/gba/panes.h
-    {"gba_stats", "hud", "presentation", "shown|hidden", "hidden", "", "FFCC_GBA_STATS", false, "", "Multiplayer, with gba_screens=panels: hidden leaves out the status panel beside the map and the GBA's menus, but the Equip screen's (STR, DEF, MAG, memories); a right-hand player's map moves to the edge"},   // port/gba/panes.cpp
-    {"gba_bonus", "hud", "presentation", "below|map", "map", "", "FFCC_GBA_BONUS", false, "", "Multiplayer, with gba_screens=panels: where the bonus condition is written. below: under the map, on a see-through dark strip; map: along the bottom of the map"},   // port/gba/panes.cpp
-    {"gba_bonus_font", "hud", "presentation", "gba|thin|bold", "bold", "", "FFCC_GBA_BONUS_FONT", false, "", "With one shared map: the lettering of each player's bonus condition, beside their hearts. bold and thin: the game's own; gba: the GBA's"},   // port/gba/panes.cpp
-    {"gba_own_place", "hud", "presentation", "bottom|top|side", "bottom", "", "FFCC_GBA_OWN_PLACE", false, "", "Online, with only your GBA screen: where it is. bottom and top: in the middle, as the one shared map; side: by your hearts"},   // port/gba/panes.cpp
-    {"gba_map_place", "hud", "presentation", "top|bottom", "bottom", "", "FFCC_GBA_MAP_PLACE", false, "", "Where the one shared map is: in the middle, at the bottom or the top of the picture"},   // port/hud/mphud.cpp
+    {"gba_stats", "hud", "presentation", "shown|hidden", "hidden", "", "FFCC_GBA_STATS", false, "", "Multiplayer, with GBA screens on panels: the status panel (STR, DEF, MAG, memories) beside the map and menus. hidden: only on the Equip screen"},   // port/gba/panes.cpp
+    {"gba_bonus", "hud", "presentation", "below|map", "map", "", "FFCC_GBA_BONUS", false, "", "Multiplayer, with GBA screens on panels: where the bonus condition is written. below: under the map, on a see-through dark strip; map: along the bottom of the map"},   // port/gba/panes.cpp
+    {"gba_bonus_font", "hud", "presentation", "gba|thin|bold", "bold", "", "FFCC_GBA_BONUS_FONT", false, "", "With one shared map: the lettering of the bonus condition by each player's hearts. bold, thin: the game's own; gba: the GBA's"},   // port/gba/panes.cpp
+    {"gba_own_place", "hud", "presentation", "bottom|top|side", "bottom", "", "FFCC_GBA_OWN_PLACE", false, "", "Online, with only your GBA screen: where it is. bottom, top: in the middle; side: by your hearts"},   // port/gba/panes.cpp
+    {"gba_map_place", "hud", "presentation", "top|bottom", "bottom", "", "FFCC_GBA_MAP_PLACE", false, "", "Where the shared map is: the middle of the bottom or of the top"},   // port/hud/mphud.cpp
     {"gba_menu_close", "hud", "presentation", "stay|map", "map", "", "FFCC_GBA_MENU_CLOSE", false, "", "Multiplayer. map: the menu button opens your GBA's menu straight away, and closing it shows the map again; stay: as in the original, your GBA stays on the section you closed, and B there opens the menu"},   // port/runtime/cmd_request.h port_gba_map_back
     {"button_prompts", "hud", "presentation", "gamecube|auto|xbox|playstation|switch|keyboard", "auto", "", "FFCC_BUTTON_PROMPTS", false, "", "The buttons the game's texts show. auto: your controller's, or your keyboard's while you use that; gamecube: the original's"},   // port/hud/buttons.h
-    {"controls_layout", "controls", "presentation", "classic|enhanced", "classic", "", "FFCC_CONTROLS_LAYOUT", false, "", "The controller layout to start from: classic as on the GameCube, enhanced with a button for each of the first commands"},   // port/runtime/pad_defaults.h; on the launcher's Play and Controls pages
-    {"tv_radar", "controls", "presentation", "off|faithful|all_in_one", "faithful", "", "FFCC_TV_RADAR", false, "", "Single player: the GBA's radar in the window's corner (faithful: as the GBA showed it; all_in_one: every monster and chest)"},  // C3: port/hud/radar.h (all_in_one: information, off)
-    {"bonus_condition", "hud", "presentation", "hidden|shown", "shown", "", "FFCC_BONUS_CONDITION", false, "", "Single player: what earns bonus points in this dungeon, by your hearts, as in multiplayer"},   // port/hud/radar.h
-    {"volume", "sound", "presentation", "100..0", "100", "", "FFCC_VOLUME", false, "", "On top of the game's own sound settings, from the title screen on"},   // port/audio/ai.cpp
+    {"controls_layout", "controls", "presentation", "classic|enhanced", "classic", "", "FFCC_CONTROLS_LAYOUT", false, "", "classic: as on the GameCube; enhanced: a button for each of the first commands"},   // port/runtime/pad_defaults.h; on the launcher's Play and Controls pages
+    {"tv_radar", "controls", "presentation", "off|faithful|all_in_one", "faithful", "", "FFCC_TV_RADAR", false, "", "Single player: the radar in the corner. faithful: what your GBA showed; all in one: every monster and chest"},  // C3: port/hud/radar.h (all_in_one: information, off)
+    {"bonus_condition", "hud", "presentation", "hidden|shown", "shown", "", "FFCC_BONUS_CONDITION", false, "", "Single player: shows by your hearts what earns bonus points in this dungeon"},   // port/hud/radar.h
+    {"volume", "sound", "presentation", "100..0", "100", "", "FFCC_VOLUME", false, "", "The volume of everything, from the title screen on. The game's own sound settings still apply"},   // port/audio/ai.cpp
     {"hud", "hud", "presentation", "off|native", "off", "", "FFCC_HUD", false, "", "Multiplayer: native draws each player's map, commands and status in the window instead of the GBA screens"},                                    // port/hud/mphud.h (off = the panes)
     {"menu_view", "hud", "presentation", "off|large|native", "native", "", "FFCC_MENU_VIEW", false, "", "Your menus online (items, shops, the smithy): native draws them over the whole window, large enlarges the GBA screen. Several players on one PC use their GBAs' own menus"},              // H2, H3: port/hud/menuview.h
-    {"resolution", "picture", "presentation", "window|1x|2x|3x|4x", "window", "", "FFCC_RESOLUTION", false, "", "The size the picture renders at: window follows the window; 1x-4x is the GameCube's 640x448 times N"},   // the EFB at 640x448 x N (window: follows the window)
+    {"resolution", "picture", "presentation", "window|1x|2x|3x|4x", "window", "", "FFCC_RESOLUTION", false, "", "The resolution the game is drawn at. window: your window's; 1x to 4x: that many times the GameCube's 640x448"},   // the EFB at 640x448 x N (window: follows the window)
     {"msaa", "picture", "presentation", "off|4x", "4x", "", "FFCC_MSAA", false, "", "Multisample anti-aliasing: smoother edges"},                               // Aurora's msaa (WebGPU: 1 or 4)
-    {"pipeline_warmup", "picture", "presentation", "off|on", "on", "", "FFCC_PIPELINE_WARMUP", false, "", "Compiles the known shaders before the game starts, so nothing stutters or pops in (the first start waits longer)"},         // play's starter seed + the boot held until the warm-up drains
+    {"pipeline_warmup", "picture", "presentation", "off|on", "on", "", "FFCC_PIPELINE_WARMUP", false, "", "Prepares the graphics before the game starts, so nothing stutters or pops in (the first start takes longer)"},         // play's starter seed + the boot held until the warm-up drains
     {"lighting", "picture", "presentation", "vertex|pixel", "vertex", "", "FFCC_LIGHTING", false, "", "pixel lights torches, lamps and spells per pixel instead of per vertex (vertex is the console's look)", "pixel"},    // per-pixel GX lighting (port/p5/lighting.h; vertex in play)
-    {"shadow_resolution", "picture", "presentation", "game|auto|2x|4x|8x", "auto", "", "FFCC_SHADOW_RESOLUTION", false, "", "Sharper shadows: the shadow map at N times the game's 480x480 (auto keeps pace with the picture's resolution)"},   // the game's GXCreateFrameBuffer passes at N times their size (port/p5/shadow.h, Aurora patch 0062)
+    {"shadow_resolution", "picture", "presentation", "game|auto|2x|4x|8x", "auto", "", "FFCC_SHADOW_RESOLUTION", false, "", "Sharper shadows. auto: in step with the picture's resolution; 2x to 8x: that many times the GameCube's; game: the GameCube's"},   // the game's GXCreateFrameBuffer passes at N times their size (port/p5/shadow.h, Aurora patch 0062)
     {"anisotropy", "picture", "presentation", "off|4x|16x", "16x", "", "FFCC_ANISOTROPY", false, "", "Anisotropic filtering: floors and paths seen at a glancing angle stay sharp"},              // E8: Aurora patch 0040, the linear-filtered textures
-    {"resampler", "picture", "presentation", "bilinear|area", "area", "", "FFCC_RESAMPLER", false, "", "area: when the picture renders larger than the window, every rendered pixel counts in the downscale"},           // E9: the EFB into the window; area only downscales (patch 0041)
+    {"resampler", "picture", "presentation", "bilinear|area", "area", "", "FFCC_RESAMPLER", false, "", "How a picture drawn larger than the window is shrunk to fit. area uses every pixel, for cleaner edges; bilinear only some"},           // E9: the EFB into the window; area only downscales (patch 0041)
     {"screenshot_key", "controls", "presentation", "off|F12|F11|F10|F9|PrintScreen", "F12", "", "FFCC_SCREENSHOT_KEY", false, "", "The key that saves a screenshot (a PNG in user/screenshots)"},  // E10: port/p5/screenshot.h, PNG to <user>/screenshots/
-    {"hud_placement", "picture", "presentation", "edges|16:9", "16:9", "", "FFCC_HUD_PLACEMENT", false, "", "On screens wider than 16:9: the players' corner blocks at the edges of the centred 16:9 area, or at the screen's edges"},       // E11: the corner blocks at the screen's edges or the centred 16:9's (port/p5/picture.cpp)
+    {"hud_placement", "picture", "presentation", "edges|16:9", "16:9", "", "FFCC_HUD_PLACEMENT", false, "", "On screens wider than 16:9: where the hearts and the map go. edges: the screen's corners; 16:9: the corners of the middle 16:9"},       // E11: the corner blocks at the screen's edges or the centred 16:9's (port/p5/picture.cpp)
     {"movie_filter", "picture", "presentation", "game|smooth", "smooth", "", "FFCC_MOVIE_FILTER", false, "", "smooth scales the opening movie smoothly instead of in blocks"},      // E14: the opening movie's textures bilinear (port/p5/movie.h)
     {"photo_mode", "controls", "presentation", "off|F8|F7|F6|F5", "F8", "", "FFCC_PHOTO_MODE", false, "", "The key that pauses the game into photo mode: a free camera, the HUD hidden (not online)"},       // E16: the key that pauses into photo mode (port/p5/photo.h; F8 in play)
+    {"options_menu", "controls", "presentation", "off|Escape|F1|F2|F3|F4", "Escape", "", "FFCC_OPTIONS_MENU", false, "", "The key that opens these options during the game; on a controller, hold the right stick's click"},   // port/p5/options_menu.h
     {"fast_forward", "controls", "presentation", "off|Tab|Backquote|F4|F3", "off", "", "FFCC_FAST_FORWARD", false, "", ""},   // not in release 1, so no desc. E17: hold the key to run the game unpaced (cutscenes, talk), muted, every frame still run; refused online (port/p5/ffwd.h)
     {"fast_forward_pad", "controls", "presentation", "off|rightstick|leftstick|back", "off", "", "FFCC_FAST_FORWARD_PAD", false, "", ""},   // not in release 1. E17: the controller's button held for the same (rightstick: a stick click, no GameCube button)
     {"fast_forward_speed", "controls", "presentation", "max|2|4|8", "max", "", "FFCC_FAST_FORWARD_SPEED", false, "", ""},   // not in release 1. E17: how fast while held: max = as fast as this PC runs the game, else N x real time
@@ -93,7 +96,40 @@ constexpr Option kOptions[] = {
     {"mog_spell_counters", "controls", "controls", "leader|all", "leader", "", "FFCC_MOG_COUNTERS", false, "", "Mog's spells charge from the hits his leader takes, or from every player's (more spells)", "all"},   // Mog's spell counters from the leader's hits (single player's rate) or every player's
     {"gba_fast_boot", "controls", "controls", "off|on", "on", "", "FFCC_GBA_FAST_BOOT", false, "", "Multiplayer: the GBAs load their program as soon as the title is up instead of after the console's 15 s transfer (off: the console's wait and the GBA's start-up logo)", ""},   // port/sdk/gba.cpp hle_boot; controls class, so sealed online; never in comparison mode or the real boot
 };
+
+// What players see in place of the name: the launcher's pages and the menu during the game.
+struct Label {
+    const char *name, *label;
+};
+constexpr Label kLabels[] = {
+    {"texture_pack", "Texture pack"}, {"texture_dump", "Texture dump"}, {"widescreen", "Widescreen"}, {"draw_distance", "Draw distance"},
+    {"frame_rate", "Frame rate"}, {"overlay_scale", "Overlay scale"}, {"gba_maps", "GBA maps"}, {"gba_online", "GBA online"},
+    {"gba_screens", "GBA screens"}, {"gba_stats", "GBA stats"}, {"gba_bonus", "GBA bonus"}, {"gba_bonus_font", "GBA bonus font"},
+    {"gba_own_place", "GBA own place"}, {"gba_map_place", "GBA map place"}, {"gba_menu_close", "GBA menu close"},
+    {"button_prompts", "Button prompts"}, {"controls_layout", "Controller layout"}, {"tv_radar", "TV radar"},
+    {"bonus_condition", "Bonus condition"}, {"volume", "Volume"}, {"hud", "HUD"}, {"menu_view", "Menu view"}, {"resolution", "Resolution"},
+    {"msaa", "MSAA"}, {"pipeline_warmup", "Graphics warm-up"}, {"lighting", "Lighting"}, {"shadow_resolution", "Shadow resolution"},
+    {"anisotropy", "Anisotropy"}, {"resampler", "Resampler"}, {"screenshot_key", "Screenshot"}, {"hud_placement", "HUD placement"},
+    {"movie_filter", "Movie filter"}, {"photo_mode", "Photo mode"}, {"options_menu", "Options menu"}, {"max_players", "Max players"},
+    {"player_hp_scaling", "Player HP scaling"}, {"party_circle", "Party circle"}, {"fxaa", "FXAA"}, {"sharpen", "Sharpen"},
+    {"color_space", "Color space"}, {"gamma", "Gamma"}, {"crt", "CRT"}, {"lens_flare", "Lens flare"}, {"npc_talk", "NPC talk"},
+    {"mes_windows", "Message windows"}, {"split_camera", "Split camera"}, {"town_split", "Town split"},
+    {"mog_multiplayer", "Mog in multiplayer"}, {"mog_path", "Mog path"}, {"mog_spell_counters", "Mog spell counters"},
+    {"gba_fast_boot", "GBA fast boot"},
+};
 // clang-format on
+
+constexpr const char* label_of(std::string_view name) {
+    for (const Label& l : kLabels)
+        if (name == l.name) return l.label;
+    return nullptr;
+}
+constexpr bool all_labelled() {   // every option players are offered
+    for (const Option& o : kOptions)
+        if (o.desc && *o.desc && !label_of(o.name)) return false;
+    return true;
+}
+static_assert(all_labelled(), "an option with a description needs its name in kLabels");
 
 std::vector<std::string> split(const char* s) {   // "a|b|c"; a part "100..0" is every number from the first to the last
     std::vector<std::string> out;
@@ -147,11 +183,26 @@ std::vector<Info> registry() {
         Info i;
         i.name = o.name, i.group = o.group, i.cls = o.cls, i.values = split(o.values), i.play = o.play;
         i.play_if = o.play_if, i.env = o.env, i.path = o.path;
+        const char* label = label_of(o.name);
+        i.label = label ? label : o.name;
         i.needs = o.needs ? o.needs : "", i.desc = o.desc ? o.desc : "";
+        if (i.name == "frame_rate" && ffcc::phone::on())   // measured: 120 came out at 80 a second, unevenly
+            i.desc = "Smoother motion than the game's 30 frames a second, with about 33 ms more input delay. auto is 60. 120 may look uneven";
         if (o.experimental && *o.experimental) i.experimental = split(o.experimental);
         out.push_back(std::move(i));
     }
     return out;
+}
+
+const char* label(const std::string& name) {
+    const char* l = label_of(name);
+    return l ? l : "";
+}
+
+std::string value_text(std::string value) {
+    for (char& c : value)
+        if (c == '_') c = ' ';
+    return value;
 }
 
 std::string apply_args(int argc, char** argv) {
@@ -201,6 +252,12 @@ const std::string& get(const char* name) {
     return offs.emplace(name, split(o->values)[0]).first->second;
 }
 
+void set_live(const char* name, const std::string& value) {
+    if (!find(name)) return;
+    values()[name] = value;
+    ffcc::status::put("options_live", name, value.c_str());
+}
+
 bool on(const char* name) {
     const Option* o = find(name);
     return o && get(name) != split(o->values)[0];
@@ -223,7 +280,7 @@ std::vector<std::string> shared_texts(const std::string& image) {
         const char *name, *value, *text;
     };
     // gba_fast_boot is left out: it only shortens the GBAs' start, and it is on by default, so it would be the one line
-    // in every session. An option without words here is shown as name=value.
+    // in every session. An option without words here is shown as its label and value.
     static const Words words[] = {
         {"direct_commands", "on", "one-button commands"},
         {"max_players", "8", "up to 8 players"},
@@ -245,7 +302,8 @@ std::vector<std::string> shared_texts(const std::string& image) {
         const size_t from = at + key.size();
         const std::string v = img.substr(from, img.find(',', from) - from);
         if (v == split(o.values)[0]) continue;
-        std::string text = std::string(o.name) + "=" + v;
+        const char* label = label_of(o.name);
+        std::string text = std::string(label ? label : o.name) + ": " + value_text(v);
         for (const Words& w : words)
             if (!std::strcmp(w.name, o.name) && v == w.value) text = w.text;
         if (!text.empty()) out.push_back(text);

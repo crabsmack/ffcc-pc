@@ -10,6 +10,13 @@ if (NOT AURORA_SOURCE_DIR)
   message(FATAL_ERROR "set -DAURORA_SOURCE_DIR=<patched Aurora tree>")
 endif ()
 
+# The DLLs built here (libpng, zlib) ship unchanged: without a debug record, which names this machine's folders, and
+# with the same bytes under another key (compared 2027-01-01), so that their SHA-256 in config/pins.toml [shipped_intact] stays right.
+if (WIN32)
+  foreach (flag /DEBUG:NONE /Brepro)
+    add_link_options("$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,SHARED_LIBRARY>:LINKER:${flag}>")
+  endforeach ()
+endif ()
 add_subdirectory("${AURORA_SOURCE_DIR}" aurora)
 include("${AURORA_SOURCE_DIR}/cmake/AuroraCopyRuntimeDLLs.cmake")
 

@@ -224,6 +224,7 @@ struct Net {   // used by one thread
         }
     }
     void drop(Link& l, const std::string& why, double wait) {
+        if (why != l.why) fprintf(stderr, "[online] %s: %s\n", l.url.c_str(), why.c_str());
         l.why = why, l.s.reset(), l.posted = false, l.listed = true;
         ++l.fails, l.retry_at = now_s() + wait;
     }

@@ -1,0 +1,59 @@
+// Built by tools/android/build.py --app, and tools/port/package_android.py, which pass work (the
+// build folder, outside the repository), sdlJava, auroraJava, libs, assets, versionName, versionCode and the disc's pin.
+plugins { id 'com.android.application' version '9.4.1' }
+
+layout.buildDirectory = file("${project.property('work')}/gradle")
+
+android {
+    namespace 'io.github.crabsmack.ffcc'
+    compileSdk 36
+    ndkVersion '28.2.13676358'
+    defaultConfig {
+        applicationId 'io.github.crabsmack.ffcc'
+        minSdk 29      // tools/android/build.py's API
+        targetSdk 36
+        manifestPlaceholders = [label: 'Crystal Chronicles']
+        versionCode project.property('versionCode') as int
+        versionName project.property('versionName')
+        ndk { abiFilters 'arm64-v8a' }
+        buildConfigField 'String', 'DISC_SHA1', "\"${project.property('discSha1')}\""
+        buildConfigField 'long', 'DISC_SIZE', "${project.property('discSize')}L"
+    }
+    buildFeatures { buildConfig true }
+    // the release key: a keystore outside the repository, named by the environment (tools/android/android_release.py)
+    signingConfigs {
+        release {
+            if (System.getenv('FFCC_ANDROID_KEYSTORE')) {
+                storeFile file(System.getenv('FFCC_ANDROID_KEYSTORE'))
+                storePassword System.getenv('FFCC_ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('FFCC_ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('FFCC_ANDROID_KEYSTORE_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        debug {   // a test build is another app: it never replaces a release's saves
+            applicationIdSuffix '.dev'
+            manifestPlaceholders = [label: 'Crystal Chronicles test']
+        }
+        release {
+            minifyEnabled false
+            vcsInfo { include false }   // the private repository's commit
+            if (System.getenv('FFCC_ANDROID_KEYSTORE')) signingConfig signingConfigs.release
+        }
+    }
+    dependenciesInfo { includeInApk false; includeInBundle false }
+    // libmain.so alone is a library to Android; libffcc.so and libdisc.so are assets until the app has completed them (Refill.java)
+    sourceSets.main.jniLibs.srcDirs = [project.property('libs')]
+    sourceSets.main.assets.srcDirs = [project.property('assets')]
+    sourceSets.main.java.srcDirs += [project.property('sdlJava'), project.property('auroraJava')]
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_11
+        targetCompatibility JavaVersion.VERSION_11
+    }
+    packaging {
+        jniLibs { keepDebugSymbols += '**/*.so' }   // stripped already: the package's checks read the very bytes that ship
+        resources { excludes += 'kotlin/**' }       // the Gradle plugin's, unused
+    }
+    lint { abortOnError false }
+}

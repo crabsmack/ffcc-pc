@@ -262,7 +262,11 @@ NT_TIB* ffcc_lite_current_tib(void);
  * under __linux__): the exe's extent from its base, and its writable PT_LOAD segments, page-rounded */
 size_t ffcc_lite_image_size(void);
 int ffcc_lite_image_writable(unsigned char** base, size_t* size, int max);
+#if defined(__aarch64__)
+static inline void YieldProcessor(void) { __asm__ volatile("yield"); }
+#else
 static inline void YieldProcessor(void) { __builtin_ia32_pause(); }
+#endif
 
 /* stacks */
 WORD RtlCaptureStackBackTrace(DWORD skip, DWORD n, PVOID* out, DWORD* hash);
