@@ -19,7 +19,7 @@
 // (portrait, name, hearts), in the corner while a story scene's bars are up. panels: that place, the client's picture drawn
 // again from its memory without its backdrop, its sign and the notice to look at the TV, with alpha; the radar screen's map
 // fades out with a story scene's bars, and gba_stats=hidden leaves its status window out (a right-hand pane's map and bonus
-// text moved to the edge), and the bonus text goes under the map on a see-through dark strip, or along the map's bottom (gba_bonus). The places are port/gba/pane_layout.h's.
+// text moved to the edge), and the bonus text goes under the map on a see-through dark strip, along the map's bottom, or by its player's hearts (gba_bonus); gba_map_label names what the map shows. The places are port/gba/pane_layout.h's.
 // One map for all (shared_map() below) is panels with, of each GBA, only its bonus text below its player's block (the
 // scouter's enemy data stays a panel).
 // Other programs (the minigame) and the boot keep their whole picture. The `hud` option, when on, draws the whole pictures itself.
@@ -60,7 +60,8 @@ namespace ffcc::panes {
 // Before aurora_initialize: reads the env and the GBA ports; when panes are on, sets
 // config.imGuiInitCallback (ImGui headless too, Aurora patch 0010).
 void configure(AuroraConfig& config);
-void reread();   // gba_stats, gba_bonus and gba_bonus_font, at the start and when changed during the game
+void reread();   // gba_stats, gba_bonus, gba_bonus_font and gba_map_label, at the start and when changed during the game
+bool bonus_lettered();   // gba_bonus=hearts: the bonus conditions need the game's lettering (menuart::load)
 bool enabled();
 // the overlays' scale for a W x H present target (window pixels per GBA pixel), above.
 float overlay_scale(int width, int height);

@@ -11,7 +11,9 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
@@ -33,6 +35,8 @@ public class StartActivity extends Activity {
     private SharedPreferences prefs;
     private TextView text;
     private Button go, choose;
+    private LinearLayout box;
+    private Look look;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -41,42 +45,73 @@ public class StartActivity extends Activity {
             finish();
             return;
         }
+        Report.watch(this);
         prefs = getSharedPreferences("ffcc", MODE_PRIVATE);
-        LinearLayout box = new LinearLayout(this);
+        look = new Look(this);
+        box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setGravity(Gravity.CENTER);
-        text = new TextView(this);
-        text.setTextSize(18);
-        text.setGravity(Gravity.CENTER);
-        text.setMaxWidth(dp(480));
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setBackground(look.panel());
+        box.setPadding(look.px(44), look.px(30), look.px(44), look.px(34));
+        ImageView crystal = new ImageView(this);
+        crystal.setImageResource(R.drawable.icon_front);
+        crystal.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        TextView title = line(22, Look.TITLE);
+        title.setText("Crystal Chronicles");
+        text = line(18, Look.INK);
+        text.setMaxWidth(look.px(440));
         go = button("Continue", v -> launcher());
         choose = button("Choose disc", v -> pick());
-        for (View v : new View[] { text, go, choose }) {
-            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(v == text ? LinearLayout.LayoutParams.WRAP_CONTENT : dp(260),
-                    LinearLayout.LayoutParams.WRAP_CONTENT);
-            p.setMargins(dp(24), dp(8), dp(24), dp(8));
-            box.addView(v, p);
-        }
-        setContentView(box);
+        add(crystal, look.px(72), look.px(72), 0);
+        add(title, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 2);
+        add(text, LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT, 8);
+        add(go, look.px(260), LinearLayout.LayoutParams.WRAP_CONTENT, 6);
+        add(choose, look.px(260), LinearLayout.LayoutParams.WRAP_CONTENT, 6);
+        ScrollView all = new ScrollView(this);   // a long message on a low screen
+        all.setFillViewport(true);
+        all.setBackgroundColor(Look.GROUND);
+        LinearLayout middle = new LinearLayout(this);
+        middle.setGravity(Gravity.CENTER);
+        middle.addView(box, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        all.addView(middle);
+        setContentView(all);
         say("");
         if (state != null) return;   // the launcher or the game lies over this one, and its result is still to come
         leftover();
+        new Thread(() -> Report.exits(this)).start();
         if (devDisc()) startActivityForResult(GameActivity.intent(this, null, null), GAME);
         else launcher();
     }
 
+    private TextView line(float size, int ink) {
+        TextView t = new TextView(this);
+        t.setTextSize(size);
+        t.setTextColor(ink);
+        t.setGravity(Gravity.CENTER);
+        return t;
+    }
+
+    private void add(View v, int wide, int high, int apart) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(wide, high);
+        p.setMargins(0, look.px(apart), 0, look.px(apart));
+        box.addView(v, p);
+    }
+
     private void say(String what) {
         text.setText(what);
+        box.setVisibility(what.isEmpty() ? View.INVISIBLE : View.VISIBLE);   // on the way to the launcher or the game: the ground alone
         go.setVisibility(View.GONE);
         choose.setVisibility(View.GONE);
     }
 
     /** What the player has to know or do before the launcher. */
     private void ask(String why) {
-        text.setText(why);
-        go.setVisibility(there() ? View.VISIBLE : View.GONE);
+        say(why);
+        boolean there = there();
+        go.setVisibility(there ? View.VISIBLE : View.GONE);
         choose.setVisibility(View.VISIBLE);
-        (there() ? go : choose).requestFocus();   // a controller's A
+        look.dress(choose, !there);               // green: what to do next
+        (there ? go : choose).requestFocus();     // a controller's A
     }
 
     private boolean there() {
@@ -108,7 +143,8 @@ public class StartActivity extends Activity {
         try {
             plan = Files.readAllLines(LauncherActivity.plan(this).toPath(), StandardCharsets.UTF_8);
         } catch (IOException e) {
-            ask("The launcher closed by itself.");
+            ask("The launcher closed by itself. The log files in Android/data/" + getPackageName() + "/files say why.");
+            text.postDelayed(() -> new Thread(() -> Report.exits(this)).start(), 2000);   // Android notes it a moment later
             return;
         }
         switch (plan.isEmpty() ? "" : plan.get(0)) {
@@ -212,11 +248,9 @@ public class StartActivity extends Activity {
         Button b = new Button(this);
         b.setText(label);
         b.setAllCaps(false);
+        b.setTextSize(18);
+        look.dress(b, true);
         b.setOnClickListener(click);
         return b;
-    }
-
-    private int dp(int n) {
-        return Math.round(n * getResources().getDisplayMetrics().density);
     }
 }

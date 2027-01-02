@@ -37,6 +37,20 @@ static size_t span_of(const char* path) {
     return (hi + 0xFFFF) & ~size_t(0xFFFF);
 }
 
+// What holds [at, at + size) in this process: the first mapping in it.
+static std::string holder_of(uintptr_t at, size_t size) {
+    std::string found;
+    if (FILE* f = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (found.empty() && std::fgets(line, sizeof line, f)) {
+            unsigned long long a = 0, b = 0;
+            if (std::sscanf(line, "%llx-%llx", &a, &b) == 2 && a < at + size && b > at) found.assign(line, std::strcspn(line, "\n"));
+        }
+        std::fclose(f);
+    }
+    return found;
+}
+
 // nullptr: `why` says what stood in the way.
 static void* load_at_base(const char* path, std::string& why) {
     char t[512];
@@ -45,11 +59,20 @@ static void* load_at_base(const char* path, std::string& why) {
         why = std::string(path) + ": not readable";
         return nullptr;
     }
+    // MEM1's place first: the library ends the process when it can't have it
+    void* const mem1 = reinterpret_cast<void*>(uintptr_t(0x80000000u));
+    void* probe = mmap(mem1, 0x1800000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    const int err = errno;
+    if (probe != MAP_FAILED) munmap(probe, 0x1800000);
+    if (probe != mem1) {
+        why = std::string("the memory at 0x80000000 is taken (") + std::strerror(err) + "): " + holder_of(0x80000000u, 0x1800000);
+        return nullptr;
+    }
     void* const want = reinterpret_cast<void*>(uintptr_t(FFCC_BASE));
     void* at = mmap(want, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (at != want) {
-        std::snprintf(t, sizeof t, "0x%llx + 0x%zx isn't free (%s)", (unsigned long long)FFCC_BASE, size, std::strerror(errno));
-        why = t;
+        std::snprintf(t, sizeof t, "the memory at 0x%llx + 0x%zx is taken (%s): ", (unsigned long long)FFCC_BASE, size, std::strerror(errno));
+        why = t + holder_of(FFCC_BASE, size);
         return nullptr;
     }
     android_dlextinfo x{};

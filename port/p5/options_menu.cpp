@@ -55,7 +55,7 @@ enum Where { kAny, kAlone, kGbas, kPanels, kOnline };
 
 struct Row {
     const char* name;    // the option's, or kQuit; none: a heading, or without a label a plain rule
-    const char* label;   // a heading's; an option's is the registry's (port/options.cpp kLabels)
+    const char* label;   // a heading's, which folds the rows under it; an option's is the registry's (port/options.cpp kLabels)
     When when;
     Where where;
 };
@@ -98,9 +98,11 @@ constexpr Row kRows[] = {
     {"gba_stats", nullptr, kRedraw, kPanels},
     {"gba_bonus", nullptr, kRedraw, kPanels},
     {"gba_bonus_font", nullptr, kLive, kPanels},
+    {"gba_map_label", nullptr, kRedraw, kPanels},
     {"gba_own_place", nullptr, kLive, kOnline},
     {"gba_map_place", nullptr, kLive, kPanels},
     {"gba_menu_close", nullptr, kNextStart, kGbas},
+    {"party_start", nullptr, kNextStart, kGbas},
     {"mes_windows", nullptr, kRedraw, kOnline},
     {"menu_view", nullptr, kNextStart, kOnline},
     {"hud", nullptr, kNextStart, kGbas},
@@ -115,6 +117,8 @@ constexpr int kCount = int(std::size(kRows));
 constexpr int kVolumeStep = 5;
 
 bool is_quit(const Row& r) { return r.name == kQuit; }
+bool is_heading(const Row& r) { return !r.name && r.label; }
+bool is_volume(const Row& r) { return r.name && !std::strcmp(r.name, "volume"); }
 
 bool shown(const Row& r) {
     if (kPhone && r.name && !ffcc::phone::offered(r.name)) return false;
@@ -127,6 +131,25 @@ bool shown(const Row& r) {
     }
 }
 
+// The sections fold, all folded at the game's start; while it runs one stays as the player left it.
+bool g_unfolded[kCount] = {};             // by the heading's row
+
+int heading_of(int i) {                   // the heading a row is under, or -1: the rule and Quit game are under none
+    for (; i >= 0; --i)
+        if (!kRows[i].name) return kRows[i].label ? i : -1;
+    return -1;
+}
+
+bool listed(int i) {                      // in the list as it stands
+    const int h = heading_of(i);
+    if (h < 0) return shown(kRows[i]);
+    if (h != i) return g_unfolded[h] && shown(kRows[i]);
+    for (int k = i + 1; k < kCount && kRows[k].name; ++k)
+        if (shown(kRows[k])) return true;
+    return false;                         // a heading with nothing under it here
+}
+bool choosable(int i) { return (kRows[i].name || is_heading(kRows[i])) && listed(i); }
+
 // ---- the state ---------------------------------------------------------------------------------------
 enum Dir { kNone, kUp, kDown, kLeft, kRight };
 
@@ -135,7 +158,7 @@ std::string g_user, g_disc, g_layout;     // g_layout: the controllers have it n
 void (*g_apply)(const char*) = nullptr;
 in::LayerId g_layer = in::kInvalidLayerId;
 bool g_open = false, g_accept = false, g_raw = false;
-int g_focus = 1, g_redraw = 0;
+int g_focus = 0, g_redraw = 0;
 float g_scroll = 0;
 uint64_t g_click_at = 0;                  // the right stick's click went down (0: it isn't)
 in::SourceId g_click_by = 0;
@@ -205,7 +228,7 @@ std::vector<std::string> values_for(const Row& r) {
 
 std::string shown_value(const Row& r) {
     const std::string v = value_of(r);
-    if (!is_packs(r) || v == "off") return ffcc::options::value_text(v);
+    if (!is_packs(r) || v == "off") return ffcc::options::value_text(r.name, v);
     if (v != "on") return ffcc::texpacks::folder_name(v);
     if (g_packs.empty() || g_packs[0].value != "on") return "off";   // nothing there to load
     return g_packs.size() == 1 ? v : g_packs[0].name;
@@ -292,7 +315,10 @@ void set(const Row& r, const std::string& v) {
     else if (n == "tv_radar" || n == "bonus_condition") {
         ffcc::hud::radar::reread();
         if (ffcc::hud::radar::bonus_shown()) ffcc::hud::menuart::load();   // once
-    } else if (n == "gba_stats" || n == "gba_bonus" || n == "gba_bonus_font") ffcc::panes::reread();
+    } else if (n == "gba_stats" || n == "gba_bonus" || n == "gba_bonus_font" || n == "gba_map_label") {
+        ffcc::panes::reread();
+        if (ffcc::panes::bonus_lettered()) ffcc::hud::menuart::load();   // once
+    }
     else if (n == "mes_windows") port_mes_windows_changed();
     else if (n == "controls_layout") {}   // after_pump: not under the event that asked for it
     else {
@@ -320,8 +346,15 @@ void answer() {
     quit_now();
 }
 
-void step(int by, bool wrap) {
+void fold(int heading, bool folded) {
+    if (g_unfolded[heading] == !folded) return;
+    g_unfolded[heading] = !folded;
+    ffcc::status::push("options_menu_folds", (std::string(folded ? "-" : "+") + kRows[heading].label).c_str());
+}
+
+void step(int by, bool wrap) {   // wrap: Return, A or a tap, which goes round
     const Row& r = kRows[g_focus];
+    if (is_heading(r)) return fold(g_focus, wrap ? g_unfolded[g_focus] : by < 0);
     if (!r.name) return;
     if (is_quit(r)) {
         if (wrap) g_ask = true, g_yes = g_pulled = false;
@@ -348,7 +381,7 @@ void move(int by, bool around) {   // around: up from the first row is the last
             if (!around) return;
             i = i < 0 ? kCount - 1 : 0;
         }
-        if (kRows[i].name && shown(kRows[i])) {
+        if (choosable(i)) {
             g_focus = i;
             return;
         }
@@ -390,8 +423,8 @@ void set_open(bool on, const char* by) {
     g_spots.clear();
     ffcc::droid::menu(on);
     if (on) {
-        if (is_quit(kRows[g_focus])) g_focus = 1;
-        while (!kRows[g_focus].name || !shown(kRows[g_focus])) g_focus = g_focus + 1 < kCount ? g_focus + 1 : 1;
+        if (is_quit(kRows[g_focus])) g_focus = 0;
+        while (!choosable(g_focus)) g_focus = (g_focus + 1) % kCount;
         g_packs = ffcc::texpacks::find(g_user);
         ffcc::status::count("options_menu", "opened");
     } else {
@@ -455,9 +488,9 @@ void pointer(const in::InputEvent::PointerChanged& e) {
     for (const Spot& s : g_spots) {
         if (p.x < s.a.x || p.x >= s.b.x || p.y < s.a.y || p.y >= s.b.y) continue;
         g_focus = s.row;
-        if (e.phase == Phase::Down && is_quit(kRows[s.row])) return step(1, true);
+        if (e.phase == Phase::Down && (is_quit(kRows[s.row]) || is_heading(kRows[s.row]))) return step(1, true);
         if (e.phase != Phase::Down || p.x < s.left - s.beyond || p.x > s.right + s.beyond) return;
-        if (!std::strcmp(kRows[s.row].name, "volume")) g_drag = s.row, drag(p.x);
+        if (is_volume(kRows[s.row])) g_drag = s.row, drag(p.x);
         else step(p.x < (s.left + s.right) * 0.5f ? -1 : 1, false);
         return;
     }
@@ -469,11 +502,11 @@ void finger(const in::InputEvent::PointerChanged& e) {
     Finger& f = g_finger;
     if (e.phase == Phase::Down) {
         for (const Spot& s : g_spots)
-            if (!g_ask && p.x >= s.a.x && p.x < s.b.x && p.y >= s.a.y && p.y < s.b.y) ffcc::played::input("touched: %s", is_quit(kRows[s.row]) ? "Quit game" : g_info[kRows[s.row].name].label.c_str());
+            if (!g_ask && p.x >= s.a.x && p.x < s.b.x && p.y >= s.a.y && p.y < s.b.y) ffcc::played::input("touched: %s", kRows[s.row].label ? kRows[s.row].label : g_info[kRows[s.row].name].label.c_str());
         if (f.down) return;
         f = Finger{true, false, e.pointer, p, g_scroll, -1};
         for (const Spot& s : g_spots)
-            if (!g_ask && !std::strcmp(kRows[s.row].name, "volume") && p.x >= s.left - s.beyond && p.x <= s.right + s.beyond && p.y >= s.a.y && p.y < s.b.y) f.slider = s.row;
+            if (!g_ask && is_volume(kRows[s.row]) && p.x >= s.left - s.beyond && p.x <= s.right + s.beyond && p.y >= s.a.y && p.y < s.b.y) f.slider = s.row;
         return;
     }
     if (!f.down || e.pointer != f.id) return;
@@ -819,7 +852,25 @@ void compose() {
     SDL_Rect safe{};
     if (kPhone) SDL_GetWindowSafeArea(aurora_get_window(), &safe);   // the camera's hole
     const float edge = px(kPhone ? 8 : 20);
-    const ImVec2 a(edge + native(SDL_FPoint{float(safe.x), 0}).x, edge), b(a.x + wide, high - edge);
+    const ImVec2 a(edge + native(SDL_FPoint{float(safe.x), 0}).x, edge);
+    ImVec2 b(a.x + wide, high - edge);
+    const float x0 = a.x + px(38), x1 = b.x - px(36), bh = std::max(px(28), finger);   // bh: Quit, Cancel
+    const float foot = kPhone && g_ask ? px(40) + bh : px(66);
+    const float top = a.y + px(34), rh = kPhone ? std::max(px(36), finger) : px(29), fs = px(18), ss = px(14);
+    const float v0 = x0 + px(176), v1 = v0 + px(kPhone ? 220 : 150);   // the value's column
+    const float ar = px(kPhone ? 11 : 6), inset = px(kPhone ? 20 : 7), beyond = px(kPhone ? 14 : 0);   // an arrow, and how far in it is
+
+    // scrolled so that the chosen row is in sight, with its heading or a neighbour
+    const auto tall = [&](const Row& r) { return r.name || r.label ? rh : px(15); };
+    float y = 0, at = 0, next = 0;
+    for (int i = 0; i < kCount; ++i) {
+        if (!listed(i)) continue;
+        if (i == g_focus) at = y;
+        y += tall(kRows[i]);
+        if (i > g_focus && choosable(i) && !next) next = y - at - rh;   // up to the next row's end: a line may be between
+    }
+    b.y = std::min(b.y, top + y + foot + px(32));   // as high as what is unfolded, up to the whole picture
+    const float bottom = b.y - px(32) - foot;
     g_sheet = {0, a, b, 0, 0};
     ffcc::skin::panel(dl, a, b);
     if (kPhone) {
@@ -829,36 +880,32 @@ void compose() {
         dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ink(ffcc::skin::kInk), px(2));
         dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), ink(ffcc::skin::kInk), px(2));
     }
-    const float x0 = a.x + px(38), x1 = b.x - px(36), bh = std::max(px(28), finger);   // bh: Quit, Cancel
-    const float foot = kPhone && g_ask ? px(40) + bh : px(66);
-    const float top = a.y + px(34), bottom = b.y - px(32) - foot, rh = kPhone ? std::max(px(36), finger) : px(29), fs = px(18), ss = px(14);
-    const float v0 = x0 + px(176), v1 = v0 + px(kPhone ? 220 : 150);   // the value's column
-    const float ar = px(kPhone ? 11 : 6), inset = px(kPhone ? 20 : 7), beyond = px(kPhone ? 14 : 0);   // an arrow, and how far in it is
-
-    // scrolled so that the chosen row is in sight, with its heading or a neighbour
-    const auto tall = [&](const Row& r) { return r.name ? rh : r.label ? px(kPhone ? 36 : 29) : px(15); };
-    float y = 0, at = 0, next = 0;
-    for (int i = 0; i < kCount; ++i) {
-        if (!shown(kRows[i])) continue;
-        if (i == g_focus) at = y;
-        y += tall(kRows[i]);
-        if (i > g_focus && kRows[i].name && !next) next = y - at - rh;   // up to the next row's end: a line may be between
-    }
     const float view = bottom - top, most = std::max(0.0f, y - view);
     if (!g_pulled) g_scroll = std::clamp(g_scroll, std::max(0.0f, at + rh + std::max(next, rh) - view), std::max(0.0f, at - rh));
     g_scroll = std::clamp(g_scroll, 0.0f, most);
 
+    const float in = px(kPhone ? 24 : 20);   // the arrow of a heading, and as far in the rows under it
     g_spots.clear();
     dl->PushClipRect(ImVec2(a.x, top), ImVec2(b.x, bottom), true);
     y = top - g_scroll;
     for (int i = 0; i < kCount; ++i) {
         const Row& r = kRows[i];
-        if (!shown(r)) continue;
+        if (!listed(i)) continue;
         const float h = tall(r), ty = y + (h - fs) * 0.5f - px(2), cy = y + h * 0.5f;
         if (y + h > top && y < bottom) {
             if (!r.name) {
-                if (r.label) dl->AddText(font, fs, ImVec2(x0, ty), ink(ffcc::skin::kTitle), r.label);
-                const float w = r.label ? font->CalcTextSizeA(fs, FLT_MAX, 0, r.label).x + px(10) : 0;
+                float w = 0;
+                if (r.label) {
+                    if (i == g_focus && !g_ask && !port_closing())
+                        dl->AddRectFilled(ImVec2(x0 - px(6), y), ImVec2(x1 + px(2), y + rh), ink(ffcc::skin::rgb(0xFFF6DC), 0.62f), px(4));
+                    const float fr = px(kPhone ? 8 : 6);
+                    const ImVec2 c(x0 + px(4) + fr, cy);
+                    if (g_unfolded[i]) dl->AddTriangleFilled(ImVec2(c.x - fr, c.y - fr * 0.5f), ImVec2(c.x + fr, c.y - fr * 0.5f), ImVec2(c.x, c.y + fr * 0.7f), ink(ffcc::skin::kTitle));
+                    else arrow(dl, c, fr, true, ink(ffcc::skin::kTitle));
+                    dl->AddText(font, fs, ImVec2(x0 + px(4) + in, ty), ink(ffcc::skin::kTitle), r.label);
+                    w = px(4) + in + font->CalcTextSizeA(fs, FLT_MAX, 0, r.label).x + px(10);
+                    g_spots.push_back({i, ImVec2(x0 - px(6), std::max(y, top)), ImVec2(x1 + px(2), std::min(y + rh, bottom)), v0, v1});
+                }
                 const float ly = r.label ? cy + px(1) : y + std::round(h * 0.5f);
                 dl->AddLine(ImVec2(x0 + w, ly), ImVec2(x1, ly), ink(ffcc::skin::rgb(0x7B5C2C), 0.55f), std::max(1.0f, px(1)));
             } else if (is_quit(r)) {
@@ -870,7 +917,7 @@ void compose() {
                 const bool on = i == g_focus;
                 if (on) dl->AddRectFilled(ImVec2(x0 - px(6), y), ImVec2(x1 + px(2), y + rh), ink(ffcc::skin::rgb(0xFFF6DC), 0.62f), px(4));
                 const ImU32 text = ink(ffcc::skin::kInk, idle(r) ? 0.45f : 1.0f);
-                dl->AddText(font, fs, ImVec2(x0 + px(4), ty), text, g_info[r.name].label.c_str());
+                dl->AddText(font, fs, ImVec2(x0 + px(4) + in, ty), text, g_info[r.name].label.c_str());
                 const std::string v = shown_value(r);
                 if (!std::strcmp(r.name, "volume")) {
                     const float gy = kPhone ? std::round((rh - px(30)) * 0.5f) : px(3);
@@ -921,12 +968,12 @@ void compose() {
             dl->AddText(font, fs, ImVec2(std::round((q.x + z.x - w) * 0.5f), q.y + (bh - fs) * 0.5f - px(2)), ink(ffcc::skin::kInk), t);
             g_answers[i] = {i, q, z, 0, 0};
         }
-    } else if (const Row& r = kRows[g_focus]; r.name && !is_quit(r) && std::strcmp(r.name, "volume")) {
+    } else if (const Row& r = kRows[g_focus]; r.name && !is_quit(r) && !is_volume(r)) {
         const ffcc::options::Info& o = g_info[r.name];
         std::string d = ffcc::options::is_experimental(o, value_of(r)) ? "Experimental. " + o.desc : o.desc;
         if (idle(r)) d = "No texture pack found. Put one made for Dolphin in the game's user/textures folder";
         else if (is_packs(r) && value_of(r) != "off") d = shown_value(r) + ". " + d;   // the whole name: the column is narrow
-        if (!std::strcmp(r.name, "controls_layout")) d += ". Single buttons: the launcher's Controls page";
+        if (!std::strcmp(r.name, "controls_layout")) d += kPhone ? ". The buttons on the screen stay as they are" : ". Single buttons: the launcher's Controls page";
         dl->PushClipRect(ImVec2(x0, bottom), ImVec2(x1, b.y - px(26)), true);
         dl->AddText(small, ss, ImVec2(x0 + px(4), bottom + px(8)), ink(ffcc::skin::kDim), d.c_str(), nullptr, x1 - x0 - px(8));
         dl->PopClipRect();

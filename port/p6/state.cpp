@@ -436,7 +436,7 @@ Region* g_fault_regions[2] = {};   // the regions tracked by faults (ARAM; MEM1 
 // in the digest log (FFCC_RB_DIGEST_LOG, "# watch" lines)
 uintptr_t g_watch_page = 0;
 // arm64 Android tags heap pointers in their top byte, and a fault's address comes without it: ARAM (malloc'd) is compared
-// untagged. Without this no ARAM fault found its region (measured on a Pixel 11 Pro, 2026-12-30: a crash at the first one;
+// untagged. Without this no ARAM fault found its region (measured on a phone: a crash at the first one;
 // the emulator has no tags)
 #if defined(__ANDROID__) && defined(__aarch64__)
 constexpr uintptr_t kAddrBits = (uintptr_t(1) << 56) - 1;

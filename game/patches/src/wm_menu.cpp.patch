@@ -1,7 +1,7 @@
 diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 --- a/src/wm_menu.cpp
 +++ b/src/wm_menu.cpp
-@@ -29,4 +29,34 @@
+@@ -29,4 +29,35 @@
  #include "ffcc/mesmenu.h"
  #include "ffcc/file.h"
 +#if TARGET_PC
@@ -13,6 +13,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +// and their wmBackupParams through PortWmBackup, and WmWorldState's two [4] party copies keep seats
 +// 4-7 in side words. Otherwise the loops are the game's 4 and nothing else changes.
 +extern "C" short* port_wm_menu_party_seat(int which, int seat);   // which 0: original, 1: current
++extern "C" const char* port_party_waits(int connected, int chosen, int making);   // port/runtime/gba_pads.h
 +static inline int PortWmChans()
 +{
 +	return port_link_seats_exist() ? 8 : 4;
@@ -36,7 +37,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  
  #include <dolphin/gx.h>
-@@ -40,5 +70,8 @@
+@@ -40,5 +71,8 @@
  #include "ffcc/fontman.h"
  
 +#if !TARGET_PC
@@ -45,7 +46,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* !TARGET_PC */
  
  namespace std {
-@@ -567,5 +600,9 @@ void CMenuPcs::loadData()
+@@ -567,5 +601,9 @@ void CMenuPcs::loadData()
  #endif
  	m_menuResultCode = 0;
 +#if TARGET_PC
@@ -55,7 +56,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  
  	static char* tName[] = {
-@@ -848,8 +885,15 @@ void CMenuPcs::loadData()
+@@ -848,8 +886,15 @@ void CMenuPcs::loadData()
  
  	m_wmWorldState->m_menuMode = 0;
 +#if TARGET_PC
@@ -71,7 +72,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  
  #ifdef VERSION_GCCJGC
-@@ -1054,9 +1098,18 @@ inline void CMenuPcs::InitCSelCurPos()
+@@ -1054,9 +1099,18 @@ inline void CMenuPcs::InitCSelCurPos()
  {
  	signed char usedMask = 0;
 +#if TARGET_PC
@@ -90,7 +91,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if (slot < 0) {
  			m_wm.m_charaSelectData[i].m_currentSlot = -1;
-@@ -1067,5 +1120,9 @@ inline void CMenuPcs::InitCSelCurPos()
+@@ -1067,5 +1121,9 @@ inline void CMenuPcs::InitCSelCurPos()
  	}
  
 +#if TARGET_PC
@@ -100,7 +101,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if (m_wm.m_charaSelectData[i].m_currentSlot < 0) {
  			int slot;
-@@ -1189,5 +1246,9 @@ void CMenuPcs::destroyWorld()
+@@ -1189,5 +1247,9 @@ void CMenuPcs::destroyWorld()
  
  	GXSetCopyClear(Graphic.GetCopyClearColor(), 0x00FFFFFF);
 +#if TARGET_PC
@@ -110,7 +111,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  }
  
-@@ -1479,7 +1540,13 @@ void CMenuPcs::CalcMCardMenu()
+@@ -1479,7 +1541,13 @@ void CMenuPcs::CalcMCardMenu()
  		}
  		ClrMcList();
 +#if TARGET_PC
@@ -124,7 +125,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		m_wmWorldState->m_flag0A = 0;
  		m_wmWorldState->m_worldReady = 1;
-@@ -2056,7 +2123,13 @@ void CMenuPcs::CalcLoadMenu()
+@@ -2056,7 +2124,13 @@ void CMenuPcs::CalcLoadMenu()
  		ClrMcList();
  
 +#if TARGET_PC
@@ -138,7 +139,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if (m_wmWorldState->m_menuMode == 8 && m_cmakeWorkCardChannel != 0) {
  			m_mcCtrl.SetSlot((int)m_cmakeWorkCardChannel - 1);
-@@ -2426,8 +2499,15 @@ void CMenuPcs::CalcLoadMenu()
+@@ -2426,8 +2500,15 @@ void CMenuPcs::CalcLoadMenu()
  
  				if (m_wmWorldState->m_menuMode != 8) {
 +#if TARGET_PC
@@ -154,7 +155,43 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				}
  			}
-@@ -4612,7 +4692,13 @@ void CMenuPcs::SetWorldParam(int code, int value)
+@@ -3597,5 +3678,35 @@ void CMenuPcs::DrawCMakeMenu()
+ 			const int textIndex = static_cast<int>(m_wmHelpTimer / 0x5A);
+ #endif
++#if TARGET_PC
++			// the option party_start=hold: who the party waits for, in place of these lines (drawn only)
++			char* waits = 0;
++			int seats[3] = {0};   // connected, chosen, making a character
++			for (int i = 0; i < PortWmChans(); i++) {
++				const WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
++				if (entry.m_connected != 0) seats[0] |= 1 << i;
++				if (entry.m_confirmed != 0) seats[1] |= 1 << i;
++				if (entry.m_cmakePending != 0) seats[2] |= 1 << i;
++			}
++			if (m_wmWorldState->m_mainState == 2 && m_wmWorldState->m_nextMenuMode == 0 &&
++			    Game.m_gameWork.m_menuStageMode == 0 && m_menuWindowInfo->state == 3) {
++				waits = const_cast<char*>(port_party_waits(seats[0], seats[1], seats[2]));
++			}
++#endif /* TARGET_PC */
+ 			const float* pY = &FLOAT_803317D0;
++#if TARGET_PC
++			if (waits != 0) {
++				DrawFont2(static_cast<int>(CalcCenteringPos2(waits, 0.800000011920929f, FLOAT_803313e8)),
++				          static_cast<int>(*pY),
++				          CColor(0xFF, 0xFF, 0xFF, static_cast<unsigned char>(textAlpha)).color, 7,
++				          waits, 0.800000011920929f, FLOAT_803313e8, FLOAT_803313e8);
++				// the font keeps where its last text ended, which the other players' games compare: the game's own line
++				// after it, without height, leaves it as they have it
++				DrawFont2(static_cast<int>(CalcCenteringPos2(textList[textIndex], 0.800000011920929f, FLOAT_803313e8)),
++				          static_cast<int>(*pY),
++				          CColor(0xFF, 0xFF, 0xFF, static_cast<unsigned char>(textAlpha)).color, 7,
++				          textList[textIndex], 0.800000011920929f, 0.0f, FLOAT_803313e8);
++				m_fonts[0]->SetScaleY(FLOAT_803313e8);
++			} else
++#endif /* TARGET_PC */
+ 			DrawFont2(static_cast<int>(CalcCenteringPos2(textList[textIndex], 0.800000011920929f, FLOAT_803313e8)),
+ 			          static_cast<int>(*pY),
+@@ -4612,7 +4723,13 @@ void CMenuPcs::SetWorldParam(int code, int value)
  		int i = 0;
  		do {
 +#if TARGET_PC
@@ -168,7 +205,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		break;
  	}
-@@ -6250,5 +6336,9 @@ void CMenuPcs::CalcChara()
+@@ -6250,5 +6367,9 @@ void CMenuPcs::CalcChara()
  	unsigned int selectedMask = 0;
  
 +#if TARGET_PC
@@ -178,7 +215,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if (m_wm.m_charaSelectData[i].m_connected == 1) {
  			selectedMask |= 1u << static_cast<unsigned int>(m_wm.m_charaSelectData[i].m_currentSlot);
-@@ -6451,5 +6541,9 @@ void CMenuPcs::PCAnimCtrl()
+@@ -6451,5 +6572,9 @@ void CMenuPcs::PCAnimCtrl()
  
  	selectedMask = 0;
 +#if TARGET_PC
@@ -188,7 +225,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if (charaSelect[j].m_connected != 0 && charaSelect[j].m_confirmed != 0) {
  			selectedMask |= 1 << charaSelect[j].m_currentSlot;
-@@ -6551,5 +6645,9 @@ void CMenuPcs::DrawChara()
+@@ -6551,5 +6676,9 @@ void CMenuPcs::DrawChara()
  
  		int selectedMask = 0;
 +#if TARGET_PC
@@ -198,7 +235,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[chan];
  			const int slot = entry.m_currentSlot;
-@@ -6652,6 +6750,11 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6652,6 +6781,11 @@ void CMenuPcs::CalcCharaSelect()
  	CCaravanWork* work;
  
 +#if TARGET_PC
@@ -210,7 +247,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  	int requestCancel;
  	int requestFinalize;
-@@ -6677,5 +6780,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6677,5 +6811,9 @@ void CMenuPcs::CalcCharaSelect()
  	requestCancel = 0;
  	requestFinalize = 0;
 +#if TARGET_PC
@@ -220,7 +257,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
  
-@@ -6687,5 +6794,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6687,5 +6825,9 @@ void CMenuPcs::CalcCharaSelect()
  		}
  
 +#if TARGET_PC
@@ -230,7 +267,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		if ((entry.m_padType == 0x09000000) || (entry.m_padType == -0x74F00000) ||
  		    (entry.m_padType == -0x78000000)) {
-@@ -6696,5 +6807,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6696,5 +6838,9 @@ void CMenuPcs::CalcCharaSelect()
  			}
  		} else {
 +#if TARGET_PC
@@ -240,7 +277,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		}
  
-@@ -6714,10 +6829,18 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6714,10 +6860,18 @@ void CMenuPcs::CalcCharaSelect()
  	if (m_menuWindowInfo->state != 3) {
  		unsigned short anyTrig;
 +#if TARGET_PC
@@ -259,7 +296,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
  				if (entry.m_confirmed != 0) {
-@@ -6745,5 +6868,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6745,5 +6899,9 @@ void CMenuPcs::CalcCharaSelect()
  #else
  		pendingMask = 0;
 +#if TARGET_PC
@@ -269,7 +306,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			if (Game.m_gameWork.m_menuStageMode != 0) {
  				break;
-@@ -6754,5 +6881,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6754,5 +6912,9 @@ void CMenuPcs::CalcCharaSelect()
  		}
  
 +#if TARGET_PC
@@ -279,7 +316,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			if (Game.m_gameWork.m_menuStageMode != 0) {
  				break;
-@@ -6761,5 +6892,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6761,5 +6923,9 @@ void CMenuPcs::CalcCharaSelect()
  
  			if (entry.m_connected == 0) {
 +#if TARGET_PC
@@ -289,7 +326,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  #ifdef VERSION_GCCP01
  				if (entry.m_cmakeReady == 1) {
-@@ -6786,6 +6921,11 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6786,6 +6952,11 @@ void CMenuPcs::CalcCharaSelect()
  					ChgModel(entry.m_currentSlot, -1, -1, -1);
  				}
 +#if TARGET_PC
@@ -301,7 +338,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			}
  		}
-@@ -6817,5 +6957,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6817,5 +6988,9 @@ void CMenuPcs::CalcCharaSelect()
  		int connectedCount = 0;
  		int readyMask;
 +#if TARGET_PC
@@ -311,7 +348,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
  			if (entry.m_connected != 0) {
-@@ -6838,7 +6982,13 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6838,7 +7013,13 @@ void CMenuPcs::CalcCharaSelect()
  		}
  
 +#if TARGET_PC
@@ -325,7 +362,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		for (; i >= 0; i--, pRep--, pTrig--) {
  			WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
-@@ -6923,5 +7073,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6923,5 +7104,9 @@ void CMenuPcs::CalcCharaSelect()
  							Sound.PlaySe(4, 0x40, 0x7F, 0);
  						} else {
 +#if TARGET_PC
@@ -335,7 +372,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  								if (i != other && m_wm.m_charaSelectData[other].m_cmakePending != 0 &&
  								    m_wm.m_charaSelectData[other].m_currentSlot == entry.m_currentSlot) {
-@@ -6930,9 +7084,17 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6930,9 +7115,17 @@ void CMenuPcs::CalcCharaSelect()
  								}
  							}
 +#if TARGET_PC
@@ -353,7 +390,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  									entry.m_cmakePending = 1;
  								}
-@@ -6941,5 +7103,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6941,5 +7134,9 @@ void CMenuPcs::CalcCharaSelect()
  						}
  					} else {
 +#if TARGET_PC
@@ -363,7 +400,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  							if (i != other && m_wm.m_charaSelectData[other].m_confirmed != 0 &&
  							    m_wm.m_charaSelectData[other].m_currentSlot == entry.m_currentSlot) {
-@@ -6948,5 +7114,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6948,5 +7145,9 @@ void CMenuPcs::CalcCharaSelect()
  							}
  						}
 +#if TARGET_PC
@@ -373,7 +410,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  							if (work->m_caravanLocalFlags != 0) {
  								if (Game.m_gameWork.m_menuStageMode != 0) {
-@@ -6985,5 +7155,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -6985,5 +7186,9 @@ void CMenuPcs::CalcCharaSelect()
  		if (requestCancel) {
  			int anySelected = 0;
 +#if TARGET_PC
@@ -383,7 +420,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				if ((m_wm.m_charaSelectData[i].m_confirmed != 0) || (m_wm.m_charaSelectData[i].m_cmakePending != 0)) {
  					anySelected = 1;
-@@ -7002,10 +7176,18 @@ void CMenuPcs::CalcCharaSelect()
+@@ -7002,10 +7207,18 @@ void CMenuPcs::CalcCharaSelect()
  		if (requestFinalize) {
  			int activeCount = 0;
 +#if TARGET_PC
@@ -402,7 +439,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				if (m_wm.m_charaSelectData[i].m_cmakePending != 0) {
  					activeCount = 0;
-@@ -7026,5 +7208,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -7026,5 +7239,9 @@ void CMenuPcs::CalcCharaSelect()
  
  		int finishedMask = 0;
 +#if TARGET_PC
@@ -412,7 +449,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			if (m_wm.m_charaSelectData[i].m_confirmed != 0) {
  				finishedMask |= 1 << i;
-@@ -7035,5 +7221,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -7035,5 +7252,9 @@ void CMenuPcs::CalcCharaSelect()
  			m_wmWorldState->m_delay = 10;
  		} else {
 +#if TARGET_PC
@@ -422,7 +459,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				if (m_wm.m_charaSelectData[i].m_connected == 0 && m_wm.m_charaSelectData[i].m_disconnectTime < 0x1E) {
  					readyMask |= 1 << i;
-@@ -7050,5 +7240,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -7050,5 +7271,9 @@ void CMenuPcs::CalcCharaSelect()
  			GbaQue.SetControllerMode(1);
  #endif
 +#if TARGET_PC
@@ -432,7 +469,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  				WmCharaSelectEntry& entry = m_wm.m_charaSelectData[i];
  				if (entry.m_cmakePending != 0) {
-@@ -7061,5 +7255,9 @@ void CMenuPcs::CalcCharaSelect()
+@@ -7061,5 +7286,9 @@ void CMenuPcs::CalcCharaSelect()
  					entry.m_cmakeReady = entry.m_cmakePending = entry.m_confirmed = retry = 0;
  					for (; retry < 10; retry++) {
 +#if TARGET_PC
@@ -442,7 +479,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  							break;
  						}
-@@ -7143,5 +7341,9 @@ void CMenuPcs::DrawCharaName()
+@@ -7143,5 +7372,9 @@ void CMenuPcs::DrawCharaName()
  	activeMask = 0;
  	pendingMask = 0;
 +#if TARGET_PC
@@ -452,7 +489,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		const WmCharaSelectEntry* entry = &selectEntries[i];
  		if (entry->m_connected != 0) {
-@@ -7319,5 +7521,9 @@ void CMenuPcs::DrawCMLife()
+@@ -7319,5 +7552,9 @@ void CMenuPcs::DrawCMLife()
  	int i;
  	unsigned int readyMask = 0;
 +#if TARGET_PC
@@ -462,7 +499,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		const WmCharaSelectEntry& entry = m_wm.m_charaSelectData[slot];
  		if (entry.m_connected != 0 && entry.m_cmakePending == 0 && entry.m_cmakeReady == 0) {
-@@ -7622,6 +7828,11 @@ void CMenuPcs::WMChgMenu()
+@@ -7622,6 +7859,11 @@ void CMenuPcs::WMChgMenu()
  
  #ifndef VERSION_GCCJGC
 +#if TARGET_PC
@@ -474,7 +511,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			}
  #endif
-@@ -7639,6 +7850,11 @@ void CMenuPcs::WMChgMenu()
+@@ -7639,6 +7881,11 @@ void CMenuPcs::WMChgMenu()
  	case 0: {
  		if (m_wmWorldState->m_menuMode == 4) {
 +#if TARGET_PC
@@ -486,7 +523,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  			}
  			m_wmMoveMenuActive = 1;
-@@ -7704,9 +7920,18 @@ void CMenuPcs::WMChgMenu()
+@@ -7704,9 +7951,18 @@ void CMenuPcs::WMChgMenu()
  inline void CMenuPcs::SetParty()
  {
 +#if TARGET_PC
@@ -505,7 +542,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  	}
  }
-@@ -7836,5 +8061,9 @@ inline void CMenuPcs::SetMakeChara(int channel)
+@@ -7836,5 +8092,9 @@ inline void CMenuPcs::SetMakeChara(int channel)
  {
  	GbaCMakeInfo info;
 +#if TARGET_PC
@@ -515,7 +552,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  
  	int caravanSlot = info.m_playerSlot;
-@@ -8050,9 +8279,17 @@ void CMenuPcs::CalcMainMenuSub()
+@@ -8050,9 +8310,17 @@ void CMenuPcs::CalcMainMenuSub()
  				} else if ((btn & 0x200) != 0) {
  					m_wmMenuRotation = m_wmMenuTargetRotation;
 +#if TARGET_PC
@@ -533,7 +570,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  							n++;
  						}
-@@ -8265,17 +8502,40 @@ void CMenuPcs::CalcMainMenuSub()
+@@ -8265,17 +8533,40 @@ void CMenuPcs::CalcMainMenuSub()
  inline void CMenuPcs::ChkSelectParty()
  {
 +#if TARGET_PC
@@ -574,7 +611,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  		}
  	}
-@@ -9006,5 +9266,11 @@ inline void CMenuPcs::DrawHelpBase(int texture, float alpha)
+@@ -9006,5 +9297,11 @@ inline void CMenuPcs::DrawHelpBase(int texture, float alpha)
  	MenuPcs.SetTexture(static_cast<CMenuPcs::TEX>(texture));
  	float height = 40.0f;
 +#if TARGET_PC
@@ -586,7 +623,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  }
  
-@@ -9926,4 +10192,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
+@@ -9926,4 +10223,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
  	AlphaNormal();
  
 +#if TARGET_PC
@@ -594,7 +631,7 @@ diff --git a/src/wm_menu.cpp b/src/wm_menu.cpp
 +#endif /* TARGET_PC */
  	GXBegin(GX_QUADS, GX_VTXFMT0, 4);
  	float tall = 448.0f;
-@@ -9934,4 +10203,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
+@@ -9934,4 +10234,7 @@ void CMenuPcs::DrawFilter(unsigned char r, unsigned char g, unsigned char b, uns
  	GXPosition3f32(wide, tall, zero);
  	GXPosition3f32(zero, tall, zero);
 +#if TARGET_PC

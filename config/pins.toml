@@ -399,6 +399,10 @@ dawn_prebuilt = { file = "dawn-linux-x86_64.tar.gz", sha256 = "2a4523426ab9b3a89
 nod_prebuilt = { file = "libnod-linux-x86_64.tar.gz", sha256 = "920adb1d2386c8728e0521f8d52809057c04bd46913433a0000ee0931d08d69f", size = 8401649, url = "https://github.com/encounter/nod/releases/download/v2.0.0-alpha.12/libnod-linux-x86_64.tar.gz", cmake = "AURORA_NOD_PACKAGE_URL" }
 sdl3_source = { file = "SDL3-3.4.20.tar.gz", sha256 = "f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f", size = 15656494, url = "https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz", cmake = "FETCHCONTENT_SOURCE_DIR_SDL" }
 
+[android]
+# The certificate every Android version is signed with (its SHA-256, as in 1.8, the first one): an update installs over it only with this key.
+signer = "9a4e7d656e25a96adabc0a6de04358af9bbbbf51f404dfe77976b53b49a3897f"
+
 [android.nod]
 # nod for Android has no prebuilt: tools/android/build.py builds it offline from its source at the tag of [aurora.packages]
 # nod_prebuilt and the crates its release carries. Both lie in <artifacts>/android/dl/. commit: the one in the source archive.

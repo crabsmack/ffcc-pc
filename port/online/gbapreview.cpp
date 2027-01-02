@@ -351,13 +351,13 @@ void fit(const std::vector<uint32_t>& from, int w, int h, int tw, int th, std::v
 // Player c's picture as the panes make it, w x h window pixels large: its texture
 ImTextureID picture(int c, int w, int h, bool right, bool line, const Look& look, int set = 0) {
     Page::Drawn& d = g_page->drawn[c + set * kPlayers];
-    const std::string of = std::string(line ? "line" : look.panels ? "panels" : "whole") + std::to_string(w) + (right ? "r" : "l") + (look.stats ? "s" : "-") + (look.bonus_on_map ? "m" : "-");
+    const std::string of = std::string(line ? "line" : look.panels ? "panels" : "whole") + std::to_string(w) + (right ? "r" : "l") + (look.stats ? "s" : "-") + (look.hearts ? "h" : look.bonus_on_map ? "m" : "-") + (look.label ? "n" : "-");
     if (d.of == of) return d.tex;
     d.of = of;
     const Shown& s = g_page->data.player[c];
     if (line || look.panels) {
         d.picture = s.taken;   // drawing edits what was taken
-        panels::draw(d.picture, right, line, {look.stats, look.bonus_on_map, line});
+        panels::draw(d.picture, right, line, {look.stats, look.bonus_on_map, line, look.hearts, look.label});
     } else {
         d.picture.pixels = s.whole;
     }
@@ -447,7 +447,8 @@ bool draw_screen(ImDrawList* list, const ImVec2& at, const ImVec2& size, const L
         draw_shared(list, at, size, look, s * f, close ? 2 : 1);
         return true;
     }
-    const int lines = look.panels && look.bonus_on_map && !look.stats ? panes::layout::kStatusH : panels::kH;
+    const bool hearts = look.panels && look.hearts;
+    const int lines = look.panels && (hearts || (look.bonus_on_map && !look.stats)) ? panes::layout::kStatusH : panels::kH;
     for (int chan = 0; chan < (look.one ? 1 : kPlayers); ++chan) {
         float r[4];
         const float area[4] = {0, 0, float(kW720), float(kH720)};
@@ -455,6 +456,10 @@ bool draw_screen(ImDrawList* list, const ImVec2& at, const ImVec2& size, const L
         else panes::layout::rect(chan, kW720, kH720, s, !look.corner, false, look.one, lines, true, look.one ? 0 : lines, !look.one, r);
         const float x = std::round(at.x + r[0] * f), y = std::round(at.y + r[1] * f), w = std::round(r[2] * f), h = std::round(r[3] * f);
         if (const ImTextureID tex = picture(chan, int(w), int(h), chan & 1, false, look, close ? 2 : 1)) list->AddImage(tex, ImVec2(x, y), ImVec2(x + w, y + h));
+    }
+    if (hearts) {
+        const float whole[4] = {at.x, at.y, size.x, size.y};
+        for (int chan = 0; chan < kPlayers; ++chan) panes::bonus_text(list, g_page->font[look.font == "thin"], kBonus[chan], chan, whole, size.y / 448.0f, 1.0f);
     }
     return true;
 }

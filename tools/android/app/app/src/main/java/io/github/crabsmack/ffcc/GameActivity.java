@@ -32,6 +32,7 @@ public class GameActivity extends SDLActivity {
     /** args: the game's flags or the launcher's; null: a test's dev.env decides (app_main.cpp). */
     static native void nativeFiles(String dir, String disc, String name, String about, String[] args);
     private static final int OPTIONS_MENU = 0x8000;   // android_app.cpp's menu()
+    private static native String nativeWhy();   // why libffcc.so didn't load; null: it did
     static String library;   // libffcc.so, for app_main.cpp's JNI_OnLoad
     private TouchControls touch;
     private boolean over;   // the game ended, or Android ended it, while the player was away; the icon brings back only this screen
@@ -76,8 +77,8 @@ public class GameActivity extends SDLActivity {
             return null;
         } catch (Refill.Mismatch e) {
             return "This disc image has changed. Choose it again.";
-        } catch (IOException | RuntimeException e) {
-            Log.e("ffcc", "refill", e);
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            Report.failed(c, e);
             return dir.getUsableSpace() < 100_000_000 ? "The phone's storage is full. Free some space, then try again." : "This file can't be read.";
         }
     }
@@ -93,6 +94,21 @@ public class GameActivity extends SDLActivity {
         } catch (IOException e) {
             return true;
         }
+    }
+
+    /** SDL shows what is thrown here, and only here: without the game's library its next call would end the app. */
+    static void loaded(Context c) {
+        String why = nativeWhy();
+        if (why == null) return;
+        UnsatisfiedLinkError e = new UnsatisfiedLinkError(why);
+        Report.failed(c, e);
+        throw e;
+    }
+
+    @Override
+    public void loadLibraries() {
+        super.loadLibraries();
+        loaded(this);
     }
 
     @Override
@@ -146,6 +162,7 @@ public class GameActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle state) {
+        Report.watch(this);
         Uri disc = getIntent().getData();
         complete(this, disc);   // done already, unless Android brings back a game from before an update of the app
         over = state != null;

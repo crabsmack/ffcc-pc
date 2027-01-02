@@ -43,9 +43,9 @@ GBA fast boot, which only shortens the GBAs' start.
 | Anisotropy (`anisotropy`) | `off`, `4x`, `16x` | sharper floors and paths into the distance |
 | Draw distance (`draw_distance`) | `off`, `far` | keeps distant monsters drawn instead of fading them out |
 | Shadow resolution (`shadow_resolution`) | `game`, `auto`, `2x`, `4x`, `8x` | smoother shadow edges |
-| Lighting (`lighting`) | `vertex`, `pixel` | `pixel` lights torches, lamps and spells per pixel (experimental) |
-| Resampler (`resampler`) | `bilinear`, `area` | how a picture larger than the window is scaled down |
-| Lens flare (`lens_flare`) | `off`, `occluded` | lens flares hidden behind scenery, as on the console |
+| Lighting (`lighting`) | `vertex` (shown as original), `pixel` (per pixel) | `pixel`: torches, lamps and spells light the scene more smoothly (experimental) |
+| Resampler (`resampler`) | `bilinear` (shown as simple), `area` (smooth) | how a picture larger than the window is scaled down |
+| Lens flare (`lens_flare`) | `off`, `occluded` (shown as on) | lens flares hidden behind scenery, as on the console |
 | Movie filter (`movie_filter`) | `game`, `smooth` | the opening movie's scaling |
 | FXAA (`fxaa`), Sharpen (`sharpen`), Color space (`color_space`), Gamma (`gamma`), CRT (`crt`) | see the launcher | effects on the finished picture, all off by default |
 | Graphics warm-up (`pipeline_warmup`) | `off`, `on` | compiles the shaders it knows before the game starts, so nothing pops in |
@@ -57,11 +57,13 @@ GBA fast boot, which only shortens the GBAs' start.
 | GBA online (`gba_online`) | `own`, `shared`, `all` | online: only your own GBA, one shared map, or everyone's |
 | GBA map place (`gba_map_place`) | `bottom`, `top` | where the shared map sits, in the middle of the picture |
 | GBA own place (`gba_own_place`) | `bottom`, `top`, `side` | online: where your own GBA screen sits (`side`: by your hearts) |
+| Start without everyone (`party_start`) | `hold`, `press` | multiplayer, choosing characters: `hold` asks you to hold Start while somebody hasn't chosen yet. `press`: as in the original, one press starts without them |
 | GBA menu close (`gba_menu_close`) | `map`, `stay` | `map`: the menu button opens your menu straight away, and closing it goes back to the map. `stay`: as in the original, your GBA stays on the section you closed, and B there opens the menu |
 | GBA stats (`gba_stats`) | `hidden`, `shown` | the strength, defence and magic panel beside the map and menus. Hidden, it still shows on the Equip screen |
-| GBA bonus (`gba_bonus`), GBA bonus font (`gba_bonus_font`) | see the launcher | where each player's bonus condition is written, and its lettering |
+| GBA bonus (`gba_bonus`), GBA bonus font (`gba_bonus_font`) | `hearts`, `map`, `below` | where each player's bonus condition is written, and its lettering. `hearts`: by their hearts, online the other players' too. `map`, `below`: only on or under their own map |
+| GBA map name (`gba_map_label`) | `on`, `off` | names what your map shows. In a dungeon the game gives each player something else: the map, the monsters, the treasure or data on the last enemy hit |
 | Overlay scale (`overlay_scale`) | `auto`, `0.75`, `1.5`, `2` | the size of the maps, the GBA screens and the radar |
-| TV radar (`tv_radar`) | `off`, `faithful`, `all_in_one` | the GBA's radar in single player. `all_in_one` shows every monster and chest in range, more than the original did |
+| TV radar (`tv_radar`) | `off`, `faithful` (shown as original), `all_in_one` | the GBA's radar in single player. `all_in_one` shows every monster and chest in range, more than the original did |
 | Bonus condition (`bonus_condition`) | `shown`, `hidden` | single player: what earns bonus points in this dungeon, by your hearts |
 | Volume (`volume`) | `100` to `0` | how loud the game is, from the title screen on, on top of the game's own sound settings |
 | Menu view (`menu_view`) | `native`, `large`, `off` | online: your menus (items, shops, the smithy) over the whole window, as an enlarged GBA screen, or on the GBA screen as it is. Several players on one PC use their GBAs' menus |
@@ -81,7 +83,7 @@ Online, the host's gameplay options apply to everyone; picture, HUD and key opti
 ## Keys
 
 - **Full screen:** F11, and again for the window. The window comes back as you left it: its size, its place (on Windows), maximized or full screen.
-- **Options during the game:** Esc, or hold the right stick's click. Offline the game pauses; online it goes on. Rows marked "next start" change
+- **Options during the game:** Esc, or hold the right stick's click. Open a section with Enter, A or a click. Offline the game pauses; online it goes on. Rows marked "next start" change
   when you start the game again. Single buttons are changed in the launcher.
   On Android it is the Options button, or Back.
 - **Screenshot:** F12.
@@ -105,6 +107,8 @@ use the whole window without pausing anyone. The `gba_` options above change all
 The [README](../README.md#controls) has the GBA's buttons on a controller and on player 1's keys. Player 2 can use the keypad: 8, 4, 5
 and 6 to move, 0 for A, . for B, + for Select, Enter for Start, 7 and 9 for L and R.
 
+The launcher works by controller too: the D-pad or left stick moves, A chooses, B goes back, and the shoulder buttons change the page.
+
 Controllers go to players in the order they are found, and an unplugged one's player waits for it.
 
 **GBA sound.** The GBA program's sound driver is in the GBA's BIOS. Without a BIOS dump of your own the GBAs are silent, and everything
@@ -117,7 +121,7 @@ environment variable `FFCC_GBA_BIOS` to its path.
 
 Two to four players, each with their own disc image. When a new version is out, the launcher shows an **Update** button: it downloads the version from GitHub, checks it,
 and opens again on it. Your saves, settings, mods and disc stay as they are, and if anything goes wrong the old version comes back. Nothing is installed
-until you press it. The launcher asks GitHub at most every six hours, unless you turn off "Check for new versions" on the Options page. A copy installed by
+until you press it. The launcher asks GitHub when it starts and every hour it stays open, unless you turn off "Check for new versions" on the Options page. A copy installed by
 RecompLauncher is updated there. Different versions can play together unless a release says otherwise; the launcher tells you when they can't.
 
 1. The host opens the launcher's Online page, chooses the save file, presses Host and gets a code to send to the others. Up to four can play; the host starts

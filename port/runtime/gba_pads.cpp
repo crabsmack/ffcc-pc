@@ -57,6 +57,24 @@ bool g_present_select[8];        // Select was held
 int g_present_open[8];           // > 0: fields left to wait for the GBA to have the keys; < 0: fields left to hold B
 constexpr int kOpenWait = 90, kOpenHold = 4;
 
+// The option party_start=hold (the players' default): at the title's character screen one Start begins the game for everyone as
+// soon as one player has chosen, and a friend still looking is left without a character. While somebody hasn't chosen, a Start
+// counts once it has been held for a second. Only a key, as the above. The screen says who it waits for (wm_menu.cpp
+// DrawCMakeMenu asks for the line, and that tells this that the screen is up). Named g_present_* to stay out of the snapshots
+bool g_present_holds = false;
+int g_present_waits = 0;         // > 0: fields for which the last answer still holds
+int g_present_start[8];          // > 0: fields a Start has been held back; -1: this press goes through
+char g_present_waits_line[96];
+constexpr int kStartHold = 60, kWaitsFresh = 30;
+
+uint16_t hold_start(int c, uint16_t keys) {
+    int& held = g_present_start[c];
+    if (!(keys & kStart)) held = 0;
+    else if (held == 0) held = g_present_waits > 0 ? 1 : -1;
+    else if (held > 0 && g_present_waits > 0 && ++held > kStartHold) held = -1;
+    return held > 0 ? uint16_t(keys & ~kStart) : keys;
+}
+
 uint16_t open_menu(int c, uint16_t keys) {
     if (!g_opens_menu) return keys;
     const int chan = g_seat >= 0 ? g_seat : c;
@@ -390,7 +408,7 @@ void sample_extra() {
             continue;
         }
         const PADStatus st = extra_status(g_extra[k]);
-        uint16_t keys = open_menu(c, st.err == PAD_ERR_NONE ? gba_keys(st) : 0);
+        uint16_t keys = hold_start(c, open_menu(c, st.err == PAD_ERR_NONE ? gba_keys(st) : 0));
         if (c == g_drop) keys = 0;
         if (g_sent[c] && keys == g_last[c]) continue;
         g_sent[c] = true;
@@ -585,6 +603,7 @@ void init(bool headless) {
     g_present_enhanced = ffcc::options::get("controls_layout") == "enhanced";
     ffcc::pads::set_controller_defaults(g_present_enhanced);
     g_opens_menu = g_live && ffcc::options::get("gba_menu_close") == "map";
+    g_present_holds = g_live && ffcc::options::get("party_start") == "hold";
     if (const char *net = env("FFCC_NET"), *seat = env("FFCC_NET_SEAT"); net && std::strcmp(net, "0") && seat) g_seat = std::atoi(seat);
     if (g_single) ffcc::pads::set_keyboard_defaults(0);
     if (!g_live) return;
@@ -655,6 +674,7 @@ bool host_input() { return g_live || g_single || env("FFCC_TEST_PADS"); }
 unsigned sample_rows(uint16_t rows[4]) {
     unsigned changed = 0;
     if (!g_live) return 0;
+    if (g_present_waits > 0) --g_present_waits;
     keep_ports();
     PADStatus st[PAD_MAX_CONTROLLERS];
     PADRead(st);
@@ -663,7 +683,7 @@ unsigned sample_rows(uint16_t rows[4]) {
         if (!(g_mask >> c & 1)) continue;
         if ((st[c].button & PAD_TRIGGER_Z) && ffcc::pads::z_input_taken(uint32_t(c))) st[c].button = uint16_t(st[c].button & ~PAD_TRIGGER_Z);
         if (g_present_enhanced && !ffcc::mog::on() && !ffcc::pads::touch(uint32_t(c))) st[c].button = uint16_t(st[c].button & ~PAD_BUTTON_X);
-        uint16_t keys = open_menu(c, st[c].err == PAD_ERR_NONE ? gba_keys(st[c]) : 0);
+        uint16_t keys = hold_start(c, open_menu(c, st[c].err == PAD_ERR_NONE ? gba_keys(st[c]) : 0));
         // a held command button holds the GBA's A; its request reaches the GameCube's command()
         // through port_cmd_input, or online through the seat's row (command() below)
         g_command[c] = ffcc::cmdreq::binding(st[c], c);
@@ -705,4 +725,27 @@ extern "C" void port_gba_pad_mask(PADStatus* status) {
         std::memset(&status[c], 0, sizeof status[c]);
         status[c].err = PAD_ERR_NO_CONTROLLER;
     }
+}
+
+extern "C" const char* port_party_waits(int connected, int chosen, int making) {
+    using namespace ffcc::gbapads;
+    const int waits = connected & ~chosen;
+    if (!g_present_holds || !(connected & chosen) || !waits || making) {   // somebody making a character: the game itself refuses Start
+        g_present_waits = 0;
+        return nullptr;
+    }
+    g_present_waits = kWaitsFresh;
+    char who[32] = "";
+    int left = 0;
+    for (int i = 0; i < 8; ++i) left += waits >> i & 1;
+    const bool one = left == 1;
+    for (int i = 0; i < 8; ++i) {
+        if (!(waits >> i & 1)) continue;
+        const size_t n = std::strlen(who);
+        std::snprintf(who + n, sizeof who - n, "%s%d", !n ? "" : left == 1 ? " and " : ", ", i + 1);
+        --left;
+    }
+    std::snprintf(g_present_waits_line, sizeof g_present_waits_line, "Waiting for player%s %s. Hold START to begin without them.", one ? "" : "s", who);
+    ffcc::status::set("party_waits", static_cast<const char*>(g_present_waits_line));
+    return g_present_waits_line;
 }

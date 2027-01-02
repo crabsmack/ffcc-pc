@@ -2,7 +2,7 @@
 // and why).
 //
 // The option options_menu names the key (Esc in play; in photo mode it leaves that); on a controller the right stick's click, held. A sheet in the
-// launcher's look over the left of the picture: up and down choose, left and right change, B, Esc or the key closes; or the
+// launcher's look over the left of the picture, in sections that fold (folded at the game's start): up and down choose, left and right change, B, Esc or the key closes; or the
 // mouse. A change holds at once, or from the next start (the row says so), and is kept in <user>/settings.ini, the launcher's
 // file.
 //

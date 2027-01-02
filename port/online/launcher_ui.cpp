@@ -54,6 +54,7 @@
 #include "../p6/saves.h"   // staying()
 #include "../texture_packs.h"
 #include "controls_page.h"
+#include "pad_nav.h"
 #include "gamelist.h"
 #include "gbapreview.h"
 #include "joincode.h"
@@ -253,9 +254,9 @@ std::string plan_options(std::vector<std::string>& p, const std::map<std::string
         if (host && o.cls == "controls") {
             auto it = host->find(o.name);
             v = it != host->end() ? it->second : o.values[0];
-            if (!valid_value(o, v)) return "The host plays with " + o.label + ": " + ffcc::options::value_text(v) + ", which this game doesn't know.";
+            if (!valid_value(o, v)) return "The host plays with " + o.label + ": " + ffcc::options::value_text(o.name, v) + ", which this game doesn't know.";
             if (!usable(o, v))
-                return "The host plays with " + o.label + ": " + ffcc::options::value_text(v) + ", which needs the " + o.needs +
+                return "The host plays with " + o.label + ": " + ffcc::options::value_text(o.name, v) + ", which needs the " + o.needs +
                        " scripts mod: this game has none (ask the host to turn it off on the Options page).";
         }
         if (v != o.values[0]) p.insert(p.end(), {"--option", o.name + "=" + v});
@@ -428,13 +429,14 @@ struct State {
     int local_players = 1;            // on this PC (the Play page), as chosen: local_players() has the limit
     bool local_picked = false;        // ... by the player; until then as many as controllers are connected
     int pads = 0;                     // the controllers connected
-    // a newer release on GitHub (news_*): asked for on a thread of its own, at most every 6 hours
+    // a newer release on GitHub (news_*): asked for on a thread of its own, at every start and each hour after
     struct News {
         std::mutex m;
         bool done = false;
         std::string version;          // "" no answer
     };
     std::shared_ptr<News> news;
+    Uint64 news_at = 0;               // SDL_GetTicks() when it was asked for
     bool news_on = true;              // the player's choice, kept (online.ini)
     std::string latest;               // the newest release known, "1.4"
     std::string friends;              // a newer one a host was on: this version couldn't join it
@@ -1735,7 +1737,7 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     const std::string preview = listed ? ffcc::texpacks::folder_name(ch->second)
                                 : folder ? "a folder"
                                 : packs && v == "on" && !main_pack ? "off"
-                                : ffcc::options::value_text(v) + (v == def ? "  (default)" : "");
+                                : ffcc::options::value_text(o.name, v) + (v == def ? "  (default)" : "");
     if (o.name == "volume") {
         int n = atoi(v.c_str());
         if (ffcc::skin::slider("##v", &n, 0, 100, wide)) opt_set(o, std::to_string(n));
@@ -1744,10 +1746,11 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     } else if (ImGui::BeginCombo("##v", preview.c_str())) {
         for (const std::string& x : o.values) {
             const bool ok = usable(o, x) && !(packs && x == "on" && !main_pack);
-            const std::string label = ffcc::options::value_text(x) + (x == def && ok ? "  (default)" : "") +
+            const std::string label = ffcc::options::value_text(o.name, x) + (x == def && ok ? "  (default)" : "") +
                                       (ffcc::options::is_experimental(o, x) ? "  (Experimental)" : "") +
                                       (ok ? "" : packs ? "  (no pack in textures/GCCE01)" : "  (needs a mod)");
             if (ImGui::Selectable(label.c_str(), x == v && !folder, ok ? 0 : ImGuiSelectableFlags_Disabled)) opt_set(o, x);
+            if (x == v && !folder) ImGui::SetItemDefaultFocus();   // by key or controller, a list starts at what is chosen
         }
         if (packs)
             for (const auto& p : *packs)
@@ -1792,7 +1795,7 @@ void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // 
     }
     if (!o.experimental.empty() && !untag && tag) {
         std::string vals;
-        for (const std::string& x : o.experimental) vals += (vals.empty() ? "" : ", ") + ffcc::options::value_text(x);
+        for (const std::string& x : o.experimental) vals += (vals.empty() ? "" : ", ") + ffcc::options::value_text(o.name, x);
         ImGui::SetCursorPosX(kPhone ? left + wide + px(12) : left);
         if (kPhone) ImGui::PushFont(small_font());
         ImGui::PushTextWrapPos(0);
@@ -1814,6 +1817,7 @@ void options_page(State& S) {
     S.shown.clear();
     S.tagged.clear();
     ImGui::BeginDisabled(S.room || S.join);
+    ffcc::pad_nav::passed_over(true);
     if (ffcc::skin::button("Reset all to defaults")) g_choice.clear();
     ImGui::SameLine();
     ImGui::TextColored(C_DIM, "%zu changed", g_choice.size());
@@ -1822,6 +1826,7 @@ void options_page(State& S) {
         ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(t).x - ImGui::GetFrameHeight() - px(14));
         ImGui::Checkbox(t, &S.news_on);
     }
+    ffcc::pad_nav::passed_over(false);
     std::vector<std::string> heads;
     for (const auto& o : g_reg)
         if (std::find(heads.begin(), heads.end(), opt_heading(o)) == heads.end()) heads.push_back(opt_heading(o));
@@ -1917,7 +1922,7 @@ void mock_map(const Mock& m, float x, bool panels) {   // 160 x 128
 }
 
 // a GBA showing its map screen, as the options have it
-void mock_gba(const Mock& m, const std::string& screens, bool stats, bool bonus_on_map) {
+void mock_gba(const Mock& m, const std::string& screens, bool stats, bool bonus_on_map, bool hearts) {
     const bool panels = screens == "panels";
     if (!panels) {
         m.rect(0, 0, 240, 160, kBlue);
@@ -1939,6 +1944,7 @@ void mock_gba(const Mock& m, const std::string& screens, bool stats, bool bonus_
         }
         m.text(216, 92, 13, ink, "46");
     }
+    if (panels && hearts) return;   // by the hearts
     const bool on_map = panels && bonus_on_map;
     const float up = on_map ? 33.0f : 0.0f;
     if (panels && !on_map) m.rect(0, 128, 160, 159, IM_COL32(0, 0, 0, 144));
@@ -1984,8 +1990,8 @@ void preview_corners(const State& S, ImDrawList* dl, const ImVec2& at, const ImV
 // the preview shows that tab: the whole picture, and beside it a player's own screen up close.
 void gba_page(State& S) {
     const ffcc::options::Info *maps = opt_find("gba_maps"), *online = opt_find("gba_online"), *screens = opt_find("gba_screens"), *stats = opt_find("gba_stats"), *bonus = opt_find("gba_bonus"), *size = opt_find("overlay_scale"),
-                              *font = opt_find("gba_bonus_font"), *place = opt_find("gba_map_place"), *own = opt_find("gba_own_place"), *closed = opt_find("gba_menu_close"), *menus = opt_find("menu_view"), *hud = opt_find("hud");
-    if (!maps || !online || !screens || !stats || !bonus || !size || !font || !place || !own || !menus) return;
+                              *font = opt_find("gba_bonus_font"), *place = opt_find("gba_map_place"), *own = opt_find("gba_own_place"), *closed = opt_find("gba_menu_close"), *menus = opt_find("menu_view"), *hud = opt_find("hud"), *name = opt_find("gba_map_label");
+    if (!maps || !online || !screens || !stats || !bonus || !size || !font || !place || !own || !menus || !name) return;
     namespace gp = ffcc::gbapreview;
     namespace lay = ffcc::panes::layout;
     characters_refresh(S);
@@ -1999,7 +2005,7 @@ void gba_page(State& S) {
         const bool panels = opt_value(*screens) == "panels";
         gp::Look look;
         look.shared = shown == "shared", look.one = shown == "own", look.panels = panels, look.corner = opt_value(*screens) == "corner";
-        look.stats = opt_value(*stats) != "hidden", look.bonus_on_map = opt_value(*bonus) == "map", look.font = opt_value(*font);
+        look.stats = opt_value(*stats) != "hidden", look.bonus_on_map = opt_value(*bonus) == "map", look.hearts = opt_value(*bonus) == "hearts", look.label = opt_value(*name) == "on", look.font = opt_value(*font);
         look.top = opt_value(*place) == "top", look.middle = opt_value(*own) != "side", look.own_top = opt_value(*own) == "top", look.size = opt_value(*size) == "auto" ? 0.f : (float)atof(opt_value(*size).c_str());
 
         const float w = px(310), h = w * 9 / 16;
@@ -2022,13 +2028,13 @@ void gba_page(State& S) {
                     dl->AddText(ImGui::GetFont(), high, ImVec2(c & 1 ? to.x - edge - tw : at.x + edge, c & 2 ? to.y - edge - high : at.y + edge), IM_COL32(255, 255, 255, 255), text[c]);
                 }
             } else {
-                const int lines = panels && look.bonus_on_map && !look.stats ? lay::kStatusH : lay::kGbaH;
+                const int lines = panels && (look.hearts || (look.bonus_on_map && !look.stats)) ? lay::kStatusH : lay::kGbaH;
                 for (int c = 0; c < (look.one ? 1 : 4); ++c) {
                     float r[4];
                     const float area[4] = {0, 0, 1280, 720};
                     if (look.one && look.middle && !look.corner) lay::middle(area, s, look.own_top, lines, 0, panels && !look.stats ? lay::kStatusX : lay::kGbaW, r);
                     else lay::rect(c, 1280, 720, s, !look.corner, false, look.one, lines, true, look.one ? 0 : lines, !look.one, r);
-                    mock_gba(Mock{dl, ImVec2(at.x + r[0] * f, at.y + r[1] * f), s * f}, opt_value(*screens), look.stats, look.bonus_on_map);
+                    mock_gba(Mock{dl, ImVec2(at.x + r[0] * f, at.y + r[1] * f), s * f}, opt_value(*screens), look.stats, look.bonus_on_map, look.hearts);
                 }
             }
         }
@@ -2039,7 +2045,7 @@ void gba_page(State& S) {
         ImGui::BeginGroup();
         // a piece of it large enough to read: one screen, or a player's corner
         const bool map_only = !look.shared && panels && !look.stats;   // then only the map's part of the screen has something on it
-        const float k = map_only && look.bonus_on_map ? px(1.1f) : px(0.88f), cw = look.shared ? px(324) : (map_only ? 160 : 240) * k, ch = look.shared ? px(130) : (map_only && look.bonus_on_map ? 128 : 160) * k;
+        const float k = map_only && (look.bonus_on_map || look.hearts) ? px(1.1f) : px(0.88f), cw = look.shared ? px(324) : (map_only ? 160 : 240) * k, ch = look.shared ? px(130) : (map_only && (look.bonus_on_map || look.hearts) ? 128 : 160) * k;
         const ImVec2 c = ImGui::GetCursorScreenPos(), ce(c.x + cw, c.y + ch);
         ImGui::Dummy(ImVec2(cw, ch));
         dl->PushClipRect(c, ce, true);
@@ -2049,15 +2055,18 @@ void gba_page(State& S) {
             preview_corners(S, dl, c, big);
             if (!gp::draw_screen(dl, c, big, look, true) && mock) dl->AddText(ImGui::GetFont(), px(26), ImVec2(c.x + px(6), c.y + px(4)), IM_COL32(255, 255, 255, 255), "Pick up money");
         } else if (!gp::draw(dl, c, ImVec2(lay::kGbaW * k, lay::kGbaH * k), look) && mock) {
-            mock_gba(Mock{dl, c, k}, opt_value(*screens), look.stats, look.bonus_on_map);
+            mock_gba(Mock{dl, c, k}, opt_value(*screens), look.stats, look.bonus_on_map, look.hearts);
         }
         dl->PopClipRect();
         dl->AddRect(c, ce, IM_COL32(255, 255, 255, 60));
         ImGui::TextColored(C_DIM, look.shared ? "Player 1's corner up close" : look.one ? "Your map up close" : "Player 1's map up close");
         ImGui::BeginDisabled(S.room || S.join);
         if (!look.shared) ImGui::SameLine(0, px(20));
-        if (ffcc::skin::button("Reset these to defaults"))
-            for (const auto* o : {maps, online, screens, stats, bonus, place, own, font, size, closed, menus}) opt_set(*o, opt_default(*o));
+        ffcc::pad_nav::passed_over(true);
+        const bool reset = ffcc::skin::button("Reset these to defaults");
+        ffcc::pad_nav::passed_over(false);
+        if (reset)
+            for (const auto* o : {maps, online, screens, stats, bonus, name, place, own, font, size, closed, menus}) opt_set(*o, opt_default(*o));
         ImGui::EndGroup();
         if (hud && opt_value(*hud) != "off") wrapped(C_WARN, "The HUD option (Options page) is on: the game draws its own panels instead of the GBA screens.");
 
@@ -2084,7 +2093,8 @@ void gba_page(State& S) {
             choice("Look", screens, {{"panels", "See-through"}, {"full", "Whole GBA screen"}, {"corner", "Over the hearts"}});
             if (panels) {
                 choice("Stats panel", stats, {{"shown", "Shown"}, {"hidden", "Hidden"}});
-                choice("Bonus", bonus, {{"below", "Below the map"}, {"map", "On the map"}});
+                choice("Bonus", bonus, {{"hearts", "By the hearts"}, {"map", "On the map"}, {"below", "Below the map"}});
+                choice("Map's name", name, {{"on", "Shown in dungeons"}, {"off", "Hidden"}});
             }
         }
         choice("Size", size, {{"0.75", "Small"}, {"auto", "Normal"}, {"1.5", "Large"}, {"2", "Largest"}});
@@ -2186,6 +2196,7 @@ void file_list(const State& S, const char* id, int* pick) {
     if (!ImGui::BeginCombo(id, label(now).c_str())) return;
     for (int n : order) {
         if (ImGui::Selectable(label(n).c_str(), n == now)) *pick = n == order[0] ? 0 : n + 1;
+        if (n == now) ImGui::SetItemDefaultFocus();
         const std::string at = when(n);
         ImGui::SameLine(ImGui::GetContentRegionMax().x - ImGui::CalcTextSize(at.c_str()).x);
         ImGui::TextColored(C_DIM, "%s", at.c_str());
@@ -2405,6 +2416,7 @@ void join_as(State& S) {
                     const ImVec2 at = ImGui::GetCursorScreenPos();
                     ImGui::BeginDisabled(!c.why.empty());
                     if (ImGui::Selectable(("##m" + std::to_string(m)).c_str(), m == S.visit_member, 0, ImVec2(0, side + px(4)))) S.visit_member = m;
+                    if (m == S.visit_member) ImGui::SetItemDefaultFocus();
                     draw(ImGui::GetWindowDrawList(), &c, c.name + (c.why.empty() ? "" : "  (" + c.why + ")"), at, side + px(4));
                     ImGui::EndDisabled();
                 }
@@ -2481,14 +2493,15 @@ void news_pump(State& S) {
             g_set["latest"] = S.latest, g_set["latest_at"] = std::to_string((long long)time(nullptr));
             S.news->version.clear();
         }
-        return;
+        if (!S.news->done || SDL_GetTicks() - S.news_at < 3600 * 1000) return;
     }
     if (!S.news_on || !release_number(room_release())) return;
     const char* url = getenv("FFCC_UPDATE_URL");   // the tests' own server; a scripted launcher never asks the real one
     if (!url && getenv("FFCC_LAUNCHER_TEST")) return;
     const long long ago = (long long)time(nullptr) - atoll(ini_get("latest_at", "0").c_str());
-    if (!url && ago >= 0 && ago < 6 * 3600) return;
+    if (!url && ago >= 0 && ago < 600) return;   // a player who starts it again and again (GitHub answers 60 times an hour)
     S.news = std::make_shared<State::News>();
+    S.news_at = SDL_GetTicks();
     http_request_async(url ? url : "https://api.github.com/repos/" FFCC_PUBLIC_REPO "/releases/latest", "", "", "ffcc-pc/" + room_release(), [n = S.news](HttpResult r) {
         // "tag_name":"v1.4": inside another string of the answer its quotes would carry backslashes
         std::string v;
@@ -2723,6 +2736,10 @@ void join_page(State& S) {
     }
     ImGui::EndDisabled();
     if (!S.join) {
+        if (!S.error.empty()) {
+            ImGui::SetCursorPosX(px(170));
+            wrapped(C_BAD, "%s", S.error.c_str());
+        }
         if (!S.relays.empty()) list_page(S);
         return;
     }
@@ -2840,10 +2857,14 @@ void achievements_page(State& S) {
 bool can_cancel(const State& S) { return S.room || S.join || list_asking(S); }
 bool has_footer(const State& S) { return S.tab == TAB_PLAY ? can_cancel(S) : S.tab != TAB_ONLINE && S.tab != TAB_GBA ? true : S.tab == TAB_GBA || S.mode == 0 || can_cancel(S); }
 
+// why joining failed stands under the code's field (join_page), everything else above the page's buttons
+bool error_at_code(const State& S) { return S.tab == TAB_ONLINE && S.mode == 1 && !S.room && !S.join; }
+bool foot_error(const State& S) { return !S.error.empty() && !error_at_code(S); }
+
 void footer(State& S) {
     const float h = ImGui::GetWindowHeight(), bw = px(150), high = px(kPhone ? 40 : 32);
     const bool buttons = has_footer(S);
-    if (!S.error.empty()) {
+    if (foot_error(S)) {
         ImGui::SetCursorPosY(h - px(buttons ? 92 : has_strip(S) ? 76 : 42));
         wrapped(C_BAD, "%s", S.error.c_str());
     }
@@ -2958,12 +2979,14 @@ void draw(State& S) {
     ffcc::skin::backdrop(ImGui::GetWindowDrawList(), vp->Pos, vp->Size, &a, &b);
     if (S.want_tab >= 0) S.tab = S.want_tab;
     S.want_tab = -1;
+    S.tab = ffcc::pad_nav::turn(S.tab, TAB_COUNT);
     static const char* const kNames[TAB_COUNT] = {"Play", "Online", "Options", "GBA screens", "Controls", "Achievements"};
     S.tab = ffcc::skin::tabs(kNames, TAB_COUNT, S.tab, ImVec2(vp->Pos.x + left + px(12), vp->Pos.y + ffcc::skin::tabs_at()), vp->Size.x - left - right - px(24));
     ImGui::SetCursorScreenPos(a);
-    ImGui::BeginChild("sheet", ImVec2(b.x - a.x, b.y - a.y));
+    ImGui::BeginChild("sheet", ImVec2(b.x - a.x, b.y - a.y), ImGuiChildFlags_NavFlattened);   // (the arrow keys and a controller go from the tabs into the page and below it)
     ImGui::PushID(S.tab);   // each page keeps its own place
-    ImGui::BeginChild("page", ImVec2(0, ImGui::GetWindowHeight() - px(has_footer(S) ? S.error.empty() ? 58.f : 100.f : (S.error.empty() ? 0.f : 46.f) + (has_strip(S) ? 42.f : 0.f))));
+    ImGui::BeginChild("page", ImVec2(0, ImGui::GetWindowHeight() - px(has_footer(S) ? foot_error(S) ? 100.f : 58.f : (foot_error(S) ? 46.f : 0.f) + (has_strip(S) ? 42.f : 0.f))), ImGuiChildFlags_NavFlattened);
+    ffcc::pad_nav::page();
     if (S.scroll_to >= 0) ImGui::SetScrollY(px(S.scroll_to)), S.scroll_to = -1;
     if (S.tab == TAB_PLAY) play_page(S);
     else if (S.tab == TAB_OPTIONS) options_page(S);
@@ -2978,7 +3001,7 @@ void draw(State& S) {
     ImGui::End();
 }
 
-constexpr float kWide = 860, kHigh = 690, kPhoneHigh = 432;
+constexpr float kWide = 860, kHigh = 690, kLeastWide = 760, kLeastHigh = 560, kPhoneHigh = 432;
 
 // ---- the test script (FFCC_LAUNCHER_TEST) -------------------------------------------------------------
 struct Script {
@@ -3108,12 +3131,14 @@ void script_step(Script& sc, State& S, SDL_Renderer* r) {
     else if (w[0] == "section") S.open_section = a1;   // the Options page's part to unfold
     else if (w[0] == "scroll") S.scroll_to = (float)atof(a1.c_str());
     else if (w[0] == "mode") S.mode = a1 == "join";
+    else if (w[0] == "size") SDL_SetWindowSize(S.win, int(px(float(atof(a1.c_str())))), int(px(float(atof(a2.c_str())))));   // no smaller than the window's least
     else if (w[0] == "clock") g_motion_clock = atof(a1.c_str());
     else if (w[0] == "gba-tab") S.gba_tab = a1 == "online";
     else if (w[0] == "field") {
         if (a1 == "players") S.players = std::max(2, std::min(8, atoi(a2.c_str())));   // 5-8 experimental
         else if (a1 == "local_players") S.local_players = atoi(a2.c_str()), S.local_picked = true;   // the Play page's
         else if (a1 == "news") S.news_on = a2 != "0";
+        else if (a1 == "news_age") S.news_at -= Uint64(atoi(a2.c_str())) * 1000;   // as if asked for that long ago
         else if (a1 == "netmode" && a2 != "rollback") S.error = "test: netmode " + a2 + " is not offered (rollback only)";
         else if (a1 == "delay") S.delay = a2 == "auto" ? -1 : atoi(a2.c_str());
         else if (a1 == "port") snprintf(S.port, sizeof S.port, "%s", a2.c_str());
@@ -3338,7 +3363,7 @@ int run_launcher(int argc, char** argv) {
     snprintf(S.code, sizeof S.code, "%s", ini_get("code", "").c_str());
     settings_load();
     {
-        const std::string t = ini_get("tab", kPhone ? "play" : "online");
+        const std::string t = ini_get("tab", "play");
         S.tab = t == "play" ? TAB_PLAY : t == "options" ? TAB_OPTIONS : t == "controls" ? TAB_CONTROLS : t == "achievements" ? TAB_ACHIEVEMENTS : TAB_ONLINE;
     }
     S.want_tab = S.tab;
@@ -3376,6 +3401,11 @@ int run_launcher(int argc, char** argv) {
         return 30;
     }
     S.win = win;
+    if (!kPhone) {   // smaller, and Start would lie over the logo and Join! outside; never larger than the screen
+        SDL_Rect room{};
+        const bool known = SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &room) && room.w > 0 && room.h > 0;
+        SDL_SetWindowMinimumSize(win, known ? std::min(int(px(kLeastWide)), room.w) : int(px(kLeastWide)), known ? std::min(int(px(kLeastHigh)), room.h) : int(px(kLeastHigh)));
+    }
     if (kPhone) {   // as large as a low screen allows; on a tablet no larger than its letters ask for
         SDL_GetWindowSizeInPixels(win, &wide, &high);
         g_s = float(std::min(wide, high)) / kPhoneHigh;
@@ -3390,7 +3420,7 @@ int run_launcher(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;   // a controller is only counted here, and set up on the Controls page
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;   // and the controller's (pad_nav.h)
     ffcc::skin::open(ren, getenv("FFCC_DISC"), g_s);
     ffcc::skin::theme();
     {
@@ -3437,11 +3467,13 @@ int run_launcher(int argc, char** argv) {
     RoomJoinStatus last_js{};
     bool had_host = false, had_join = false, lobby = false;
     if (kPhone) ImGui::GetPlatformIO().Platform_SetImeDataFn = &keyboard;
+    ffcc::pad_nav::start();
     while (S.result.empty()) {
         const float up = kPhone ? lifted(win) : 0;
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             if (ffcc::controls_page::on_event(e)) continue;   // the press a Controls button waits for
+            if (ffcc::pad_nav::on_event(e)) continue;
             if (kPhone && e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK) {
                 back(S);
                 continue;
@@ -3529,6 +3561,7 @@ int run_launcher(int argc, char** argv) {
         }
         if (ren) ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
+        ffcc::pad_nav::frame();
         if (!ren) io.DisplaySize = ImVec2(px(kWide), px(kHigh));
         ImGui::NewFrame();
         if (kPhone) finger();
@@ -3581,6 +3614,7 @@ int run_launcher(int argc, char** argv) {
     if (!pick_open_now(S)) delete S.imp.pick;   // a picker still open answers into it later: then it stays
     S.imp.pick = nullptr;
     if (ren) ImGui_ImplSDLRenderer3_Shutdown();
+    ffcc::pad_nav::stop();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();
     ffcc::gbapreview::close();

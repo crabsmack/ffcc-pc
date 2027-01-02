@@ -41,8 +41,8 @@ inline bool is_experimental(const Info& o, const std::string& value) {
 }
 std::vector<Info> registry();
 const char* label(const std::string& name);   // Info::label by name; "" for one with none
-// A value as players see it: "all in one"
-std::string value_text(std::string value);
+// A value as players see it: "all in one", and plain words for some (port/options.cpp kSaid)
+std::string value_text(const std::string& name, std::string value);
 // `--option NAME=VALUE` on the command line: each sets NAME's env var (overriding the environment).
 // "" when every one names a registered option, else why not (nothing more is set after a bad one).
 std::string apply_args(int argc, char** argv);

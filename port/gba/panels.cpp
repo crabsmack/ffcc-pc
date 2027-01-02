@@ -224,6 +224,78 @@ void take_card(Picture& p) {
         for (int x = 0; x < p.card_w; ++x) p.card[size_t(y) * size_t(p.card_w) + size_t(x)] = over(out[size_t(y) * kW + size_t(x)], 0x90000000u);
 }
 
+// What a player's own map shows (gba_map_label): the client never says, and only one player's is a map of the floor. In letters
+// like the client's, white with a dark edge, 8 lines high
+struct Glyph { char c; const char* row[8]; };
+constexpr Glyph kGlyphs[] = {
+    {'M', {"#...#", "#...#", "##.##", "##.##", "#.#.#", "#.#.#", "#...#", "#...#"}},
+    {'E', {"####", "#...", "#...", "###.", "#...", "#...", "#...", "####"}},
+    {'T', {"#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#.."}},
+    {'a', {".....", ".##..", "...#.", "...#.", ".###.", "#..#.", "#..#.", ".####"}},
+    {'e', {"....", ".##.", "#..#", "#..#", "####", "#...", "#..#", ".##."}},
+    {'f', {"..#", ".#.", "###", ".#.", ".#.", ".#.", ".#.", ".#."}},
+    {'i', {".", "#", ".", "#", "#", "#", "#", "#"}},
+    {'m', {".....", "##.#.", "#.#.#", "#.#.#", "#.#.#", "#.#.#", "#.#.#", "#.#.#"}},
+    {'n', {"...", "##.", "#.#", "#.#", "#.#", "#.#", "#.#", "#.#"}},
+    {'o', {"....", ".##.", "#..#", "#..#", "#..#", "#..#", "#..#", ".##."}},
+    {'p', {"....", "###.", "#..#", "#..#", "#..#", "###.", "#...", "#..."}},
+    {'r', {"...", "#..", "#.#", "##.", "#..", "#..", "#..", "#.."}},
+    {'s', {"....", ".##.", "#..#", "#...", ".##.", "...#", "#..#", ".##."}},
+    {'t', {".#.", ".#.", "###", ".#.", ".#.", ".#.", ".#.", "..#"}},
+    {'u', {"....", "#..#", "#..#", "#..#", "#..#", "#..#", "#.##", ".#.#"}},
+    {'y', {"....", "#..#", "#..#", "#..#", ".#.#", "..#.", "..#.", ".#.."}},
+    {' ', {"...", "...", "...", "...", "...", "...", "...", "..."}},
+};
+constexpr const char* kKinds[4] = {"Map", "Monsters", "Enemy info", "Treasure"};
+
+void write_kind(Picture& p, int right, int top) {
+    const auto glyph = [](char c) -> const Glyph& { return *std::find_if(std::begin(kGlyphs), std::end(kGlyphs) - 1, [c](const Glyph& g) { return g.c == c; }); };
+    int w = 0;
+    for (const char* c = kKinds[p.kind]; *c; ++c) w += int(std::strlen(glyph(*c).row[0])) + 1;
+    for (const int edge : {1, 0}) {
+        int x = right - w + edge;
+        for (const char* c = kKinds[p.kind]; *c; ++c) {
+            const Glyph& g = glyph(*c);
+            for (int y = 0; y < 8; ++y)
+                for (int i = 0; g.row[y][i]; ++i)
+                    if (g.row[y][i] == '#') {
+                        uint32_t& to = p.pixels[size_t(top + edge + y) * kW + size_t(x + i)];
+                        to = over(edge ? 0xE6000000u : 0xFFFFFFFFu, to);
+                    }
+            x += int(std::strlen(g.row[0])) + 1;
+        }
+    }
+}
+
+// The scouter's window without the status window beside it: in the middle and at the bottom of a map's place, so that it is
+// where the other players' maps are. Before an enemy is hit it is an empty grey box: nothing, or the map's frame and its name
+void place_scouter(Picture& p, bool name) {
+    constexpr int kEdge = 152;   // the status window's frame begins left of its own columns: not the scouter's
+    int x0 = kEdge, x1 = -1, y0 = layout::kStatusH, y1 = -1;
+    std::vector<uint32_t> was(p.pixels.begin(), p.pixels.begin() + layout::kStatusH * kW);
+    for (int y = 0; y < layout::kStatusH; ++y) {
+        for (int x = 0; x < kEdge; ++x)
+            if (was[size_t(y) * kW + size_t(x)] >> 24) x0 = std::min(x0, x), x1 = std::max(x1, x), y0 = std::min(y0, y), y1 = std::max(y1, y);
+        std::fill_n(&p.pixels[size_t(y) * kW], layout::kStatusX, 0u);
+    }
+    if (x1 < 0) return;
+    const int w = x1 - x0 + 1, h = y1 - y0 + 1, left = (layout::kStatusX - w) / 2, top = layout::kStatusH - h;
+    if (p.enemy) {
+        for (int y = 0; y < h; ++y) std::copy_n(&was[size_t(y0 + y) * kW + size_t(x0)], w, &p.pixels[size_t(top + y) * kW + size_t(left)]);
+        return;
+    }
+    if (!name || w < 100 || h < 60) return;   // still opening
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const int side = std::min({x, y, w - 1 - x, h - 1 - y}), cx = std::min(x, w - 1 - x), cy = std::min(y, h - 1 - y), corner = std::max(cx, cy);
+            uint32_t c = 0x90000000u;
+            if (corner < 7) c = side == 0 || corner == 6 ? 0xFF383430u : side == 1 || corner == 5 ? 0xFFBCB4B0u : 0xFF8C8680u;
+            else if (side < 3) c = side == 1 ? 0xFFBCB4B0u : 0xFF383430u;
+            p.pixels[size_t(top + y) * kW + size_t(left + x)] = c;
+        }
+    write_kind(p, left + w - 7, layout::kStatusH - 16);
+}
+
 }  // namespace
 
 void draw(Picture& p, bool right, bool line, const Style& style) {
@@ -283,9 +355,18 @@ void draw(Picture& p, bool right, bool line, const Style& style) {
             for (int s = 0; s < 24; s += 8) c |= uint32_t(std::min(255, int(b >> s & 0xFF) * 255 / a)) << s;
         p.pixels[size_t(i)] = c | uint32_t(a) << 24;
     }
-    if (p.radar && !p.map && !p.enemy)   // the scouter's window before an enemy is hit: an empty grey box
+    const bool name = style.label && !p.bonus.empty();   // in a dungeon: everywhere else every player's is the map
+    if (style.shared && p.radar) {
+        take_card(p);
+    } else if (p.radar && !p.map && !stats) {
+        place_scouter(p, name);
+    } else if (p.radar && !p.map && !p.enemy) {   // the scouter's window before an enemy is hit: an empty grey box
         for (int y = 0; y < layout::kStatusH; ++y) std::fill_n(&p.pixels[size_t(y) * kW], layout::kStatusX, 0u);
-    if (style.shared && p.radar) take_card(p);
+        if (name) write_kind(p, layout::kStatusX - 7, layout::kStatusH - 16);
+    }
+    if (p.radar && p.map && name && !style.shared)   // above the bonus condition's line, which may fill it, or in its place
+        write_kind(p, layout::kStatusX - 7, style.bonus_on_map && !style.bonus_apart ? layout::kStatusH - 32 : layout::kStatusH - 16);
+    if (style.bonus_apart && p.radar) std::fill(p.pixels.begin() + layout::kStatusH * kW, p.pixels.end(), 0u);
     if (p.radar && !stats && right) {   // a right-hand player's: moved to the edge the status window leaves free
         const auto shift = [&](int from, int to, int most) {
             int last = -1;
@@ -309,6 +390,17 @@ void draw(Picture& p, bool right, bool line, const Style& style) {
     else if (p.radar) shade_bonus(p.pixels, !stats && right ? kW - layout::kStatusX : 0, style.bonus_on_map && p.map);   // never over enemy data
 }
 
+void take_bonus(Picture& p, const Globals& g) {
+    const uint32_t mode = g.read32(g.gba, kGbaMode);
+    p.field = mode == 0;
+    p.bonus.clear();
+    for (uint32_t i = 0; i < 64 && p.field; ++i) {
+        const char ch = char(g.read8(g.gba, kGbaBonusStr + 65 + i));
+        if (!ch) break;
+        p.bonus += ch;
+    }
+}
+
 void take(Picture& p, const gba::MemView& m, const Globals& g, bool bonus) {
     const uint32_t mode = g.read32(g.gba, kGbaMode), screen = g.read32(g.gba, kGbaScreen);
     const bool paused = mode == 0 && screen == kGbaPause;
@@ -321,16 +413,11 @@ void take(Picture& p, const gba::MemView& m, const Globals& g, bool bonus) {
     p.radar = mode == 0 && screen == 0;
     p.menu = mode == 0 && screen >= 1 && screen <= 10 ? int(screen) : 0;
     p.status = screen <= 5 && g.read32(g.gba, kGbaWindows + 16) == (1u << 16 | 20u);
-    p.map = p.radar && (g.read32(g.gba, kGbaRadarType) & 0xFF) != 2;
+    p.kind = int(g.read32(g.gba, kGbaRadarType) & 3);
+    p.map = p.radar && p.kind != 2;
     const uint32_t hit = p.radar && !p.map ? g.read32(g.gba, kGbaScouterHit) : 0xFFu;
     p.enemy = int8_t(hit & 0xFF) >= 0 && int16_t(hit >> 16) > 0;
-    p.bonus.clear();
-    if (bonus && p.radar)
-        for (uint32_t i = 0; i < 64; ++i) {
-            const char ch = char(g.read8(g.gba, kGbaBonusStr + 65 + i));
-            if (!ch) break;
-            p.bonus += ch;
-        }
+    if (bonus) take_bonus(p, g);
     ++p.taken;
 }
 

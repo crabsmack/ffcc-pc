@@ -32,12 +32,19 @@ public class LauncherActivity extends SDLActivity {
     }
 
     @Override
+    public void loadLibraries() {
+        super.loadLibraries();
+        GameActivity.loaded(this);
+    }
+
+    @Override
     protected String[] getLibraries() {
         return new String[] { "main" };
     }
 
     @Override
     protected void onCreate(Bundle state) {
+        Report.watch(this);
         Uri disc = getIntent().getData();
         GameActivity.library = new File(getFilesDir(), "libffcc.so").getAbsolutePath();
         super.onCreate(state);

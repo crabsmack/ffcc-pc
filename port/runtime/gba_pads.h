@@ -80,6 +80,11 @@ constexpr int kStickThreshold = 64;   // of the stick's 127: past it the stick i
 
 }  // namespace ffcc::gbapads
 
+// The title's character screen, each time it is drawn (wm_menu.cpp DrawCMakeMenu): the players' GBAs there, those who have chosen
+// and those making a character, as masks. Returns the line for its message bar while the party waits for somebody, null for
+// the game's own. Until then a Start counts only when held for a second (the option party_start=hold)
+extern "C" const char* port_party_waits(int connected, int chosen, int making);
+
 // CPad::Frame (game/src/pad.cpp, TARGET_PC) after PADRead: a port holding a GBA reads as no
 // GameCube controller (the console's SI has the GBA there), replay or live.
 extern "C" void port_gba_pad_mask(PADStatus* status);

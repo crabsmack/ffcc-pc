@@ -51,14 +51,16 @@ constexpr Option kOptions[] = {
     {"gba_online", "hud", "presentation", "own|shared|all", "own", "", "FFCC_GBA_ONLINE", false, "", "Online. own: only your GBA screen; shared: one map for everyone, with what each player's GBA shows; all: every player's GBA screen"},   // port/gba/panes.h
     {"gba_screens", "hud", "presentation", "corner|full|panels", "panels", "", "FFCC_GBA_SCREENS", false, "", "Multiplayer: how a player's own GBA screen is shown over the game. panels: only its map and windows, the game visible around them; full: the whole screen; corner: the whole screen in the window's corner, over the hearts"},   // port/gba/panes.h
     {"gba_stats", "hud", "presentation", "shown|hidden", "hidden", "", "FFCC_GBA_STATS", false, "", "Multiplayer, with GBA screens on panels: the status panel (STR, DEF, MAG, memories) beside the map and menus. hidden: only on the Equip screen"},   // port/gba/panes.cpp
-    {"gba_bonus", "hud", "presentation", "below|map", "map", "", "FFCC_GBA_BONUS", false, "", "Multiplayer, with GBA screens on panels: where the bonus condition is written. below: under the map, on a see-through dark strip; map: along the bottom of the map"},   // port/gba/panes.cpp
-    {"gba_bonus_font", "hud", "presentation", "gba|thin|bold", "bold", "", "FFCC_GBA_BONUS_FONT", false, "", "With one shared map: the lettering of the bonus condition by each player's hearts. bold, thin: the game's own; gba: the GBA's"},   // port/gba/panes.cpp
+    {"gba_bonus", "hud", "presentation", "below|map|hearts", "hearts", "", "FFCC_GBA_BONUS", false, "", "Multiplayer, with GBA screens on panels: where each player's bonus condition is written. hearts: by their hearts, online the other players' too; map: on their own map; below: under it, on a see-through dark strip"},   // port/gba/panes.cpp
+    {"gba_map_label", "hud", "presentation", "off|on", "on", "", "FFCC_GBA_MAP_LABEL", false, "", "Multiplayer, in a dungeon: names what your GBA's map shows (map, monsters, treasure or enemy info), which is different for each player"},   // port/gba/panels.cpp
+    {"gba_bonus_font", "hud", "presentation", "gba|thin|bold", "bold", "", "FFCC_GBA_BONUS_FONT", false, "", "The lettering of the bonus conditions by the players' hearts. bold, thin: the game's own; gba: the GBA's, with one shared map only"},   // port/gba/panes.cpp
     {"gba_own_place", "hud", "presentation", "bottom|top|side", "bottom", "", "FFCC_GBA_OWN_PLACE", false, "", "Online, with only your GBA screen: where it is. bottom, top: in the middle; side: by your hearts"},   // port/gba/panes.cpp
     {"gba_map_place", "hud", "presentation", "top|bottom", "bottom", "", "FFCC_GBA_MAP_PLACE", false, "", "Where the shared map is: the middle of the bottom or of the top"},   // port/hud/mphud.cpp
     {"gba_menu_close", "hud", "presentation", "stay|map", "map", "", "FFCC_GBA_MENU_CLOSE", false, "", "Multiplayer. map: the menu button opens your GBA's menu straight away, and closing it shows the map again; stay: as in the original, your GBA stays on the section you closed, and B there opens the menu"},   // port/runtime/cmd_request.h port_gba_map_back
+    {"party_start", "controls", "presentation", "press|hold", "hold", "", "FFCC_PARTY_START", false, "", "Multiplayer, choosing characters. hold: while a player hasn't chosen, Start has to be held for a second to begin without them; press: one press begins, as in the original"},   // port/runtime/gba_pads.cpp hold_start
     {"button_prompts", "hud", "presentation", "gamecube|auto|xbox|playstation|switch|keyboard", "auto", "", "FFCC_BUTTON_PROMPTS", false, "", "The buttons the game's texts show. auto: your controller's, or your keyboard's while you use that; gamecube: the original's"},   // port/hud/buttons.h
     {"controls_layout", "controls", "presentation", "classic|enhanced", "classic", "", "FFCC_CONTROLS_LAYOUT", false, "", "classic: as on the GameCube; enhanced: a button for each of the first commands"},   // port/runtime/pad_defaults.h; on the launcher's Play and Controls pages
-    {"tv_radar", "controls", "presentation", "off|faithful|all_in_one", "faithful", "", "FFCC_TV_RADAR", false, "", "Single player: the radar in the corner. faithful: what your GBA showed; all in one: every monster and chest"},  // C3: port/hud/radar.h (all_in_one: information, off)
+    {"tv_radar", "controls", "presentation", "off|faithful|all_in_one", "faithful", "", "FFCC_TV_RADAR", false, "", "Single player: the radar in the corner. original: what your GBA showed; all in one: every monster and chest"},  // C3: port/hud/radar.h (all_in_one: information, off)
     {"bonus_condition", "hud", "presentation", "hidden|shown", "shown", "", "FFCC_BONUS_CONDITION", false, "", "Single player: shows by your hearts what earns bonus points in this dungeon"},   // port/hud/radar.h
     {"volume", "sound", "presentation", "100..0", "100", "", "FFCC_VOLUME", false, "", "The volume of everything, from the title screen on. The game's own sound settings still apply"},   // port/audio/ai.cpp
     {"hud", "hud", "presentation", "off|native", "off", "", "FFCC_HUD", false, "", "Multiplayer: native draws each player's map, commands and status in the window instead of the GBA screens"},                                    // port/hud/mphud.h (off = the panes)
@@ -66,11 +68,11 @@ constexpr Option kOptions[] = {
     {"resolution", "picture", "presentation", "window|1x|2x|3x|4x", "window", "", "FFCC_RESOLUTION", false, "", "The resolution the game is drawn at. window: your window's; 1x to 4x: that many times the GameCube's 640x448"},   // the EFB at 640x448 x N (window: follows the window)
     {"msaa", "picture", "presentation", "off|4x", "4x", "", "FFCC_MSAA", false, "", "Multisample anti-aliasing: smoother edges"},                               // Aurora's msaa (WebGPU: 1 or 4)
     {"pipeline_warmup", "picture", "presentation", "off|on", "on", "", "FFCC_PIPELINE_WARMUP", false, "", "Prepares the graphics before the game starts, so nothing stutters or pops in (the first start takes longer)"},         // play's starter seed + the boot held until the warm-up drains
-    {"lighting", "picture", "presentation", "vertex|pixel", "vertex", "", "FFCC_LIGHTING", false, "", "pixel lights torches, lamps and spells per pixel instead of per vertex (vertex is the console's look)", "pixel"},    // per-pixel GX lighting (port/p5/lighting.h; vertex in play)
+    {"lighting", "picture", "presentation", "vertex|pixel", "vertex", "", "FFCC_LIGHTING", false, "", "per pixel: torches, lamps and spells light the scene more smoothly; original: as on the GameCube", "pixel"},    // per-pixel GX lighting (port/p5/lighting.h; vertex in play)
     {"shadow_resolution", "picture", "presentation", "game|auto|2x|4x|8x", "auto", "", "FFCC_SHADOW_RESOLUTION", false, "", "Sharper shadows. auto: in step with the picture's resolution; 2x to 8x: that many times the GameCube's; game: the GameCube's"},   // the game's GXCreateFrameBuffer passes at N times their size (port/p5/shadow.h, Aurora patch 0062)
     {"anisotropy", "picture", "presentation", "off|4x|16x", "16x", "", "FFCC_ANISOTROPY", false, "", "Anisotropic filtering: floors and paths seen at a glancing angle stay sharp"},              // E8: Aurora patch 0040, the linear-filtered textures
-    {"resampler", "picture", "presentation", "bilinear|area", "area", "", "FFCC_RESAMPLER", false, "", "How a picture drawn larger than the window is shrunk to fit. area uses every pixel, for cleaner edges; bilinear only some"},           // E9: the EFB into the window; area only downscales (patch 0041)
-    {"screenshot_key", "controls", "presentation", "off|F12|F11|F10|F9|PrintScreen", "F12", "", "FFCC_SCREENSHOT_KEY", false, "", "The key that saves a screenshot (a PNG in user/screenshots)"},  // E10: port/p5/screenshot.h, PNG to <user>/screenshots/
+    {"resampler", "picture", "presentation", "bilinear|area", "area", "", "FFCC_RESAMPLER", false, "", "How a picture drawn larger than the window is shrunk to fit. smooth uses every pixel, for cleaner edges; simple only some"},           // E9: the EFB into the window; area only downscales (patch 0041)
+    {"screenshot_key", "controls", "presentation", "off|F12|F11|F10|F9|PrintScreen", "F12", "", "FFCC_SCREENSHOT_KEY", false, "", "The key that saves a screenshot (a PNG in user/screenshots). F11 then no longer switches full screen"},  // E10: port/p5/screenshot.h, PNG to <user>/screenshots/
     {"hud_placement", "picture", "presentation", "edges|16:9", "16:9", "", "FFCC_HUD_PLACEMENT", false, "", "On screens wider than 16:9: where the hearts and the map go. edges: the screen's corners; 16:9: the corners of the middle 16:9"},       // E11: the corner blocks at the screen's edges or the centred 16:9's (port/p5/picture.cpp)
     {"movie_filter", "picture", "presentation", "game|smooth", "smooth", "", "FFCC_MOVIE_FILTER", false, "", "smooth scales the opening movie smoothly instead of in blocks"},      // E14: the opening movie's textures bilinear (port/p5/movie.h)
     {"photo_mode", "controls", "presentation", "off|F8|F7|F6|F5", "F8", "", "FFCC_PHOTO_MODE", false, "", "The key that pauses the game into photo mode: a free camera, the HUD hidden (not online)"},       // E16: the key that pauses into photo mode (port/p5/photo.h; F8 in play)
@@ -78,7 +80,7 @@ constexpr Option kOptions[] = {
     {"fast_forward", "controls", "presentation", "off|Tab|Backquote|F4|F3", "off", "", "FFCC_FAST_FORWARD", false, "", ""},   // not in release 1, so no desc. E17: hold the key to run the game unpaced (cutscenes, talk), muted, every frame still run; refused online (port/p5/ffwd.h)
     {"fast_forward_pad", "controls", "presentation", "off|rightstick|leftstick|back", "off", "", "FFCC_FAST_FORWARD_PAD", false, "", ""},   // not in release 1. E17: the controller's button held for the same (rightstick: a stick click, no GameCube button)
     {"fast_forward_speed", "controls", "presentation", "max|2|4|8", "max", "", "FFCC_FAST_FORWARD_SPEED", false, "", ""},   // not in release 1. E17: how fast while held: max = as fast as this PC runs the game, else N x real time
-    {"max_players", "controls", "controls", "4|8", "4", "", "FFCC_MAX_PLAYERS", false, "players8", "Up to 8 players: players 5-8 on GBAs on ports 5-8 (needs the 5-8 player scripts mod)", "8"},                         // up to 8 players (port/p7/players.h: off by default)
+    {"max_players", "controls", "controls", "4|8", "4", "", "FFCC_MAX_PLAYERS", false, "players8", "8: up to eight play together, on one PC or online", "8"},                         // up to 8 players (port/p7/players.h: off by default)
     {"player_hp_scaling", "controls", "controls", "game|extended", "game", "", "FFCC_PLAYER_HP_SCALING", false, "", "With 5-8 players: extended keeps raising monster HP past the game's 4-player step", "extended"}, // extended = monster HP's step continued past 4 players (gameplay: off)
     {"party_circle", "controls", "controls", "game|scaled", "game", "", "FFCC_PARTY_CIRCLE", false, "", "With 5-8 players: scaled widens the chalice circle and the field camera", "scaled"},          // scaled = the chalice circle and the field camera x sqrt(N/4) for 5-8 players (gameplay: off)
     {"fxaa", "picture", "presentation", "off|on", "off", "", "FFCC_FXAA", false, "", "FXAA: smooths jagged edges of the finished picture, foliage included"},                                // port/p5/post.h (Aurora 0045; post effects off in play)
@@ -86,7 +88,7 @@ constexpr Option kOptions[] = {
     {"color_space", "picture", "presentation", "off|ntsc-m|ntsc-j|pal", "off", "", "FFCC_COLOR_SPACE", false, "", "The colours of a CRT television of that standard"},  // the source's primaries + CRT gamma 2.35 to sRGB
     {"gamma", "picture", "presentation", "off|0.8|0.9|1.1|1.2|1.3", "off", "", "FFCC_GAMMA", false, "", "Above 1 brightens the dark parts of the picture, below 1 darkens them"},           // c^(1/g)
     {"crt", "picture", "presentation", "off|scanlines|mask", "off", "", "FFCC_CRT", false, "", "A CRT look: scanlines, or scanlines with an aperture-grille mask"},                       // 224 scanlines (+ aperture mask)
-    {"lens_flare", "picture", "presentation", "off|occluded", "occluded", "", "FFCC_LENS_FLARE", false, "", "occluded hides lens flares behind walls and objects, as the console does"},        // port/p5/flare.h (Aurora 0046): flares hidden by what is in front, as on the console
+    {"lens_flare", "picture", "presentation", "off|occluded", "occluded", "", "FFCC_LENS_FLARE", false, "", "The glare of the sun and lamps, hidden behind walls and objects as on the GameCube"},        // port/p5/flare.h (Aurora 0046): flares hidden by what is in front, as on the console
     {"npc_talk", "controls", "controls", "off|concurrent", "off", "", "FFCC_NPC_TALK", false, "npc_talk", "concurrent: several players can talk to the same merchant, smith or simple town NPC at once", "concurrent"},  // concurrent = the npc_talk script mod (tools/p7/npc_talk.py) loaded: merchants, smiths and simple NPCs talk to several players at once (gameplay: off)
     {"mes_windows", "hud", "presentation", "all|own", "all", "", "FFCC_MES_WINDOWS", false, "", "Online: all shows every player's message windows; own shows yours larger and the others' as small boxes"},                // all by default: own = online, this peer's player's message window whole, the others' as small indicators (draw only; off line every window)
     {"split_camera", "picture", "presentation", "off|on", "off", "", "FFCC_SPLIT_CAMERA", false, "", "Online, in towns: your picture follows your own character", "on"},              // variant A: in towns each peer's picture follows its own player (port/p5/camera.h)
@@ -104,8 +106,8 @@ struct Label {
 constexpr Label kLabels[] = {
     {"texture_pack", "Texture pack"}, {"texture_dump", "Texture dump"}, {"widescreen", "Widescreen"}, {"draw_distance", "Draw distance"},
     {"frame_rate", "Frame rate"}, {"overlay_scale", "Overlay scale"}, {"gba_maps", "GBA maps"}, {"gba_online", "GBA online"},
-    {"gba_screens", "GBA screens"}, {"gba_stats", "GBA stats"}, {"gba_bonus", "GBA bonus"}, {"gba_bonus_font", "GBA bonus font"},
-    {"gba_own_place", "GBA own place"}, {"gba_map_place", "GBA map place"}, {"gba_menu_close", "GBA menu close"},
+    {"gba_screens", "GBA screens"}, {"gba_stats", "GBA stats"}, {"gba_bonus", "GBA bonus"}, {"gba_bonus_font", "GBA bonus font"}, {"gba_map_label", "GBA map name"},
+    {"gba_own_place", "GBA own place"}, {"gba_map_place", "GBA map place"}, {"gba_menu_close", "GBA menu close"}, {"party_start", "Start without everyone"},
     {"button_prompts", "Button prompts"}, {"controls_layout", "Controller layout"}, {"tv_radar", "TV radar"},
     {"bonus_condition", "Bonus condition"}, {"volume", "Volume"}, {"hud", "HUD"}, {"menu_view", "Menu view"}, {"resolution", "Resolution"},
     {"msaa", "MSAA"}, {"pipeline_warmup", "Graphics warm-up"}, {"lighting", "Lighting"}, {"shadow_resolution", "Shadow resolution"},
@@ -199,7 +201,14 @@ const char* label(const std::string& name) {
     return l ? l : "";
 }
 
-std::string value_text(std::string value) {
+std::string value_text(const std::string& name, std::string value) {
+    static constexpr const char* kSaid[][3] = {   // settings.ini, --option and online play keep the registry's words
+        {"lens_flare", "occluded", "on"}, {"resampler", "area", "smooth"}, {"resampler", "bilinear", "simple"},
+        {"lighting", "vertex", "original"}, {"lighting", "pixel", "per pixel"}, {"tv_radar", "faithful", "original"},
+        {"mog_spell_counters", "leader", "one player's hits"}, {"mog_spell_counters", "all", "everyone's hits"},
+    };
+    for (const auto& s : kSaid)
+        if (name == s[0] && value == s[1]) return s[2];
     for (char& c : value)
         if (c == '_') c = ' ';
     return value;
@@ -303,7 +312,7 @@ std::vector<std::string> shared_texts(const std::string& image) {
         const std::string v = img.substr(from, img.find(',', from) - from);
         if (v == split(o.values)[0]) continue;
         const char* label = label_of(o.name);
-        std::string text = std::string(label ? label : o.name) + ": " + value_text(v);
+        std::string text = std::string(label ? label : o.name) + ": " + value_text(o.name, v);
         for (const Words& w : words)
             if (!std::strcmp(w.name, o.name) && v == w.value) text = w.text;
         if (!text.empty()) out.push_back(text);

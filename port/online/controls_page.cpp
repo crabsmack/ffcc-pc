@@ -908,8 +908,11 @@ void draw(const Host& h, bool locked) {
         ImGui::SetNextItemWidth((keys ? 360 : 320) * s);
         if (ImGui::BeginCombo("##controller", preview.c_str())) {
             if (ImGui::Selectable("Automatic (in the order they connect)", !pinned)) g.wait = nullptr, assign(0);
-            for (const Controller& c : all)
-                if (ImGui::Selectable((c.name + "##" + std::to_string(c.id)).c_str(), pinned && c.id == player_pad())) g.wait = nullptr, assign(c.id);
+            for (const Controller& c : all) {
+                const bool now = pinned && c.id == player_pad();
+                if (ImGui::Selectable((c.name + "##" + std::to_string(c.id)).c_str(), now)) g.wait = nullptr, assign(c.id);
+                if (now) ImGui::SetItemDefaultFocus();
+            }
             ImGui::EndCombo();
         }
         if (!keys) ImGui::SameLine(0, 30 * s);   // a phone is wide and low

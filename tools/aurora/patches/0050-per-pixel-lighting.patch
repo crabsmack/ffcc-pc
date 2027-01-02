@@ -11,8 +11,10 @@ the first draw, makes every shader built afterwards with a lit colour channel ou
 position, the normal and each lit channel's vertex colour, and evaluate the lit channels (colour and
 alpha) in the fragment stage with the same equations: ambient and material sources, GX_DF_SIGN /
 CLAMP, GX_AF_SPOT with patch 0016's spot sign, GX_AF_SPEC, the 8-light mask; the normal is
-renormalized. Lines and points, and shaders whose varyings would pass WebGPU's 16 inter-stage
-variables, stay per vertex (counted as fallbacks). AURORA_LIGHTING_VERTEX (0, the default) is
+renormalized. An unlit alpha beside a lit colour keeps the vertex stage's value (until 2027-01-01 the
+lit colour's own alpha replaced it: under a spell that tints the background the alpha test then
+dropped the whole floor). Lines and points, and shaders whose varyings would pass WebGPU's 16
+inter-stage variables, stay per vertex (counted as fallbacks). AURORA_LIGHTING_VERTEX (0, the default) is
 upstream's per-vertex evaluation: the generated WGSL is upstream's byte for byte (measured: the
 sources' hash sum over a corpus run equals a build without this patch's lighting; the port's
 E15). aurora_get_lighting_stats(): lit shaders built while per-pixel was set,
@@ -125,8 +127,8 @@ diff --git a/lib/gx/shader.cpp b/lib/gx/shader.cpp
    }
  
    if (!cc.lightingEnabled) {
-+    if (fragment) {
-+      return {}; // the vertex stage's value (in.cc) is already the material colour
++    if (fragment) { // the vertex stage's material colour stands; a lit colour wrote all four parts: put an unlit alpha back
++      return alpha ? fmt::format("\n    {}.a = in.cc{}.a;", outVar, i) : std::string{};
 +    }
      return fmt::format("\n    {0}{2} = {1}{2};", outVar, matSrc, swizzle);
    }

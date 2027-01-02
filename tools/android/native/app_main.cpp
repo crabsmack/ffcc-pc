@@ -28,13 +28,18 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
     g_lib = load_at_base(lib, g_why);
     setenv("FFCC_PIPELINE_SEED", std::string(lib, std::strrchr(lib, '/')).c_str(), 1);   // the list of shaders lies beside it
     env->ReleaseStringUTFChars(path, lib);
-    if (!g_lib) {   // SDL's Java side finds none of its functions and says so on the screen
+    if (!g_lib) {   // GameActivity.loaded() says so on the screen
         __android_log_print(ANDROID_LOG_ERROR, "ffcc", "%s", g_why.c_str());
         return JNI_VERSION_1_4;
     }
     SAY("libffcc.so at 0x%llx", (unsigned long long)FFCC_BASE);
     auto* load = reinterpret_cast<jint (*)(JavaVM*, void*)>(dlsym(g_lib, "JNI_OnLoad"));   // SDL's: its Java functions
     return load ? load(vm, reserved) : JNI_VERSION_1_4;
+}
+
+// Why the game's library didn't load, for the screen; null: it did.
+extern "C" JNIEXPORT jstring JNICALL Java_io_github_crabsmack_ffcc_GameActivity_nativeWhy(JNIEnv* env, jclass) {
+    return g_lib ? nullptr : env->NewStringUTF(g_why.c_str());
 }
 
 // Java looks for a class's native functions only in libraries it loaded itself, so Aurora's one is passed on.

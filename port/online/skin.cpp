@@ -395,7 +395,7 @@ bool slider(const char* id, int* value, int min, int max, float wide) {   // ImG
     const float r = std::round(ImGui::GetFrameHeight() * 0.34f);
     ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 2 * r);
     ImGui::SetNextItemWidth(wide);
-    const bool moved = ImGui::SliderInt(id, value, min, max, "", ImGuiSliderFlags_AlwaysClamp);
+    const bool moved = ImGui::SliderInt(id, value, min, max, "", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput);
     ImGui::PopStyleVar();
     ImGui::PopStyleColor(6);
     groove(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), float(*value - min) / float(max - min),

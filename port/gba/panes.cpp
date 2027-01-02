@@ -65,6 +65,8 @@ enum class Screens { Corner, Full, Panels };   // the option gba_screens (panes.
 Screens g_screens = Screens::Corner;
 bool g_stats = true;   // the option gba_stats: the status window beside the map (gba_screens=panels only)
 bool g_bonus_on_map = false;   // gba_bonus=map: the bonus condition along the bottom of the map
+bool g_bonus_hearts = false;   // gba_bonus=hearts: by its player's hearts, with a map each too (bonus_apart)
+bool g_map_label = false;      // the option gba_map_label: what a player's own map shows, in its corner
 int g_bonus_font = -1;   // the option gba_bonus_font: menuart's font, -1 the GBA's lettering
 bool g_shared = false;   // shared_map(): the map is the multiplayer HUD's one, a pane's own is left out
 bool g_hud = false;   // the hud option on (compose draws nothing)
@@ -185,11 +187,17 @@ Panels g_panels[kMaxPanes];
 bool shared_for(int chan) { return g_shared && !(chan >= 0 && chan < kMaxPanes && g_panels[chan].own_map); }
 long long g_panels_drawn = 0;
 
+// gba_bonus=hearts: every player's bonus condition by their hearts, as with one shared map, and nothing of it in their pane;
+// online the other players' too. Not where players 5-8's blocks are, nor without the game's lettering (the disc's)
+bool bonus_apart() {
+    return g_bonus_hearts && g_mode == Mode::Gba && g_screens == Screens::Panels && !eight_layout() && hud::menuart::loaded();
+}
+
 int pane_lines(int chan) {
     if (g_screens != Screens::Panels || chan < 0 || chan >= kMaxPanes || !g_panels[chan].radar) return kH;
     const Panels& p = g_panels[chan];
     if (shared_for(chan)) return kBonusLines;
-    return g_bonus_on_map && p.map ? layout::kStatusH : kH;
+    return bonus_apart() || (g_bonus_on_map && p.map) ? layout::kStatusH : kH;
 }
 
 int pane_columns(int chan) { return on_radar(chan) && !g_stats ? layout::kStatusX : kW; }
@@ -225,7 +233,7 @@ void picture_hook(int chan) {
     panels::take(g_panels[chan], m,
                  {&chan, [](const void* c, uint32_t a) { return gba::read8(*static_cast<const int*>(c), a); },
                   [](const void* c, uint32_t a) { return gba::read32(*static_cast<const int*>(c), a); }},
-                 g_shared && !eight_layout() && chan < 4);
+                 true);
     Panels& p = g_panels[chan];
     const bool keys = g_shared && gba::read8(chan, gba::to_native(chan, 0x03002ACC)) != 0;   // gMenuHasInput
     p.menu_seen = keys && (p.menu_seen || !p.radar);
@@ -248,7 +256,7 @@ bool compose_panels(ImDrawList* list, int chan, const uint32_t* px, const float 
         p.drawn = p.taken;
         if (changed) {   // once per picture taken: draw edits the memory it draws from
             p.full.assign(px, px + kPixels);
-            panels::draw(p, chan & 1, bonus_line(chan), {g_stats, g_bonus_on_map, shared_for(chan)});
+            panels::draw(p, chan & 1, bonus_line(chan), {g_stats, g_bonus_on_map, shared_for(chan), bonus_apart() && !shared_for(chan), g_map_label});
             ++g_panels_drawn;
         }
         if (changed || p.k != k) {
@@ -319,6 +327,30 @@ void compose_cards(ImDrawList* list, const Geometry& g) {
         list->AddRect(p0, p1, IM_COL32(48, 52, 56, int(seen * 255.0f)), 0, 0, 3 * line);
         list->AddRect(p0, p1, IM_COL32(176, 180, 188, int(seen * 255.0f)), 0, 0, line);
         ++n;
+    }
+}
+
+// bonus_apart(): the bonus conditions by the hearts; a pane that is one already (bonus_line) is drawn there
+void compose_bonuses(ImDrawList* list, const Geometry& g) {
+    static bool was = false;
+    const bool on = bonus_apart();
+    if (on != was)
+        for (Panels& p : g_panels) p.full.clear();   // drawn again without theirs, or with it
+    was = on;
+    const float seen = 1.0f - std::clamp(port_scene_bars(), 0.0f, 1.0f);
+    if (!on || seen <= 0.0f) return;
+    float a[4];
+    block_area(g.width, g.height, a);
+    for (int i = 0; i < g_count; ++i) {
+        const int chan = g_panes[i].chan;
+        if (chan >= 4 || !gba::exists(chan) || !gba::runs_client(chan) || ffcc::hud::menus::takes(chan)) continue;
+        Panels& p = g_panels[chan];
+        if (other_seats(chan))   // its picture isn't taken
+            panels::take_bonus(p, {&chan, [](const void* c, uint32_t at) { return gba::read8(*static_cast<const int*>(c), at); },
+                                   [](const void* c, uint32_t at) { return gba::read32(*static_cast<const int*>(c), at); }});
+        else if (g_shared && !p.own_map) continue;
+        if (p.field && !p.bonus.empty())
+            bonus_text(list, *hud::menuart::font(std::max(0, g_bonus_font)), p.bonus.c_str(), chan, a, a[3] / 448.0f, seen);
     }
 }
 
@@ -589,7 +621,10 @@ void pane_rect(int chan, int width, int height, float r[4]) {
 
 void reread() {
     g_stats = ffcc::options::get("gba_stats") != "hidden";
-    g_bonus_on_map = ffcc::options::get("gba_bonus") == "map";
+    const std::string& bonus = ffcc::options::get("gba_bonus");
+    g_bonus_hearts = bonus == "hearts";
+    g_bonus_on_map = bonus != "below";   // hearts: where that can't be
+    g_map_label = ffcc::options::on("gba_map_label");
     const std::string& lettering = ffcc::options::get("gba_bonus_font");
     g_bonus_font = lettering == "bold" ? 0 : lettering == "thin" ? 1 : -1;
     for (Panels& p : g_panels) p.full.clear();   // the next picture is drawn again, changed or not
@@ -637,6 +672,8 @@ void configure(AuroraConfig& config) {
 }
 
 bool enabled() { return g_mode != Mode::Off; }
+
+bool bonus_lettered() { return g_bonus_hearts && g_mode == Mode::Gba && g_screens == Screens::Panels; }
 
 bool other_seats(int chan) {
     static const int seat = [] {
@@ -759,7 +796,7 @@ void compose(long long row) {
             std::fprintf(g_log, "P,%lld,%u,%d,%llu,%llu\n", row, port_vi_fields(), p.chan,
                          static_cast<unsigned long long>(frame), static_cast<unsigned long long>(latest));
     }
-    if (g_mode == Mode::Gba) compose_cards(list, g);
+    if (g_mode == Mode::Gba) compose_cards(list, g), compose_bonuses(list, g);
     g_drawn = drawn;
     if (g_readback_row >= 0 && !g_readback_requested && !g_readback_done && row >= g_readback_row && (drawn || booting))
         request_readback(row, g, shown);

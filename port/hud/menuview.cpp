@@ -1370,7 +1370,7 @@ void configure(AuroraConfig& config) {
 }
 
 void load_art() {
-    if (g_mode == Mode::Native || ffcc::panes::shared_map() || radar::bonus_shown() || env("FFCC_MENU_ART_DUMP")) menuart::load();
+    if (g_mode == Mode::Native || ffcc::panes::shared_map() || ffcc::panes::bonus_lettered() || radar::bonus_shown() || env("FFCC_MENU_ART_DUMP")) menuart::load();
 }
 
 bool on() { return g_mode != Mode::Off; }

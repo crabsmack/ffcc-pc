@@ -75,6 +75,9 @@ final class Disc {
             return DAMAGED;
         } catch (IOException | SecurityException | ErrnoException | NoSuchAlgorithmException e) {
             return "This file can't be read.";
+        } catch (RuntimeException | OutOfMemoryError e) {   // the app that holds the file failed
+            Report.failed(c, e);
+            return "This file can't be read. Copy it to the phone's storage, then choose it there.";
         }
     }
 

@@ -17,7 +17,9 @@ struct Look {
     bool shared = false;            // one map for all, else a player's own screen
     bool panels = true;             // gba_screens=panels, else the whole screen
     bool stats = false;             // gba_stats=shown
-    bool bonus_on_map = true;       // gba_bonus=map
+    bool bonus_on_map = false;      // gba_bonus=map
+    bool hearts = true;             // gba_bonus=hearts
+    bool label = true;              // gba_map_label
     std::string font = "bold";      // gba_bonus_font
     bool top = false;               // gba_map_place=top
     bool corner = false;            // gba_screens=corner: over the hearts

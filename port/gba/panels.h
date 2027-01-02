@@ -37,7 +37,9 @@ struct Picture {
     bool placed = false, moving = false;        // place_menu: its windows are on their way to at[]
     int at[3] = {};                             // how far right the list and the status window are, the description's line
     int capital = 10, line_width = 0;           // one_line_bonus: the lines of its first letter, and its width
-    std::string bonus;                          // the radar's bonus condition, as its client was sent it
+    int kind = 0;                               // the radar's: 0 the map, 1 monsters, 2 enemy data, 3 treasure
+    bool field = false;                         // it is in the field, whatever screen it shows there: its bonus condition counts
+    std::string bonus;                          // the bonus condition, as its client was sent it ("" outside dungeons)
     std::vector<uint32_t> pixels;               // RGBA, straight alpha, kW x kH
     std::vector<uint32_t> card;                 // one map for all: the enemy's data, card_w x card_h, drawn beside the map
     int card_w = 0, card_h = 0;
@@ -48,6 +50,8 @@ struct Style {
     bool stats = true;           // the option gba_stats: the status window beside the map
     bool bonus_on_map = false;   // gba_bonus=map: the bonus condition along the bottom of the map
     bool shared = false;         // one map for everybody, drawn apart: here only what is this player's own
+    bool bonus_apart = false;    // gba_bonus=hearts: the bonus condition is written by the player's hearts (panes.cpp), not here
+    bool label = false;          // gba_map_label: what this map shows, in its corner, and a frame for enemy data to come
 };
 
 // A client's globals, by their GBA addresses
@@ -59,6 +63,8 @@ struct Globals {
 
 // What a client shows now: its picture's memory and its state; bonus: its bonus condition's text too.
 void take(Picture& p, const gba::MemView& m, const Globals& g, bool bonus);
+// Only its bonus condition: another player's GBA, whose picture isn't shown.
+void take_bonus(Picture& p, const Globals& g);
 // Draws p.pixels from what was taken; the memory taken is edited, so once per take. right: a right-hand player's. line: the
 // bonus condition alone, in one line.
 void draw(Picture& p, bool right, bool line, const Style& style);
