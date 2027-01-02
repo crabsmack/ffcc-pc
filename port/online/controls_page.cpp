@@ -1072,6 +1072,11 @@ bool script(const Host& h, const std::string* w, int n, std::string& error) {
             e.key.scancode = SDL_GetScancodeFromName(name.c_str());
             e.key.down = down;
             if (e.key.scancode == SDL_SCANCODE_UNKNOWN) return error = "test: no key " + name, true;
+            e.key.key = SDL_GetKeyFromScancode(e.key.scancode, SDL_KMOD_NONE, true);
+            int windows = 0;
+            SDL_Window** all = SDL_GetWindows(&windows);
+            if (windows > 0) e.key.windowID = SDL_GetWindowID(all[0]);   // ImGui takes no key without one
+            SDL_free(all);
             SDL_PushEvent(&e);
         }
         return true;

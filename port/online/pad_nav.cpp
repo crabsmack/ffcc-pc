@@ -2,8 +2,10 @@
 
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <map>
+#include <utility>
 
 #include "imgui.h"
 #include "backends/imgui_impl_sdl3.h"
@@ -18,6 +20,35 @@ bool g_sent[4] = {};
 ImGuiKey g_a = ImGuiKey_None;   // what A was sent as
 int g_turn = 0;
 bool g_focus = false;
+
+// Keys that Steam types: its desktop layout makes a controller's D-pad and stick the arrow keys, A Enter, B Space, and so on,
+// as the player has it set, so every press counted twice and B chose what it had just left. As in the game (gba_pads.cpp): a key
+// that goes down with a controller's press is that press's. SDL reads the keys first, so the queue's watch and the
+// controllers' state tell, not the order. FFCC_KEYBOARD_WITH_PAD=1: every key counts (the tests' control).
+std::atomic<Uint64> g_pressed{0};
+bool g_key[SDL_SCANCODE_COUNT] = {};   // down, and not a controller's
+
+bool SDLCALL watch(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP ||
+        (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int(e->gaxis.value)) > 12000)) g_pressed = SDL_GetTicksNS();
+    return true;
+}
+
+bool typed(const SDL_KeyboardEvent& k) {
+    static const char* all = SDL_getenv("FFCC_KEYBOARD_WITH_PAD");
+    if ((all && *all == '1') || k.scancode <= 0 || k.scancode >= SDL_SCANCODE_COUNT) return false;
+    bool& mine = g_key[k.scancode];
+    if (!k.down) return !std::exchange(mine, false);
+    if (mine) return false;
+    const Uint64 at = g_pressed;
+    bool pad = at && SDL_GetTicksNS() - at < 150 * SDL_NS_PER_MS;
+    for (const auto& [id, p] : g_pads) {
+        for (int b = 0; b <= SDL_GAMEPAD_BUTTON_MISC2; ++b) pad |= SDL_GetGamepadButton(p, SDL_GamepadButton(b));
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) pad |= std::abs(int(SDL_GetGamepadAxis(p, SDL_GamepadAxis(a)))) > 12000;
+    }
+    mine = !pad;
+    return pad;
+}
 
 constexpr ImGuiKey kWay[4] = {ImGuiKey_GamepadDpadUp, ImGuiKey_GamepadDpadDown, ImGuiKey_GamepadDpadLeft, ImGuiKey_GamepadDpadRight};
 
@@ -113,10 +144,13 @@ void start() {
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_Manual, nullptr, 0);
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+    SDL_AddEventWatch(watch, nullptr);
     io.KeyRepeatDelay = 0.5f, io.KeyRepeatRate = 0.1f;   // moving takes 0.72 and 0.8 of these; ImGui's 0.2 s made two steps of a slow press
 }
 
 void stop() {
+    SDL_RemoveEventWatch(watch, nullptr);
+    for (bool& k : g_key) k = false;
     for (const auto& [id, p] : g_pads) SDL_CloseGamepad(p);
     g_pads.clear();
     for (auto& s : g_way)
@@ -138,6 +172,8 @@ bool on_event(const SDL_Event& e) {
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
     case SDL_EVENT_GAMEPAD_BUTTON_UP: button(e.gbutton.which, SDL_GamepadButton(e.gbutton.button), e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN); return true;
     case SDL_EVENT_GAMEPAD_AXIS_MOTION: axis(SDL_GamepadAxis(e.gaxis.axis), e.gaxis.value); return true;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: return typed(e.key);
     case SDL_EVENT_WINDOW_FOCUS_LOST: release(); return false;
     default: return false;
     }

@@ -106,6 +106,7 @@ extern "C" JNIEXPORT int SDL_main(int, char**) {   // on SDL's own thread
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setvbuf(stderr, nullptr, _IOLBF, 0);
     std::printf("%s\n", g_about.c_str());
+    if (!g_cut.empty()) std::printf("[android] %s\n", g_cut.c_str());
     setenv("FFCC_USER_DIR", (g_files + "/user").c_str(), 1);
     mkdir((g_files + "/user").c_str(), 0770);
     if (!g_disc.empty()) setenv("FFCC_DISC", g_disc.c_str(), 1);

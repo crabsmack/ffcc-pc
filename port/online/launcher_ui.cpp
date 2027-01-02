@@ -484,6 +484,8 @@ struct State {
     } knock;
     double list_at = -1e9;
     double list_seen = -1e9;                // when a page last showed it
+    float players_right = 0, players_clear = 0;   // the Players row's right edge; a phone's: how far Start is from it
+    int list_rows = 0, scrollbars = 0;      // lobbies wholly in sight and scrollbars, as last drawn (the JSON report)
     std::vector<std::string> shown;   // the Options page's options as it last drew them (the JSON report: the check)
     std::vector<std::string> tagged;  // ... and those it drew an "Experimental" tag under (the check)
     std::string host_options;         // a guest's: the host's gameplay options from GO
@@ -1378,10 +1380,13 @@ void save_section(State& S) {
         const Characters::File& f = S.chars.file[S.chars.newest];
         field_label("Your save");
         const float side = px(36), y = ImGui::GetCursorPosY();
-        for (int face : f.faces) face_image(S, face, side);
+        const float end = beside - (kPhone ? px(136) : 0);   // a phone's Export...: what doesn't fit before it is left out
+        for (int face : f.faces)
+            if (!kPhone || ImGui::GetCursorPosX() + side <= end) face_image(S, face, side);
         ImGui::SetCursorPosY(y + (S.faces ? (side - ImGui::GetFrameHeight()) / 2 : 0));
         ImGui::AlignTextToFramePadding();
-        ffcc::gbapreview::text(ImGui::GetStyleColorVec4(ImGuiCol_Text), f.town.c_str());
+        if (!kPhone || ImGui::GetCursorPosX() + ImGui::CalcTextSize(f.town.c_str()).x * 1.15f <= end) ffcc::gbapreview::text(ImGui::GetStyleColorVec4(ImGuiCol_Text), f.town.c_str());
+        else ImGui::NewLine();
         if (S.faces) ImGui::SetCursorPosY(y + side + px(2));
     } else {
         field_label("Your save");
@@ -1601,25 +1606,69 @@ void report_result(State& S) {
     if (S.report_scroll > 0) --S.report_scroll, ImGui::SetScrollHereY(1.0f);
 }
 
+ImFont* small_font() {
+    const auto& fonts = ImGui::GetIO().Fonts->Fonts;
+    return fonts.Size > 1 ? fonts[1] : nullptr;
+}
+
+// how many play on this device
+void players_pick(State& S, float gap) {
+    const float x = ImGui::GetCursorPosX();
+    for (int n = 1, most = option_named("max_players") == "8" ? 8 : 4; n <= most; ++n) {
+        if (kPhone && n == 5) ImGui::SetCursorPosX(x);
+        else if (n > 1) ImGui::SameLine(0, gap);
+        if (ffcc::skin::radio((std::to_string(n) + "##players").c_str(), n == local_players(S))) S.local_players = n, S.local_picked = true;
+        S.players_right = ImGui::GetItemRectMax().x;
+    }
+}
+
+std::string pads_line(const State& S) { return S.pads == 1 ? "1 controller connected" : std::to_string(S.pads) + " controllers connected"; }
+
 void play_page(State& S) {
     // the disc was chosen and checked in the front door's window before this one (the game's files are completed from it
     // first); Change... closes this window with the plan "disc", and the front door asks again
     const ImVec2 at = ImGui::GetCursorScreenPos();
-    const float top = ImGui::GetCursorPosY(), wide = ImGui::GetContentRegionAvail().x, high = px(kPhone ? 96 : 128), bw = px(200), left = wide - px(kPhone ? 0 : 40) - bw;
-    if (!ffcc::skin::logo(ImGui::GetWindowDrawList(), ImVec2(at.x + px(2), at.y), high * 576 / 224)) {
+    const float top = ImGui::GetCursorPosY(), wide = ImGui::GetContentRegionAvail().x, high = px(!kPhone ? 128 : news_shown(S) ? 112 : 76);
+    const float logo = (kPhone ? px(76) : high) * 576 / 224;
+    // a phone's top row is the logo, Players and Start: on a 16:9 screen all three are narrower, on a squarer one the logo goes
+    static float four = 0;   // what the players take without gaps, as last drawn
+    float bw = px(200), beside = logo + px(30), apart = px(16);
+    const auto room = [&] { return wide - bw - px(14) - beside - four; };
+    if (kPhone && room() < 3 * apart) bw = px(170), beside = logo + px(20);
+    const bool bare = kPhone && room() < 3 * px(4);
+    if (bare) beside = 0;
+    if (kPhone) apart = std::clamp(room() / 3, px(2), px(16));
+    const float left = wide - px(kPhone ? 0 : 40) - bw;
+    if (!bare && !ffcc::skin::logo(ImGui::GetWindowDrawList(), ImVec2(at.x + px(2), at.y), logo)) {
         const auto& fonts = ImGui::GetIO().Fonts->Fonts;
         ImGui::SetCursorPosY(top + px(26));
         if (fonts.Size > 2) ImGui::PushFont(fonts[2]);
         ImGui::TextColored(C_TITLE, "Final Fantasy\nCrystal Chronicles");
         if (fonts.Size > 2) ImGui::PopFont();
     }
-    ImGui::SetCursorPos(ImVec2(left, top + px(8)));
+    if (kPhone) {   // a low screen: beside the logo, so that the lobbies are in sight
+        const float x = beside;
+        ImGui::SetCursorPos(ImVec2(x, top));
+        ffcc::gbapreview::text(ImGui::GetStyle().Colors[ImGuiCol_Text], "Players");
+        ImGui::SetCursorPos(ImVec2(x, top + px(22)));
+        const float from = ImGui::GetCursorScreenPos().x;
+        players_pick(S, apart);
+        four = S.players_right - from - 3 * apart;
+        S.players_clear = at.x + left - S.players_right;
+        ImGui::SetCursorPosX(x);
+        const int n = local_players(S);
+        ImGui::PushFont(small_font());
+        if (n > 1 && n > S.pads) ImGui::TextColored(C_DIM, "Each player needs a controller.");
+        else if (S.pads) ImGui::TextColored(C_DIM, "%s", pads_line(S).c_str());
+        ImGui::PopFont();
+    }
+    ImGui::SetCursorPos(ImVec2(left, top + px(kPhone ? 0 : 8)));
     ImGui::BeginDisabled(S.room || S.join);
     if (ffcc::skin::button(start_text(S).c_str(), ImVec2(bw, px(kPhone ? 52 : 42)), true)) S.press = PRESS_PLAY;
     ImGui::EndDisabled();
     if (news_shown(S)) {
         ImGui::SetCursorPos(ImVec2(left, top + px(56)));
-        news_get(S, ImVec2(bw, px(66)));
+        news_get(S, ImVec2(bw, px(kPhone ? 54 : 66)));
     } else if (!kPhone) {
         // the keys while playing, as the options have them
         std::vector<std::string> keys;
@@ -1633,19 +1682,17 @@ void play_page(State& S) {
             ImGui::TextColored(C_DIM, "%s", keys[i].c_str());
         }
     }
-    ImGui::SetCursorPosY(top + high + px(kPhone ? 6 : 14));
-    field_label("Players");
-    for (int n = 1, most = option_named("max_players") == "8" ? 8 : 4; n <= most; ++n) {
-        if (n > 1) ImGui::SameLine(0, px(16));
-        if (ffcc::skin::radio((std::to_string(n) + "##players").c_str(), n == local_players(S))) S.local_players = n, S.local_picked = true;
-    }
-    ImGui::SameLine(0, px(26));
-    ImGui::AlignTextToFramePadding();
-    if (kPhone && !S.pads && g_touch) ImGui::NewLine();   // the buttons on the screen are used
-    else ImGui::TextColored(C_DIM, "%s", S.pads == 1 ? "1 controller connected" : (std::to_string(S.pads) + " controllers connected").c_str());
-    if (const int n = local_players(S); n > 1 && n > S.pads) {
-        ImGui::SetCursorPosX(px(170));
-        ImGui::TextColored(C_DIM, kPhone ? "Each player needs a controller." : "The keyboard can be player 1, its number pad player 2.");
+    ImGui::SetCursorPosY(top + high + px(kPhone ? 4 : 14));
+    if (!kPhone) {
+        field_label("Players");
+        players_pick(S, apart);
+        ImGui::SameLine(0, px(26));
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(C_DIM, "%s", pads_line(S).c_str());
+        if (const int n = local_players(S); n > 1 && n > S.pads) {
+            ImGui::SetCursorPosX(px(170));
+            ImGui::TextColored(C_DIM, "The keyboard can be player 1, its number pad player 2.");
+        }
     }
     const auto gap = [] { if (!kPhone) ImGui::Dummy(ImVec2(0, px(4))); };
     gap();
@@ -1666,11 +1713,7 @@ void play_page(State& S) {
     if (kind && !strcmp(kind, "fallback"))
         wrapped(C_WARN, "The game's folder can't be written to, so your saves, settings and logs are in %s instead.",
                 native_path(user_dir()).c_str());
-    if (kPhone) {   // Android shows no app's folder; the log goes where the player sends it
-        field_label("Version");
-        ImGui::TextUnformatted(room_release().c_str());
-        ImGui::SameLine(wide - px(150));
-        if (ffcc::skin::button("Share the log", ImVec2(px(150), 0))) SDL_SendAndroidMessage(MSG_SHARE, 0);
+    if (kPhone) {   // Android shows no app's folder: the log is shared from the strip below
         if (!S.relays.empty() && !S.room && !S.join) list_page(S);
         return;
     }
@@ -1708,11 +1751,6 @@ const std::vector<ffcc::texpacks::Pack>& found_packs() {
     static uint64_t at = 0;
     if (const uint64_t now = SDL_GetTicks(); !at || now - at > 2000) packs = ffcc::texpacks::find(user_dir()), at = now + 1;
     return packs;
-}
-
-ImFont* small_font() {
-    const auto& fonts = ImGui::GetIO().Fonts->Fonts;
-    return fonts.Size > 1 ? fonts[1] : nullptr;
 }
 
 void option_row(State& S, const ffcc::options::Info& o, bool tag = true) {   // tag: say which values are experimental
@@ -2536,16 +2574,20 @@ void news_get(State& S, ImVec2 size) {   // one button; on one line without a si
 }
 
 // the sheet's lowest line: this version on the Play page (which has the newer one under Start game), a newer one on the others
-bool has_strip(const State& S) { return S.tab == TAB_PLAY ? !kPhone || !S.relays.empty() : news_shown(S); }
+bool has_strip(const State& S) { return S.tab == TAB_PLAY || news_shown(S); }
 void strip(State& S, bool buttons) {
     if (!has_strip(S)) return;
-    ImGui::SetCursorPos(ImVec2(px(S.tab == TAB_PLAY ? 2 : 8), ImGui::GetWindowHeight() - px(buttons ? 38 : 32)));
+    ImGui::SetCursorPos(ImVec2(px(S.tab == TAB_PLAY ? 2 : 8), ImGui::GetWindowHeight() - px(buttons || (kPhone && S.tab == TAB_PLAY) ? 38 : 32)));
     ImGui::AlignTextToFramePadding();
     if (S.tab != TAB_PLAY) {
         news_get(S, ImVec2(0, 0));
         return;
     }
-    if (!kPhone) ImGui::TextColored(C_DIM, "Version %s", room_release().c_str());
+    ImGui::TextColored(C_DIM, "Version %s", room_release().c_str());
+    if (kPhone) {   // the log goes where the player sends it
+        ImGui::SetCursorPos(ImVec2(px(18) + ImGui::GetItemRectSize().x, ImGui::GetWindowHeight() - px(38)));
+        if (ffcc::skin::button("Share the log", ImVec2(px(130), px(32)))) SDL_SendAndroidMessage(MSG_SHARE, 0);
+    }
     if (buttons || S.relays.empty()) return;   // under the lobbies: the way to one's own
     ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - px(170), ImGui::GetWindowHeight() - px(38)));
     if (ffcc::skin::button("Create a lobby", ImVec2(px(150), px(32)), true)) S.want_tab = TAB_ONLINE, S.mode = 0;
@@ -2592,10 +2634,11 @@ void list_page(State& S) {
     }
     if (S.games.empty()) return;
     const float side = S.faces ? px(32) : 0, row = std::max(ImGui::GetFrameHeight(), side) + 2 * ImGui::GetStyle().CellPadding.y;
-    if (!ImGui::BeginTable("games", 5, ImGuiTableFlags_ScrollY | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp,
-                           ImVec2(0, std::max(ImGui::GetContentRegionAvail().y - (S.list_locked.empty() ? 0 : px(40)), row * (S.tab == TAB_PLAY ? 2 : 4)))))   // all the page has left
+    // (a phone's page scrolls as one: no list with a scrollbar of its own in it)
+    if (!ImGui::BeginTable("games", 5, (kPhone ? 0 : ImGuiTableFlags_ScrollY) | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp,
+                           ImVec2(0, kPhone ? 0 : std::max(ImGui::GetContentRegionAvail().y - (S.list_locked.empty() ? 0 : px(40)), row * (S.tab == TAB_PLAY ? 2 : 4)))))   // all the page has left
         return;
-    ImGui::TableSetupScrollFreeze(0, S.tab == TAB_PLAY ? 0 : 1);
+    if (!kPhone) ImGui::TableSetupScrollFreeze(0, S.tab == TAB_PLAY ? 0 : 1);
     float wide = ImGui::CalcTextSize("Lobby").x;   // the first column: as wide as the longest name (26 letters at most)
     for (const auto& g : S.games) wide = std::max(wide, ImGui::CalcTextSize(g.name.c_str()).x + (g.locked ? px(16) : 0));
     constexpr bool kPlayersFirst = true;
@@ -2612,11 +2655,13 @@ void list_page(State& S) {
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + px(2));
         ffcc::gbapreview::text(C_TITLE, ImGui::TableGetColumnName(c));
     }
+    S.list_rows = 0;
     for (size_t i = 0; i < S.games.size(); ++i) {
         const auto& g = S.games[i];
         const bool same = g.version == mine, can = same && !g.playing;
         ImGui::PushID((int)i);
         ImGui::TableNextRow(0, side);
+        S.list_rows += ImGui::GetCursorScreenPos().y + side <= ImGui::GetWindowDrawList()->GetClipRectMax().y;
         const float down = std::max(0.f, (side - ImGui::GetFrameHeight()) / 2);   // text and button beside a taller picture
         ImGui::BeginDisabled(!can || busy);
         auto cell = [&](const std::string& t) {
@@ -3282,7 +3327,8 @@ std::string report(State& S, long long frames, const RoomHostStatus* hs, const R
         o += ", \"list\": {\"relays\": " + std::to_string(S.relays.size()) + ", \"show\": " + (S.list_show ? "true" : "false") + ", \"name\": " +
              jstr(S.list_name) + ", \"posted\": " + std::to_string(S.post_st.posted) + ", \"asked\": " + std::to_string(S.post_st.asked) +
              ", \"answered\": " + std::to_string(S.post_st.answered) + ", \"why\": " + jstr(S.post_st.links.why) + ", \"knock\": " + jstr(S.knock.text) + ", \"joined\": " +
-             (S.list_joined ? "true" : "false") + ", \"games\": [" + games + "], \"picked\": " + picked + "}";
+             (S.list_joined ? "true" : "false") + ", \"games\": [" + games + "], \"picked\": " + picked + ", \"in_sight\": " + std::to_string(S.list_rows) +
+             ", \"scrollbars\": " + std::to_string(S.scrollbars) + ", \"players_clear\": " + std::to_string(int(S.players_clear)) + "}";
     }
     o += std::string(", \"online_card\": ") + (S.online_card ? "\"separate\"" : "\"shared\"");   //
     // the last "Report a problem"
@@ -3566,6 +3612,8 @@ int run_launcher(int argc, char** argv) {
         ImGui::NewFrame();
         if (kPhone) finger();
         draw(S);
+        S.scrollbars = 0;
+        for (const ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) S.scrollbars += w->Active && w->ScrollbarY;
         ImGui::Render();
         if (ren) {
             SDL_SetRenderDrawColor(ren, 74, 98, 86, 255);

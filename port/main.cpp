@@ -30,6 +30,8 @@
 #include <bcrypt.h>
 #else
 #include "compat/linux/sha1.h"   // the Linux build: <windows.h> is port/compat/linux/win's
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <aurora/aurora.h>
@@ -242,8 +244,83 @@ bool cmdline_netplay() {
 #endif
 }
 
+// --- 0. This program started on its own instead of the package's front door (ffcc-pc beside bin) ---
+// (issue 5, 2027-01-02: RecompLauncher without our setup file takes the bigger program.) Until the front door
+// has completed it from the disc this one is blanked in places and crashed at once; completed, it ended for want
+// of a disc. Now it starts the front door with its own arguments. Before anything else: only the system's calls here.
+// The front door and every tool name the disc or the user folder (FFCC_DISC, FFCC_ISO, FFCC_USER_DIR): never for them.
+// Windows: it leaves at once, since the front door replaces this very file.
+#if defined(_WIN32)
+void front_door() {
+    wchar_t dir[1024], file[1100], x[4];
+    for (const wchar_t* n : {L"FFCC_DISC", L"FFCC_ISO", L"FFCC_USER_DIR", L"FFCC_HANDED_OVER"})
+        if (GetEnvironmentVariableW(n, x, 4)) return;
+    DWORD n = GetModuleFileNameW(nullptr, dir, 1024);
+    if (!n || n >= 1024) return;
+    for (int up = 0; up < 2; ++up) {   // <package>\bin\ffcc.exe -> <package>
+        while (n && dir[n - 1] != L'\\') --n;
+        if (!n) return;
+        dir[--n] = 0;
+    }
+    auto join = [&](const wchar_t* name) { lstrcpyW(file, dir); lstrcatW(file, name); };
+    join(L"\\refill.done");
+    const HANDLE h = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;   // not a package
+    char mark[4] = {};
+    DWORD got = 0;
+    ReadFile(h, mark, 3, &got, nullptr);
+    CloseHandle(h);
+    const wchar_t* args = GetCommandLineW();   // past the program's own name
+    bool quoted = false;
+    for (; *args && (quoted || (*args != L' ' && *args != L'\t')); ++args) quoted ^= *args == L'"';
+    while (*args == L' ' || *args == L'\t') ++args;
+    const bool blanked = mark[0] == 'n' && mark[1] == 'o' && mark[2] == 't';   // "not refilled yet" (package.py)
+    if (!blanked && *args) return;
+    join(L"\\ffcc-pc.exe");
+    const int room = lstrlenW(file) + lstrlenW(args) + 8;
+    auto* cmd = static_cast<wchar_t*>(HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, room * sizeof(wchar_t)));
+    if (!cmd) return;
+    lstrcpyW(cmd, L"\"");
+    lstrcatW(cmd, file);
+    lstrcatW(cmd, L"\" ");
+    lstrcatW(cmd, args);
+    SetEnvironmentVariableW(L"FFCC_HANDED_OVER", L"1");   // once: never in a circle
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(file, cmd, nullptr, nullptr, TRUE, 0, nullptr, dir, &si, &pi)) TerminateProcess(GetCurrentProcess(), 0);
+}
+#elif !defined(__ANDROID__)
+void front_door(int argc, char** argv) {
+    for (const char* n : {"FFCC_DISC", "FFCC_ISO", "FFCC_USER_DIR", "FFCC_HANDED_OVER"})
+        if (const char* v = getenv(n); v && *v) return;
+    char dir[4000], file[4100];
+    ssize_t n = readlink("/proc/self/exe", dir, sizeof dir - 1);
+    if (n <= 0) return;
+    for (int up = 0; up < 2; ++up) {
+        while (n && dir[n - 1] != '/') --n;
+        if (!n) return;
+        dir[--n] = 0;
+    }
+    std::snprintf(file, sizeof file, "%s/refill.done", dir);
+    const int f = open(file, O_RDONLY | O_CLOEXEC);
+    if (f < 0) return;
+    char mark[4] = {};
+    const ssize_t got = read(f, mark, 3);
+    close(f);
+    if (!(got == 3 && !std::strcmp(mark, "not")) && argc > 1) return;
+    std::snprintf(file, sizeof file, "%s/ffcc-pc", dir);
+    setenv("FFCC_HANDED_OVER", "1", 1);
+    argv[0] = file;
+    execv(file, argv);
+}
+#endif
+
 // --- 1. MEM1, before any C++ static constructor ------------------------------------------------
 void early_mem1() {
+#ifdef _WIN32
+    front_door();
+#endif
     // port/p6/rb.h, measurement only: FFCC_RB_WRITE_WATCH=1 tracks MEM1's written pages
     // and the snapshots (port/p6/state.h: the probe, FFCC_RB_SNAP, FFCC_RB_SELFTEST) track MEM1 by it
     const char* ww = std::getenv("FFCC_RB_WRITE_WATCH");
@@ -277,7 +354,12 @@ void early_mem1() {
 extern "C" __declspec(allocate(".CRT$XCB")) __attribute__((used)) void (*ffcc_early_mem1)(void) = early_mem1;
 #else
 // ELF: the first constructor priority a program may use; the game image's (reset.cpp) is 102
-__attribute__((constructor(101), used)) static void ffcc_early_mem1(void) { early_mem1(); }
+__attribute__((constructor(101), used)) static void ffcc_early_mem1([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifndef __ANDROID__
+    front_door(argc, argv);   // glibc hands a constructor main's arguments
+#endif
+    early_mem1();
+}
 #endif
 
 namespace {
